@@ -767,9 +767,22 @@ async def discover_live_gemini_models(session: aiohttp.ClientSession, api_key: s
         pass
     return fallback
 
+WORKING_GEMINI_COMBO = None   # (api_key, model, is_vertex)
+DEAD_GEMINI_KEYS = {}         # api_key -> retry_after_ts
+GEMINI_HTTP_SESSION = None
+
+def _build_gen_config(model: str, complex_task: bool = False) -> dict:
+    cfg = {"temperature": 0.2, "maxOutputTokens": 900 if complex_task else 450}
+    ml = (model or "").lower()
+    if ml.startswith(("gemini-3", "gemini-4")):
+        cfg["thinkingConfig"] = {"thinkingLevel": "medium" if complex_task else "low"}
+    elif "2.5-flash" in ml:
+        cfg["thinkingConfig"] = {"thinkingBudget": 512 if complex_task else 0}
+    return cfg
+
 async def call_gemini_native(contents: list, system_text: str, tool_declarations: list = None, complex_task: bool = False):
-    """Pillar A: Native Gemini multi-turn function calling with live model discovery & AQ. key support."""
-    global GEMINI_CALL_COUNT, LAST_GEMINI_ERROR
+    """Fast native Gemini multi-turn tool calling: low-thinking speed + pinned working key/model + keep-alive HTTP."""
+    global GEMINI_CALL_COUNT, LAST_GEMINI_ERROR, WORKING_GEMINI_COMBO, GEMINI_HTTP_SESSION
     if not GEMINI_KEYS:
         LAST_GEMINI_ERROR = "No GEMINI_API_KEY"
         return None
@@ -796,39 +809,71 @@ async def call_gemini_native(contents: list, system_text: str, tool_declarations
         payload["tools"] = [{"functionDeclarations": tool_declarations}]
         payload["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
 
-    async with GEMINI_SEMAPHORE:
-        async with aiohttp.ClientSession() as session:
-            for _ in range(len(GEMINI_KEYS)):
-                api_key = next_gemini_key()
-                models = await discover_live_gemini_models(session, api_key)
-                if complex_task:
-                    # Put highest-capability pro/argon/carbon or newest flash first for complex orders
-                    models = sorted(models, key=lambda m: (1 if any(k in m for k in ("pro", "argon", "carbon")) else 0), reverse=True)
-                for model in models:
-                    endpoints = [
-                        (f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", {"x-goog-api-key": api_key}),
-                    ]
-                    if api_key.startswith("AQ."):
-                        endpoints.append(
-                            (f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={api_key}", {})
-                        )
-                    for url, hdrs in endpoints:
-                        try:
-                            async with session.post(url, headers=hdrs, json=payload, timeout=30) as resp:
-                                if resp.status == 200:
-                                    GEMINI_CALL_COUNT += 1
-                                    LAST_GEMINI_ERROR = f"OK ({model})"
-                                    cands = (await resp.json()).get("candidates") or []
-                                    if cands and cands[0].get("content"):
-                                        return cands[0]["content"]
-                                else:
-                                    err_body = redact_secrets((await resp.text())[:140]).replace("\n", " ")
-                                    LAST_GEMINI_ERROR = f"HTTP {resp.status} ({model}): {err_body}"
-                                    if resp.status in (401, 403):
-                                        continue  # try Vertex Express endpoint for AQ. key
-                                    break
-                        except Exception as e:
-                            LAST_GEMINI_ERROR = redact_secrets(str(e))[:100]
+    def _endpoint_for(api_key: str, model: str, is_vertex: bool):
+        if is_vertex:
+            return f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={api_key}", {}
+        return f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", {"x-goog-api-key": api_key}
+
+    if GEMINI_HTTP_SESSION is None or GEMINI_HTTP_SESSION.closed:
+        GEMINI_HTTP_SESSION = aiohttp.ClientSession()
+    session = GEMINI_HTTP_SESSION
+
+    # 1. FAST PATH: Reuse the last proven working (key, model, endpoint)
+    if WORKING_GEMINI_COMBO:
+        wk, wm, wv = WORKING_GEMINI_COMBO
+        if DEAD_GEMINI_KEYS.get(wk, 0) <= time.time():
+            url, hdrs = _endpoint_for(wk, wm, wv)
+            payload["generationConfig"] = _build_gen_config(wm, complex_task)
+            try:
+                async with session.post(url, headers=hdrs, json=payload, timeout=14) as resp:
+                    if resp.status == 200:
+                        GEMINI_CALL_COUNT += 1
+                        LAST_GEMINI_ERROR = f"OK ({wm})"
+                        cands = (await resp.json()).get("candidates") or []
+                        if cands and cands[0].get("content"):
+                            return cands[0]["content"]
+                    else:
+                        err = redact_secrets((await resp.text())[:120]).replace("\n", " ")
+                        LAST_GEMINI_ERROR = f"HTTP {resp.status} ({wm}): {err}"
+                        if resp.status in (401, 403):
+                            DEAD_GEMINI_KEYS[wk] = time.time() + 600
+                        WORKING_GEMINI_COMBO = None
+            except Exception as e:
+                LAST_GEMINI_ERROR = redact_secrets(str(e))[:90]
+                WORKING_GEMINI_COMBO = None
+
+    # 2. FALLBACK: Try live keys (skipping dead keys) with top 2 models
+    now = time.time()
+    live_keys = [k for k in GEMINI_KEYS if DEAD_GEMINI_KEYS.get(k, 0) <= now] or list(GEMINI_KEYS)
+    for api_key in live_keys:
+        models = (await discover_live_gemini_models(session, api_key))[:2]
+        key_auth_failed = 0
+        for model in models:
+            payload["generationConfig"] = _build_gen_config(model, complex_task)
+            modes = [False, True] if api_key.startswith("AQ.") else [False]
+            for is_v in modes:
+                url, hdrs = _endpoint_for(api_key, model, is_v)
+                try:
+                    async with session.post(url, headers=hdrs, json=payload, timeout=12) as resp:
+                        if resp.status == 200:
+                            GEMINI_CALL_COUNT += 1
+                            WORKING_GEMINI_COMBO = (api_key, model, is_v)
+                            LAST_GEMINI_ERROR = f"OK ({model})"
+                            cands = (await resp.json()).get("candidates") or []
+                            if cands and cands[0].get("content"):
+                                return cands[0]["content"]
+                        else:
+                            err = redact_secrets((await resp.text())[:120]).replace("\n", " ")
+                            LAST_GEMINI_ERROR = f"HTTP {resp.status} ({model}): {err}"
+                            if resp.status in (401, 403):
+                                key_auth_failed += 1
+                                continue
+                            break
+                except Exception as e:
+                    LAST_GEMINI_ERROR = redact_secrets(str(e))[:90]
+            if key_auth_failed >= len(modes):
+                DEAD_GEMINI_KEYS[api_key] = time.time() + 600
+                break
     return None
 
 async def ask_gemini_json(prompt: str, cache_key: str = None):
@@ -2466,7 +2511,7 @@ def build_dynamic_system_prompt() -> str:
         f"BEHAVIOR:\n"
         f"- NEVER invent search results, trending lists, or video qualities — ALWAYS call your real tools (e.g. tmdb_discover_or_trending for 'trending series in 2025', storage_query for library questions, queue_media_download / search_tv_series_index to fetch).\n"
         f"- When owner mentions ONLY a series title (e.g. 'Teen Wolf'), omit 'seasons' so ALL seasons & multi-quality options download automatically. When owner specifies 'season 1 only' or 'seasons 3,4,5,6', pass that exact list.\n"
-        f"- Use Telegram HTML formatting (<b>, <code>, <i>) cleanly in your final reply. Never expose tokens or secrets."
+        f"- Keep replies super short and direct (1-3 lines unless listing results). Use Telegram HTML (<b>, <code>, <i>), NEVER markdown **bold**. Never expose tokens or secrets."
     )
 
 async def dispatch_native_tool(name: str, args: dict, raw_req: str) -> str:
@@ -2638,6 +2683,7 @@ async def run_autonomous_ai_agent(user_msg: str, event=None):
             if not fn_calls:
                 if txt_reply:
                     WORKING_MEMORY.append({"role": "assistant", "text": txt_reply})
+                    txt_reply = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", txt_reply)
                     await _send_reply(f"🧠 {txt_reply}")
                     return
                 break
