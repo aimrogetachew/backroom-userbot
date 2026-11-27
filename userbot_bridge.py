@@ -732,32 +732,64 @@ def next_gemini_key() -> str:
     return k
 
 async def call_gemini_native(contents: list, system_text: str, tool_declarations: list = None, complex_task: bool = False):
-    """Pillar A: Native Gemini multi-turn function calling with Pro -> Flash tiering & key rotation."""
+    """Pillar A: Native Gemini multi-turn function calling with safe turn-merging & key rotation."""
     global GEMINI_CALL_COUNT, LAST_GEMINI_ERROR
-    if not GEMINI_KEYS: LAST_GEMINI_ERROR = "No GEMINI_API_KEY"; return None
-    models = ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"] if complex_task else ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"]
-    payload = {"systemInstruction": {"parts": [{"text": system_text}]}, "contents": contents, "generationConfig": {"temperature": 0.2}}
+    if not GEMINI_KEYS:
+        LAST_GEMINI_ERROR = "No GEMINI_API_KEY"
+        return None
+
+    # Merge consecutive messages with the same role so Gemini API never returns HTTP 400
+    clean_contents = []
+    for turn in contents:
+        role = turn.get("role", "user")
+        parts = list(turn.get("parts") or [])
+        if not parts:
+            continue
+        if clean_contents and clean_contents[-1]["role"] == role:
+            clean_contents[-1]["parts"].extend(parts)
+        else:
+            clean_contents.append({"role": role, "parts": parts})
+    if not clean_contents or clean_contents[0]["role"] != "user":
+        clean_contents.insert(0, {"role": "user", "parts": [{"text": "Hello"}]})
+
+    models = (
+        ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+        if complex_task else
+        ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+    )
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_text}]},
+        "contents": clean_contents,
+        "generationConfig": {"temperature": 0.2},
+    }
     if tool_declarations:
         payload["tools"] = [{"functionDeclarations": tool_declarations}]
         payload["toolConfig"] = {"functionCallingConfig": {"mode": "AUTO"}}
+
     async with GEMINI_SEMAPHORE:
         async with aiohttp.ClientSession() as session:
             for model in models:
                 for _ in range(len(GEMINI_KEYS)):
                     api_key = next_gemini_key()
                     try:
-                        async with session.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}", json=payload, timeout=30) as resp:
+                        async with session.post(
+                            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
+                            json=payload, timeout=30
+                        ) as resp:
                             if resp.status == 200:
                                 GEMINI_CALL_COUNT += 1
                                 LAST_GEMINI_ERROR = f"OK ({model})"
                                 cands = (await resp.json()).get("candidates") or []
-                                if cands and cands[0].get("content"): return cands[0]["content"]
-                            elif resp.status in (404, 429, 503):
-                                LAST_GEMINI_ERROR = f"HTTP {resp.status} ({model})"; continue
+                                if cands and cands[0].get("content"):
+                                    return cands[0]["content"]
                             else:
-                                LAST_GEMINI_ERROR = f"HTTP {resp.status} ({model})"; break
+                                err_body = redact_secrets((await resp.text())[:140]).replace("\n", " ")
+                                LAST_GEMINI_ERROR = f"HTTP {resp.status} ({model}): {err_body}"
+                                if resp.status in (404, 429, 503):
+                                    continue
+                                break
                     except Exception as e:
-                        LAST_GEMINI_ERROR = redact_secrets(str(e))[:80]
+                        LAST_GEMINI_ERROR = redact_secrets(str(e))[:100]
     return None
 
 async def ask_gemini_json(prompt: str, cache_key: str = None):
@@ -2522,34 +2554,42 @@ async def execute_quality_offer_choice(choice_text: str) -> str:
     return f"⚠️ Selected <code>{chosen['label']}</code> on @{tb}, but no verified file arrived."
 
 async def run_autonomous_ai_agent(user_msg: str, event=None):
-    """Pillar A/C/D: Native multi-turn Gemini function-calling brain with TaskBudget, reflection & fallback."""
+    """Pillar A/C/D: Native multi-turn Gemini function-calling brain with instant stop & smart fallback."""
     async def _send_reply(html_text: str):
         if event is not None: await event.reply(html_text, parse_mode="HTML")
         else: await client.send_message("me", html_text, parse_mode="HTML")
 
     low = (user_msg or "").lower().strip()
+
+    # 1. INSTANT STOP / CANCEL (works immediately without waiting for LLM!)
+    if re.fullmatch(r"(?:stop(?:\s+it|\s+all|\s+now|\s+searching)?|cancel(?:\s+(?:it|all|the\s+(?:current\s+)?search))?|abort|halt|pause)", low):
+        out = await dispatch_native_tool("system_control", {"op": "stop"}, user_msg)
+        WORKING_MEMORY.append({"role": "user", "text": user_msg})
+        WORKING_MEMORY.append({"role": "assistant", "text": out})
+        await _send_reply(f"🛑 <b>{out}</b>")
+        return
+
     WORKING_MEMORY.append({"role": "user", "text": user_msg})
 
-    # Fast-path interactive quality selection
+    # 2. Fast-path interactive quality selection
     if ACTIVE_QUALITY_OFFER and (re.fullmatch(r"\d{1,2}", low) or re.search(r"\b(?:pick|choose|get|select|send)\s+(?:option\s*)?(?:\d{1,2}|best|144p|240p|360p|480p|540p|576p|720p|1080p|1440p|2160p|4k)\b", low)):
         out = await execute_quality_offer_choice(user_msg)
         WORKING_MEMORY.append({"role": "assistant", "text": out})
         await _send_reply(out); return
 
-    # Build structured multi-turn contents from WORKING_MEMORY
+    # 3. Build structured multi-turn contents from WORKING_MEMORY
     contents = []
     for item in list(WORKING_MEMORY)[-10:]:
         role = "model" if item["role"] == "assistant" else "user"
         prefix = "[SYSTEM EVENT] " if item["role"] == "system_event" else ""
         contents.append({"role": role, "parts": [{"text": f"{prefix}{item['text']}"}]})
 
-    # Route complex planning / multi-step / recovery orders to gemini-2.5-pro; simple ones to gemini-2.5-flash
     complex_task = bool(len(low.split()) >= 8 or any(w in low for w in ["trending", "repopulate", "refill", "missing", "amharic", "season", "rest", "delete", "rename", "schedule", "why", "analyze", "fix", "all"]))
     sys_prompt = build_dynamic_system_prompt()
     seen_calls = set()
 
     if GEMINI_KEYS:
-        for _ in range(8):  # TaskBudget: max 8 LLM turns
+        for _ in range(8):
             model_content = await call_gemini_native(contents, sys_prompt, AGENT_TOOL_DECLARATIONS, complex_task=complex_task)
             if not model_content: break
             parts = model_content.get("parts") or []
@@ -2564,12 +2604,11 @@ async def run_autonomous_ai_agent(user_msg: str, event=None):
                 break
 
             contents.append(model_content)
-            # Execute independent function calls in parallel with loop-reflection guardrail
             async def _run_one(fc):
                 fn_name, fn_args = fc.get("name", ""), fc.get("args") or {}
                 sig = f"{fn_name}:{json.dumps(fn_args, sort_keys=True)}"
                 if sig in seen_calls:
-                    return {"functionResponse": {"name": fn_name, "response": {"result": "LOOP_REFLECTION: You already executed this exact call with identical arguments. Do not repeat it; adapt or report the exact result."}}}
+                    return {"functionResponse": {"name": fn_name, "response": {"result": "LOOP_REFLECTION: Already ran this exact call. Adapt or report result."}}}
                 seen_calls.add(sig)
                 try: res_str = await dispatch_native_tool(fn_name, fn_args, user_msg)
                 except Exception as e: res_str = f"TOOL_ERROR: {redact_secrets(e)}"
@@ -2577,9 +2616,9 @@ async def run_autonomous_ai_agent(user_msg: str, event=None):
 
             fn_responses = await asyncio.gather(*[_run_one(fc) for fc in fn_calls[:4]])
             contents.append({"role": "user", "parts": list(fn_responses)})
-            complex_task = False  # After planning turn, use fast Flash for follow-up tool turns
+            complex_task = False
 
-    # Smart offline fallback if Gemini API keys are exhausted or unavailable
+    # 4. Safe offline fallback (ONLY triggers on explicit intents — NEVER searches "Hey", "No", or chat!)
     if re.search(r"\b(?:trend\w*|popular|top)\b.*\b(?:series|shows?|tv|movies?|anime)\b", low):
         yr = extract_year_from_text(user_msg)
         mt = "tv" if any(w in low for w in ["series", "show", "tv", "anime"]) else "movie"
@@ -2587,14 +2626,22 @@ async def run_autonomous_ai_agent(user_msg: str, event=None):
         if items:
             lines = [f"🔥 <b>Trending {'Series' if mt == 'tv' else 'Movies'}{f' ({yr})' if yr else ''}:</b>"] + [f"• <b>{x['title']}</b> ({x['year'] or '?'}) — ⭐ {x['rating']}" for x in items]
             await _send_reply("\n".join(lines)); return
+
     if re.search(r"\brepopulate\b.*\bindex\b|\brebuild\b.*\bindex\b", low):
         r = await rebuild_series_index_channel(refill_missing=("refill" in low or "missing" in low or "all" in low))
         await _send_reply(f"✅ Rebuilt <code>{r['cards']}</code> Series Cards! Refill queued: <code>{len(r['refill_queued'])}</code>"); return
-    parsed = parse_smart_user_command(user_msg)
-    if parsed["title"] and normalize_title_key(parsed["title"]) != "unknown":
-        out = await dispatch_native_tool("queue_media_download", {"title": parsed["title"], "year": parsed.get("year"), "media_type": parsed.get("media_type"), "seasons": parsed.get("seasons"), "episodes": parsed.get("episodes"), "quality_pref": parsed.get("quality_pref"), "language_pref": parsed.get("language_pref"), "audio_pref": parsed.get("audio_pref"), "show_qualities_only": parsed.get("show_qualities_only")}, user_msg)
-        await _send_reply(f"⏳ <b>{out}</b>"); return
-    await _send_reply(f"🤖 Ready! (Gemini status: <code>{LAST_GEMINI_ERROR}</code>)")
+
+    intent_m = re.search(r"\b(?:find|search(?:\s+for)?|get|download|fetch|finish|complete)\s+(.+)$", user_msg.strip(), re.I)
+    if intent_m:
+        parsed = parse_smart_user_command(intent_m.group(1).strip())
+        if parsed["title"] and normalize_title_key(parsed["title"]) != "unknown":
+            out = await dispatch_native_tool("queue_media_download", {"title": parsed["title"], "year": parsed.get("year"), "media_type": parsed.get("media_type"), "seasons": parsed.get("seasons"), "episodes": parsed.get("episodes"), "quality_pref": parsed.get("quality_pref"), "language_pref": parsed.get("language_pref"), "audio_pref": parsed.get("audio_pref"), "show_qualities_only": parsed.get("show_qualities_only")}, user_msg)
+            await _send_reply(f"⏳ <b>{out}</b>"); return
+
+    await _send_reply(
+        f"👋 I'm here! (Gemini didn't respond — reason: <code>{LAST_GEMINI_ERROR}</code>)\n"
+        f"<i>Send <code>.addgemini YOUR_KEY</code> if your key hit quota, or tell me e.g. <code>finish Teen Wolf</code> / <code>trending series in 2025</code>.</i>"
+    )
 
 @client.on(events.NewMessage(outgoing=True))
 async def on_outgoing_trigger(event):
