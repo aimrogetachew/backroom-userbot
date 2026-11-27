@@ -731,14 +731,49 @@ def next_gemini_key() -> str:
     GEMINI_KEY_INDEX += 1
     return k
 
+async def discover_live_gemini_models(session: aiohttp.ClientSession, api_key: str) -> list:
+    """Dynamically fetches live generateContent Gemini models so retired model names never break the bot."""
+    global DISCOVERED_GEMINI_MODELS
+    if DISCOVERED_GEMINI_MODELS:
+        return DISCOVERED_GEMINI_MODELS
+    fallback = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-2.5-pro"]
+    try:
+        async with session.get(
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
+            headers={"x-goog-api-key": api_key}, timeout=10
+        ) as resp:
+            if resp.status == 200:
+                good = []
+                bad_words = ("embedding", "imagen", "veo", "tts", "audio", "live", "aqa", "robotics", "learnlm", "nano", "bison", "gecko", "1.0", "1.5", "2.0")
+                for m in ((await resp.json()).get("models") or []):
+                    if "generateContent" not in (m.get("supportedGenerationMethods") or []):
+                        continue
+                    mn = (m.get("name") or "").replace("models/", "").strip()
+                    if not mn.startswith("gemini-") or any(b in mn.lower() for b in bad_words):
+                        continue
+                    good.append(mn)
+                if good:
+                    # Prefer newest flash models first, then flash-lite / pro / gemini-4
+                    def _score(name: str):
+                        nums = re.findall(r"\d+(?:\.\d+)?", name)
+                        ver = float(nums[0]) if nums else 0.0
+                        is_flash = 2 if ("flash" in name and "lite" not in name) else (1 if "flash-lite" in name else 0)
+                        is_stable = 0 if any(x in name for x in ("exp", "preview")) else 1
+                        return (is_flash, is_stable, ver, name)
+                    ranked = sorted(list(dict.fromkeys(good)), key=_score, reverse=True)
+                    DISCOVERED_GEMINI_MODELS = ranked[:6]
+                    return DISCOVERED_GEMINI_MODELS
+    except Exception:
+        pass
+    return fallback
+
 async def call_gemini_native(contents: list, system_text: str, tool_declarations: list = None, complex_task: bool = False):
-    """Pillar A: Native Gemini multi-turn function calling with safe turn-merging & key rotation."""
+    """Pillar A: Native Gemini multi-turn function calling with live model discovery & AQ. key support."""
     global GEMINI_CALL_COUNT, LAST_GEMINI_ERROR
     if not GEMINI_KEYS:
         LAST_GEMINI_ERROR = "No GEMINI_API_KEY"
         return None
 
-    # Merge consecutive messages with the same role so Gemini API never returns HTTP 400
     clean_contents = []
     for turn in contents:
         role = turn.get("role", "user")
@@ -752,11 +787,6 @@ async def call_gemini_native(contents: list, system_text: str, tool_declarations
     if not clean_contents or clean_contents[0]["role"] != "user":
         clean_contents.insert(0, {"role": "user", "parts": [{"text": "Hello"}]})
 
-    models = (
-        ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
-        if complex_task else
-        ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
-    )
     payload = {
         "systemInstruction": {"parts": [{"text": system_text}]},
         "contents": clean_contents,
@@ -768,28 +798,37 @@ async def call_gemini_native(contents: list, system_text: str, tool_declarations
 
     async with GEMINI_SEMAPHORE:
         async with aiohttp.ClientSession() as session:
-            for model in models:
-                for _ in range(len(GEMINI_KEYS)):
-                    api_key = next_gemini_key()
-                    try:
-                        async with session.post(
-                            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
-                            json=payload, timeout=30
-                        ) as resp:
-                            if resp.status == 200:
-                                GEMINI_CALL_COUNT += 1
-                                LAST_GEMINI_ERROR = f"OK ({model})"
-                                cands = (await resp.json()).get("candidates") or []
-                                if cands and cands[0].get("content"):
-                                    return cands[0]["content"]
-                            else:
-                                err_body = redact_secrets((await resp.text())[:140]).replace("\n", " ")
-                                LAST_GEMINI_ERROR = f"HTTP {resp.status} ({model}): {err_body}"
-                                if resp.status in (404, 429, 503):
-                                    continue
-                                break
-                    except Exception as e:
-                        LAST_GEMINI_ERROR = redact_secrets(str(e))[:100]
+            for _ in range(len(GEMINI_KEYS)):
+                api_key = next_gemini_key()
+                models = await discover_live_gemini_models(session, api_key)
+                if complex_task:
+                    # Put highest-capability pro/argon/carbon or newest flash first for complex orders
+                    models = sorted(models, key=lambda m: (1 if any(k in m for k in ("pro", "argon", "carbon")) else 0), reverse=True)
+                for model in models:
+                    endpoints = [
+                        (f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent", {"x-goog-api-key": api_key}),
+                    ]
+                    if api_key.startswith("AQ."):
+                        endpoints.append(
+                            (f"https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent?key={api_key}", {})
+                        )
+                    for url, hdrs in endpoints:
+                        try:
+                            async with session.post(url, headers=hdrs, json=payload, timeout=30) as resp:
+                                if resp.status == 200:
+                                    GEMINI_CALL_COUNT += 1
+                                    LAST_GEMINI_ERROR = f"OK ({model})"
+                                    cands = (await resp.json()).get("candidates") or []
+                                    if cands and cands[0].get("content"):
+                                        return cands[0]["content"]
+                                else:
+                                    err_body = redact_secrets((await resp.text())[:140]).replace("\n", " ")
+                                    LAST_GEMINI_ERROR = f"HTTP {resp.status} ({model}): {err_body}"
+                                    if resp.status in (401, 403):
+                                        continue  # try Vertex Express endpoint for AQ. key
+                                    break
+                        except Exception as e:
+                            LAST_GEMINI_ERROR = redact_secrets(str(e))[:100]
     return None
 
 async def ask_gemini_json(prompt: str, cache_key: str = None):
