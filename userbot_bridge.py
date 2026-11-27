@@ -732,40 +732,34 @@ def next_gemini_key() -> str:
     return k
 
 async def discover_live_gemini_models(session: aiohttp.ClientSession, api_key: str) -> list:
-    """Dynamically fetches live generateContent Gemini models so retired model names never break the bot."""
+    """Returns only live free-tier-eligible Gemini text/agent models (no image/tts/paid-only models)."""
     global DISCOVERED_GEMINI_MODELS
     if DISCOVERED_GEMINI_MODELS:
         return DISCOVERED_GEMINI_MODELS
-    fallback = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-2.5-pro"]
+    preferred = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash"]
     try:
         async with session.get(
             "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
             headers={"x-goog-api-key": api_key}, timeout=10
         ) as resp:
             if resp.status == 200:
-                good = []
-                bad_words = ("embedding", "imagen", "veo", "tts", "audio", "live", "aqa", "robotics", "learnlm", "nano", "bison", "gecko", "1.0", "1.5", "2.0")
+                avail = set()
+                bad = ("image", "imagen", "veo", "tts", "audio", "live", "embedding", "vision", "computer", "robotics", "learnlm", "nano", "aqa", "bison", "gecko", "preview", "exp")
                 for m in ((await resp.json()).get("models") or []):
                     if "generateContent" not in (m.get("supportedGenerationMethods") or []):
                         continue
                     mn = (m.get("name") or "").replace("models/", "").strip()
-                    if not mn.startswith("gemini-") or any(b in mn.lower() for b in bad_words):
-                        continue
-                    good.append(mn)
-                if good:
-                    # Prefer newest flash models first, then flash-lite / pro / gemini-4
-                    def _score(name: str):
-                        nums = re.findall(r"\d+(?:\.\d+)?", name)
-                        ver = float(nums[0]) if nums else 0.0
-                        is_flash = 2 if ("flash" in name and "lite" not in name) else (1 if "flash-lite" in name else 0)
-                        is_stable = 0 if any(x in name for x in ("exp", "preview")) else 1
-                        return (is_flash, is_stable, ver, name)
-                    ranked = sorted(list(dict.fromkeys(good)), key=_score, reverse=True)
-                    DISCOVERED_GEMINI_MODELS = ranked[:6]
+                    if mn.startswith("gemini-") and not any(b in mn.lower() for b in bad):
+                        avail.add(mn)
+                ordered = [m for m in preferred if m in avail]
+                if not ordered:
+                    ordered = sorted([m for m in avail if "flash" in m], reverse=True)
+                if ordered:
+                    DISCOVERED_GEMINI_MODELS = ordered[:5]
                     return DISCOVERED_GEMINI_MODELS
     except Exception:
         pass
-    return fallback
+    return preferred
 
 WORKING_GEMINI_COMBO = None   # (api_key, model, is_vertex)
 DEAD_GEMINI_KEYS = {}         # api_key -> retry_after_ts
@@ -850,7 +844,7 @@ async def call_gemini_native(contents: list, system_text: str, tool_declarations
         key_auth_failed = 0
         for model in models:
             payload["generationConfig"] = _build_gen_config(model, complex_task)
-            modes = [False, True] if api_key.startswith("AQ.") else [False]
+            modes = [False]  # AQ. AI Studio keys use generativelanguage.googleapis.com directly
             for is_v in modes:
                 url, hdrs = _endpoint_for(api_key, model, is_v)
                 try:
