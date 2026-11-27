@@ -846,7 +846,7 @@ async def call_gemini_native(contents: list, system_text: str, tool_declarations
     now = time.time()
     live_keys = [k for k in GEMINI_KEYS if DEAD_GEMINI_KEYS.get(k, 0) <= now] or list(GEMINI_KEYS)
     for api_key in live_keys:
-        models = (await discover_live_gemini_models(session, api_key))[:2]
+        models = (await discover_live_gemini_models(session, api_key))[:6]
         key_auth_failed = 0
         for model in models:
             payload["generationConfig"] = _build_gen_config(model, complex_task)
@@ -868,7 +868,7 @@ async def call_gemini_native(contents: list, system_text: str, tool_declarations
                             if resp.status in (401, 403):
                                 key_auth_failed += 1
                                 continue
-                            break
+                            break  # moves immediately to next model (e.g. gemini-3.5-flash-lite)
                 except Exception as e:
                     LAST_GEMINI_ERROR = redact_secrets(str(e))[:90]
             if key_auth_failed >= len(modes):
@@ -976,7 +976,7 @@ async def fetch_meta(title: str, target_year: int = None, force_type: str = None
                             if d.get("Type") == "series": is_series = True
             except Exception: pass
 
-    if (not genres or not tmdb_id) and GEMINI_KEYS and len(title.strip()) >= 3:
+    if (not genres and not tmdb_id and not rating) and GEMINI_KEYS and len(title.strip()) >= 4:
         ai_m = await ask_gemini_json(f'Identify real movie/series from "{title}". JSON: {{"official_title":"","year":null,"genres":"","original_language":"en","is_series":false,"plot":""}}', cache_key=f"ident:{clean}")
         if isinstance(ai_m, dict) and ai_m.get("official_title"):
             if not tmdb_id: pub = ai_m["official_title"]
