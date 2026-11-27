@@ -1064,7 +1064,8 @@ async def update_series_index_card(meta: dict, ep_tag: str, force_resend: bool =
     sset.add(sc); s_list = sorted(list(sset))
     btns = [{"text": f"📺 Season {int(x[1:]) if x[1:].isdigit() else 1:02d} ↗", "url": f"https://t.me/{ab['username']}?start=season_{slug}_{x}", "style": "primary"} for x in s_list]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)] + [GREEN_BRAND_ROW]
-    card = f"📺 <b>{pub}{f' ({meta[\"year\"]})' if meta.get('year') else ''}</b>\n🎭 <b>Genre:</b> {meta.get('genres') or 'Series'} • ⭐ <b>{meta.get('rating') or 'HD'}</b>\n📦 <b>Seasons:</b> <code>{', '.join(s_list)}</code>\n\n👇 <i>Tap a Season below to choose available qualities inside the bot!</i>"
+    yr_str = f" ({meta['year']})" if meta.get("year") else ""
+    card = f"📺 <b>{pub}{yr_str}</b>\n🎭 <b>Genre:</b> {meta.get('genres') or 'Series'} • ⭐ <b>{meta.get('rating') or 'HD'}</b>\n📦 <b>Seasons:</b> <code>{', '.join(s_list)}</code>\n\n👇 <i>Tap a Season below to choose available qualities inside the bot!</i>"
     tok = BOT_POOL[0]["token"]
     try:
         if emid and force_resend:
@@ -1898,7 +1899,12 @@ def inspect_bot_message(msg) -> dict:
 
 async def ai_choose_button_from_live_menu(insp: dict, goal: str, clicked: set):
     if not GEMINI_KEYS or not insp.get("buttons"): return None
-    bl = [f"  {i}: \"{b['text']}\" (kind={b['kind']}){' [USED]' if f'{insp[\"msg\"].id}:{b[\"text\"]}' in clicked else ''}" for i, b in enumerate(insp["buttons"])]
+    mid = insp["msg"].id
+    bl = []
+    for i, b in enumerate(insp["buttons"]):
+        btxt = b["text"]
+        used = " [USED]" if f"{mid}:{btxt}" in clicked else ""
+        bl.append(f'  {i}: "{btxt}" (kind={b["kind"]}){used}')
     res = await ask_gemini_json(f"Goal: {goal}\nBot Message:\n{insp['text'][:350]}\nButtons:\n" + "\n".join(bl) + '\nPick best index (or -1). JSON: {"button_index": 0}')
     if isinstance(res, dict) and isinstance(res.get("button_index"), int) and 0 <= res["button_index"] < len(insp["buttons"]):
         return insp["buttons"][res["button_index"]]
