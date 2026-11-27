@@ -766,12 +766,15 @@ DEAD_GEMINI_KEYS = {}         # api_key -> retry_after_ts
 GEMINI_HTTP_SESSION = None
 
 def _build_gen_config(model: str, complex_task: bool = False) -> dict:
-    cfg = {"temperature": 0.2, "maxOutputTokens": 900 if complex_task else 450}
+    """High token headroom so thinking never starves visible text or tool calls."""
+    cfg = {"temperature": 0.2, "maxOutputTokens": 2048}
     ml = (model or "").lower()
+    if "lite" in ml:
+        return cfg  # flash-lite is fastest & cleanest without extra thinking overhead
     if ml.startswith(("gemini-3", "gemini-4")):
-        cfg["thinkingConfig"] = {"thinkingLevel": "medium" if complex_task else "low"}
+        cfg["thinkingConfig"] = {"thinkingLevel": "low"}
     elif "2.5-flash" in ml:
-        cfg["thinkingConfig"] = {"thinkingBudget": 512 if complex_task else 0}
+        cfg["thinkingConfig"] = {"thinkingBudget": 256 if complex_task else 0}
     return cfg
 
 async def call_gemini_native(contents: list, system_text: str, tool_declarations: list = None, complex_task: bool = False):
@@ -2111,7 +2114,8 @@ async def on_media_arrival(event):
     ep = job.get("ep_tag") or extract_season_ep_tag(comb, job.get("season_tag", "S01"))
     rt = extract_resolution_tag(comb, job.get("res_tag", "")) or "STD"
     tk = job_clean or pk
-    vk = ("AMH_DUB_" if is_amh_dub else "") + extract_movie_variant_key(comb, rt, sp["audio_tier"])
+    # For movies, keep 1 best copy per resolution (480P / 720P / 1080P / 2160P) instead of 36 codec duplicates!
+    vk = ("AMH_DUB_" if is_amh_dub else "") + (rt if ep == "MOVIE" else extract_movie_variant_key(comb, rt, sp["audio_tier"]))
 
     ex = get_stored_file_record(pk, ep, vk) or get_stored_file_record(tk, ep, vk)
     if ex:
@@ -2157,7 +2161,7 @@ async def download_from_grid(initial_msg, query: str, season_num: int, active_re
                 if rem is not None: continue
                 ep = "MOVIE"
             br, bt = extract_resolution_tag(txt, active_res or "") or "STD", extract_audio_tier(txt)
-            vk = extract_movie_variant_key(txt, br, bt)
+            vk = br if ep == "MOVIE" else extract_movie_variant_key(txt, br, bt)
             sc = score_quality_for_preferences(it.get("quality"), txt, q_pref, l_pref, a_pref) + it.get("size_mb", 0.0) * 0.1
             ik = (ep, br, vk, en)
             if ik not in bmap: order.append(ik); bmap[ik] = (sc, it["btn"], bt)
