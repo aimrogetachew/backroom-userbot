@@ -1100,18 +1100,56 @@ def _turso_arg(v):
     if isinstance(v, float): return {"type": "float", "value": v}
     return {"type": "text", "value": str(v)}
 
+WEBHOOK_SECRET = (os.environ.get("TELEGRAM_WEBHOOK_SECRET") or os.environ.get("WEBHOOK_SECRET") or "").strip()
+
+async def send_worker_bulk_batch(session: aiohttp.ClientSession, items: list, finalize: bool = False) -> bool:
+    if not WEBHOOK_SECRET:
+        return False
+    base = (WEB_API_URL or "https://thebackroom.lol").rstrip("/")
+    try:
+        async with session.post(
+            f"{base}/api/v1/admin/bulk-sync",
+            headers={
+                "Content-Type": "application/json",
+                "X-Sync-Secret": WEBHOOK_SECRET,
+                "X-Requested-With": "XMLHttpRequest"
+            },
+            json={"items": items, "finalize": finalize},
+            timeout=30
+        ) as r:
+            if r.status != 200:
+                print(f"⚠️ Worker bulk-sync HTTP {r.status}: {(await r.text())[:200]}")
+                return False
+            d = await r.json()
+            return bool(d and d.get("success"))
+    except Exception as e:
+        print(f"⚠️ Worker bulk-sync error: {e}")
+        return False
+
 async def turso_pipeline_batch(session: aiohttp.ClientSession, stmts: list) -> bool:
     if not stmts or not TURSO_DATABASE_URL or not TURSO_AUTH_TOKEN: return False
     base = re.sub(r"^(?:libsql|turso)://", "https://", TURSO_DATABASE_URL, flags=re.I).rstrip("/")
     reqs = [{"type": "execute", "stmt": {"sql": sql, "args": [_turso_arg(a) for a in args]}} for sql, args in stmts]
     reqs.append({"type": "close"})
-    async with session.post(
-        f"{base}/v2/pipeline",
-        headers={"Authorization": f"Bearer {TURSO_AUTH_TOKEN}", "Content-Type": "application/json"},
-        json={"requests": reqs},
-        timeout=25
-    ) as r:
-        return r.status == 200
+    try:
+        async with session.post(
+            f"{base}/v2/pipeline",
+            headers={"Authorization": f"Bearer {TURSO_AUTH_TOKEN}", "Content-Type": "application/json"},
+            json={"requests": reqs},
+            timeout=25
+        ) as r:
+            if r.status != 200:
+                print(f"⚠️ Turso HTTP {r.status}: {(await r.text())[:200]}")
+                return False
+            data = await r.json()
+            errs = [x.get("error", {}).get("message") for x in (data.get("results") or []) if x.get("type") == "error"]
+            if errs:
+                print(f"⚠️ Turso SQL error(s): {errs[:3]}")
+                return False
+            return True
+    except Exception as e:
+        print(f"⚠️ Turso request error: {e}")
+        return False
 
 def _phonetic_key_py(s: str) -> str:
     base = re.sub(r"^the\s+", "", normalize_title_key(s))
@@ -1154,18 +1192,20 @@ async def fetch_tmdb_full_for_turso(session: aiohttp.ClientSession, clean_t: str
                         if gnames: out["genre"] = ", ".join(gnames)
                         ol = (hit.get("original_language") or "").lower()
                         if ol in ORIG_LANG_MAP: out["lang"] = ORIG_LANG_MAP[ol]
-            await asyncio.sleep(0.06)  # ~16 req/sec safe TMDb pacing
+            await asyncio.sleep(0.06)
         except Exception: pass
     save_db_cached_meta(ck, out)
     return out
 
-async def bulk_sync_channels_to_turso(target_filter: str = "all", limit_per_channel: int = 1000) -> dict:
+async def bulk_sync_channels_to_turso(target_filter: str = "all", limit_per_channel: int = None) -> dict:
     global SYNCTURSO_RUNNING, SYNCTURSO_STOP
     if SYNCTURSO_RUNNING: return {"ok": False, "msg": "Already running! Send .syncturso stop to halt."}
-    if not TURSO_DATABASE_URL or not TURSO_AUTH_TOKEN: return {"ok": False, "msg": "Set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN in Render env first!"}
+    use_worker = bool(WEBHOOK_SECRET)
+    if not use_worker and (not TURSO_DATABASE_URL or not TURSO_AUTH_TOKEN):
+        return {"ok": False, "msg": "Set TELEGRAM_WEBHOOK_SECRET (recommended for D1+Turso) or TURSO_DATABASE_URL + TURSO_AUTH_TOKEN in Render env!"}
 
     SYNCTURSO_RUNNING, SYNCTURSO_STOP = True, False
-    indexed_files, unique_titles, batches_sent = 0, set(), 0
+    indexed_files, unique_titles, batches_sent, batch_errors = 0, set(), 0, 0
     try:
         await sync_created_channels_from_dialogs()
         ch_map = load_all_channels_from_db()
@@ -1179,7 +1219,7 @@ async def bulk_sync_channels_to_turso(target_filter: str = "all", limit_per_chan
 
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         now_ep = int(datetime.now(timezone.utc).timestamp())
-        sql_batch = []
+        sql_batch, worker_batch = [], []
 
         async with aiohttp.ClientSession() as session:
             for cid in target_cids:
@@ -1225,38 +1265,61 @@ async def bulk_sync_channels_to_turso(target_filter: str = "all", limit_per_chan
                             "originalLanguage": meta["lang"], "Country": meta["country"],
                             "sourcesAttribution": ["TMDB"] if meta["tmdb_id"] else ["Catalog"]
                         })
+                        copy_uid = f"copy_{cid}_{m.id}"
+                        unique_titles.add((norm_pub, final_yr))
 
-                        if (norm_pub, final_yr) not in unique_titles:
-                            unique_titles.add((norm_pub, final_yr))
+                        if use_worker:
+                            worker_batch.append({
+                                "pub_title": pub_title, "norm_pub": norm_pub, "pk": pk,
+                                "final_yr": final_yr, "genre": meta["genre"], "plot": meta["plot"],
+                                "tmdb_rating": meta["tmdb_rating"], "poster": poster,
+                                "content_type": "series" if meta["is_series"] else "movie",
+                                "source": "TMDB" if meta["tmdb_id"] else "Catalog",
+                                "now_iso": now_iso, "raw_meta": raw_meta,
+                                "copy_uid": copy_uid, "cid": int(cid), "mid": int(m.id),
+                                "real_fn": real_fn, "sz": int(sz),
+                                "media_type": "video" if m.video else "document",
+                                "mime": mime, "qual_label": qual_label,
+                                "raw_caption": (m.text or "")[:1500], "s_num": s_num, "e_num": e_num
+                            })
+                            if len(worker_batch) >= 35:
+                                if await send_worker_bulk_batch(session, worker_batch, False): batches_sent += 1
+                                else: batch_errors += 1
+                                worker_batch.clear()
+                        else:
                             sql_batch.append((
                                 "INSERT INTO movies (title, normalized_title, phonetic_key, original_title, official_title, release_year, genre, plot, tmdb_rating, poster_url, content_type, metadata_source, metadata_verified_at, metadata_json) "
-                                "VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14) "
-                                "ON CONFLICT(normalized_title, release_year) DO UPDATE SET phonetic_key=COALESCE(NULLIF(movies.phonetic_key,''),excluded.phonetic_key), poster_url=CASE WHEN movies.poster_locked=1 THEN movies.poster_url ELSE COALESCE(excluded.poster_url,movies.poster_url) END, genre=COALESCE(movies.genre,excluded.genre), plot=COALESCE(movies.plot,excluded.plot), tmdb_rating=COALESCE(movies.tmdb_rating,excluded.tmdb_rating), metadata_json=COALESCE(movies.metadata_json,excluded.metadata_json)",
+                                "SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14 "
+                                "WHERE NOT EXISTS (SELECT 1 FROM movies WHERE normalized_title=?2 AND COALESCE(release_year,0)=COALESCE(?6,0))",
                                 [pub_title, norm_pub, pk, pub_title, pub_title, final_yr, meta["genre"], meta["plot"], meta["tmdb_rating"], poster, "series" if meta["is_series"] else "movie", "TMDB" if meta["tmdb_id"] else "Catalog", now_iso, raw_meta]
                             ))
-
-                        copy_uid = f"copy_{cid}_{m.id}"
-                        sql_batch.append((
-                            "INSERT INTO movie_files (movie_id, file_id, file_unique_id, storage_channel_id, storage_message_id, file_name, file_size, media_type, mime_type, quality, raw_caption, season_num, episode_num, is_available) "
-                            "SELECT id, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1 FROM movies WHERE normalized_title=?1 AND COALESCE(release_year,0)=COALESCE(?2,0) LIMIT 1 "
-                            "ON CONFLICT(file_unique_id) DO UPDATE SET storage_channel_id=excluded.storage_channel_id, storage_message_id=excluded.storage_message_id, quality=excluded.quality, is_available=1",
-                            [norm_pub, final_yr, copy_uid, copy_uid, int(cid), int(m.id), real_fn, int(sz), "video" if m.video else "document", mime, qual_label, (m.text or "")[:1500], s_num, e_num]
-                        ))
+                            sql_batch.append((
+                                "INSERT INTO movie_files (movie_id, file_id, file_unique_id, storage_channel_id, storage_message_id, file_name, file_size, media_type, mime_type, quality, raw_caption, season_num, episode_num, is_available) "
+                                "SELECT id, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1 FROM movies WHERE normalized_title=?1 AND COALESCE(release_year,0)=COALESCE(?2,0) LIMIT 1 "
+                                "ON CONFLICT(file_unique_id) DO UPDATE SET storage_channel_id=excluded.storage_channel_id, storage_message_id=excluded.storage_message_id, quality=excluded.quality, is_available=1",
+                                [norm_pub, final_yr, copy_uid, copy_uid, int(cid), int(m.id), real_fn, int(sz), "video" if m.video else "document", mime, qual_label, (m.text or "")[:1500], s_num, e_num]
+                            ))
+                            if len(sql_batch) >= 100:
+                                if await turso_pipeline_batch(session, sql_batch): batches_sent += 1
+                                else: batch_errors += 1
+                                sql_batch.clear()
                         indexed_files += 1
+                except Exception as ch_err:
+                    print(f"⚠️ Channel {cid} scan error: {ch_err}")
 
-                        if len(sql_batch) >= 120:
-                            await turso_pipeline_batch(session, sql_batch)
-                            sql_batch.clear(); batches_sent += 1
-                except Exception: pass
-
-            if sql_batch:
-                await turso_pipeline_batch(session, sql_batch); batches_sent += 1
-            # Tell Web.js to refresh its home snapshot immediately!
-            await turso_pipeline_batch(session, [
-                ("DELETE FROM metadata_cache WHERE cache_key IN ('catalog_4h_snapshot','home_rails_snapshot')", []),
-                ("INSERT INTO platform_settings (key, value, updated_at) VALUES ('catalog_dirty', '1', ?1) ON CONFLICT(key) DO UPDATE SET value='1', updated_at=?1", [now_iso])
-            ])
-        return {"ok": True, "files": indexed_files, "titles": len(unique_titles), "batches": batches_sent, "channels": len(target_cids)}
+            if use_worker:
+                if await send_worker_bulk_batch(session, worker_batch, True): batches_sent += 1
+                else: batch_errors += 1
+            else:
+                if sql_batch:
+                    if await turso_pipeline_batch(session, sql_batch): batches_sent += 1
+                    else: batch_errors += 1
+                await turso_pipeline_batch(session, [
+                    ("INSERT INTO movies_fts(movies_fts) VALUES('rebuild')", []),
+                    ("DELETE FROM metadata_cache WHERE cache_key IN ('catalog_4h_snapshot','home_rails_snapshot')", []),
+                    ("INSERT INTO platform_settings (key, value, updated_at) VALUES ('catalog_dirty', '1', ?1) ON CONFLICT(key) DO UPDATE SET value='1', updated_at=?1", [now_iso])
+                ])
+        return {"ok": True, "mode": "Dual D1+Turso" if use_worker else "Turso Direct", "files": indexed_files, "titles": len(unique_titles), "batches": batches_sent, "errors": batch_errors, "channels": len(target_cids)}
     finally:
         SYNCTURSO_RUNNING = False
 
@@ -2023,32 +2086,14 @@ async def on_outgoing_trigger(event):
                 global SYNCTURSO_STOP
                 SYNCTURSO_STOP = True
                 await event.reply("🛑 <b>Stopping .syncturso...</b>", parse_mode="HTML"); return
-            await event.reply(f"⚡ <b>Direct Turso Bulk Sync Started</b> (<code>{arg}</code>)\n<i>Writing 100+ movies per batch straight into Turso (0 webhooks, 0 flood waits)...</i>", parse_mode="HTML")
+            await event.reply(f"⚡ <b>Full Bulk Sync Started</b> (<code>{arg}</code>)\n<i>Syncing ALL files to Cloudflare D1 + Turso backup...</i>", parse_mode="HTML")
             async def _run_turso():
-                res = await bulk_sync_channels_to_turso(arg, 1000)
+                res = await bulk_sync_channels_to_turso(arg, None)
                 if res.get("ok"):
-                    await client.send_message("me", f"✅ <b>.syncturso Complete!</b>\n• Channels: <code>{res['channels']}</code>\n• Unique Titles: <code>{res['titles']}</code>\n• Indexed Files: <code>{res['files']}</code>\n• Turso Batches: <code>{res['batches']}</code>", parse_mode="HTML")
+                    await client.send_message("me", f"✅ <b>.syncturso Complete!</b>\n• Mode: <code>{res.get('mode')}</code>\n• Channels: <code>{res['channels']}</code>\n• Unique Titles: <code>{res['titles']}</code>\n• Indexed Files: <code>{res['files']}</code>\n• Batches OK: <code>{res['batches']}</code> | Errors: <code>{res.get('errors', 0)}</code>", parse_mode="HTML")
                 else:
                     await client.send_message("me", f"⚠️ <b>.syncturso:</b> {res.get('msg')}", parse_mode="HTML")
             asyncio.create_task(_run_turso()); return
-      
-        if low.startswith(".syncbot"):
-            arg = text.split(maxsplit=1)[1].strip() if len(text.split()) > 1 else "all"
-            if arg.lower() == "stop": SYNCBOT_STOP = True; await event.reply("🛑 <b>Stopping .syncbot scan...</b>", parse_mode="HTML"); return
-            if arg.lower() == "reset":
-                conn = sqlite3.connect("storage_index.db"); conn.execute("DELETE FROM synced_to_web_bot"); conn.commit(); conn.close()
-                await event.reply("🧹 <b>Cleared .syncbot history!</b>", parse_mode="HTML"); return
-            await event.reply(f"📡 <b>Userbot ➔ Website Bot Scan Started</b> (<code>{arg}</code>)\n<i>Forwarding real videos at 2.8s pace to @{WEBSITE_BOT_USERNAME or 'UNSET'} + auto-dedup + Series Index sync...</i>", parse_mode="HTML")
-            async def _run_sync():
-                res = await sync_channels_to_website_bot(arg, 500)
-                if res.get("ok"):
-                    await client.send_message(
-                        "me",
-                        f"✅ <b>.syncbot Finished!</b>\n• Channels: <code>{res['channels']}</code> | Forwarded: <code>{res['forwarded']}</code>\n• Skipped: <code>{res['skipped']}</code> | Failed: <code>{res['failed']}</code> | Dups Deleted: <code>{res['dups_deleted']}</code>\n\n📂 <b>Files Found:</b>\n{res.get('files_summary') or 'None'}",
-                        parse_mode="HTML"
-                    )
-                else: await client.send_message("me", f"⚠️ <b>.syncbot:</b> {res.get('msg')}", parse_mode="HTML")
-            asyncio.create_task(_run_sync()); return
 
         if low.startswith(".dedup"):
             arg = text.split(maxsplit=1)[1].strip() if len(text.split()) > 1 else "all"
