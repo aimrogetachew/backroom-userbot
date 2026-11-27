@@ -1051,8 +1051,23 @@ def extract_tech_specs(filename="", caption="", file_size_bytes=0, meta=None, am
     mode = f"Multi Audio ({', '.join(langs[:5])})" if tier == 3 else (f"Dual Audio ({' + '.join(langs)})" if tier == 2 else f"{langs[0]} ({ac})")
     return {"real_filename": rfn, "quality": qual or "HD", "raw_quality": qual, "source": source, "codec": codec, "audio_mode": mode, "audio_tier": tier, "size_str": format_size_human(file_size_bytes), "duration": dur_m.group(1).strip() if dur_m else "", "for_tv": bool("x264" in codec), "audio_lines": [f"* {ac} — {l}" for l in langs]}
 
+class _SafeTemplateDict(dict):
+    def __missing__(self, key):
+        return ""
+
+def _get_live_caption_template() -> str:
+    try:
+        conn = sqlite3.connect("storage_index.db")
+        row = conn.execute("SELECT pref_value FROM owner_preferences WHERE pref_key='caption_template'").fetchone()
+        conn.close()
+        if row and row[0] and "{" in row[0]:
+            return row[0]
+    except Exception:
+        pass
+    return ""
+
 def build_final_caption(filename, caption, meta=None, file_size_bytes=0, ep_tag="MOVIE", amharic_dubbed: bool = False):
-    """Exact parity between original movies and Amharic Dubbed movies — ONLY Audio changes to Amharic Dubbed!"""
+    """Uses live owner_preferences['caption_template'] if set, otherwise your exact new clean format (with Amharic Dubbed audio-only parity)."""
     meta = meta or {}
     sp = extract_tech_specs(filename, caption, file_size_bytes, meta, amharic_dubbed=amharic_dubbed)
     dur = sp["duration"] or meta.get("runtime", "")
@@ -1060,23 +1075,50 @@ def build_final_caption(filename, caption, meta=None, file_size_bytes=0, ep_tag=
     pub_year = meta.get("year") or extract_year_from_text(filename)
     year_str = f" ({pub_year})" if pub_year and str(pub_year) not in pub_title else ""
     ep_str = f" - {ep_tag}" if ep_tag and ep_tag != "MOVIE" else ""
-    badge = " [Amharic Dubbed]" if amharic_dubbed else (" [Multi-Audio]" if sp["audio_tier"] == 3 else (" [Dual-Audio]" if sp["audio_tier"] == 2 else ""))
-    spec_tag = " ".join(p for p in [sp["raw_quality"] or sp["quality"], sp["source"], sp["codec"]] if p)
-    official_fn = f"{pub_title}{year_str}{ep_str}{badge} [{spec_tag}].mkv"
     orig_lang = ORIG_LANG_MAP.get((meta.get("language") or "").lower(), "")
+    specs_str = " • ".join(p for p in [sp["raw_quality"] or sp["quality"], sp["source"], sp["codec"], sp["size_str"]] if p)
+    audio_list_str = "\n".join(sp["audio_lines"][:8]) if sp["audio_lines"] else ""
 
-    lines = [f"🎬 <b>{pub_title}{year_str}{ep_str}</b>"]
+    # 1. If you customized the template via AI chat, render it dynamically!
+    live_tpl = _get_live_caption_template()
+    if live_tpl:
+        vals = _SafeTemplateDict({
+            "title": pub_title,
+            "year": str(pub_year or ""),
+            "file_name": f"{pub_title}{year_str}",
+            "title_line": f"{pub_title}{year_str}{ep_str}",
+            "ep": ep_tag if ep_tag != "MOVIE" else "",
+            "genres": meta.get("genres") or "",
+            "rating": meta.get("rating") or "",
+            "language": orig_lang,
+            "duration": dur,
+            "specs": specs_str,
+            "audio_track": sp["audio_mode"] or "",
+            "subtitles": "English",
+            "audio_list": audio_list_str,
+        })
+        try:
+            rendered = live_tpl.format_map(vals)
+            # Clean up any empty label lines & excessive blank lines
+            cleaned = [ln for ln in rendered.splitlines() if not re.fullmatch(r"\s*(?:🎭|⭐|🗣|<b>)?\s*(?:Genre|Rating|Language|Duration|Specs|Audio Track)\s*:?\s*(?:</b>)?\s*", ln, re.I)]
+            out = re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned)).strip()
+            if out:
+                return out
+        except Exception:
+            pass
+
+    # 2. Exact default format matching your Doctor X: Mafia in White template
+    lines = ["<b>File Name:</b>", f"<code>{pub_title}{year_str}</code>", ""]
     if meta.get("genres"): lines.append(f"🎭 <b>Genre:</b> {meta['genres']}")
     if meta.get("rating"): lines.append(f"⭐ <b>Rating:</b> {meta['rating']}")
     if orig_lang: lines.append(f"🗣 <b>Language:</b> {orig_lang}")
-    lines.extend(["", "<b>File Name:</b>", f"<code>{official_fn}</code>", ""])
+    lines.extend(["", f"🎬 <b>{pub_title}{year_str}{ep_str}</b>", ""])
     if dur: lines.append(f"<b>Duration:</b> {dur}")
-    lines.append(f"<b>Specs:</b> {' • '.join(p for p in [sp['raw_quality'] or sp['quality'], sp['source'], sp['codec'], sp['size_str']] if p)}")
+    lines.append(f"<b>Specs:</b> {specs_str}")
     if sp["audio_mode"]: lines.append(f"<b>Audio Track:</b> {sp['audio_mode']}")
-    lines.append("")
-    if sp["for_tv"]: lines.append("✅ Can be played on TV")
-    lines.append("💬 Subtitles: English")
-    if sp["audio_lines"]: lines.extend(["", "<b>Audio List:</b>"] + sp["audio_lines"][:8])
+    lines.extend(["", "💬 Subtitles: English"])
+    if audio_list_str:
+        lines.extend(["", "<b>Audio List:</b>", audio_list_str])
     return "\n".join(lines)
 
 def detect_category(filename, caption, meta, amharic_dubbed: bool = False):
@@ -2704,6 +2746,7 @@ def build_dynamic_system_prompt() -> str:
         f"LEARNED BOT PLAYBOOKS:\n{plays}\n"
         f"PERMANENT RULES:\n{rules or '- None'}\n"
         f"BEHAVIOR:\n"
+        f"- If owner gives a new file/caption format template, convert it using placeholders {{file_name}}, {{title_line}}, {{genres}}, {{rating}}, {{language}}, {{duration}}, {{specs}}, {{audio_track}}, {{subtitles}}, {{audio_list}} and save it via memory_upsert(scope='preference', key='caption_template', value=...) so uploads use it immediately.\n"
         f"- NEVER invent search results, trending lists, or video qualities — ALWAYS call your real tools (e.g. tmdb_discover_or_trending for 'trending series in 2025', storage_query for library questions, queue_media_download / search_tv_series_index to fetch).\n"
         f"- When owner mentions ONLY a series title (e.g. 'Teen Wolf'), omit 'seasons' so ALL seasons & multi-quality options download automatically. When owner specifies 'season 1 only' or 'seasons 3,4,5,6', pass that exact list.\n"
         f"- Keep replies super short and direct (1-3 lines unless listing results). Use Telegram HTML (<b>, <code>, <i>), NEVER markdown **bold**. Never expose tokens or secrets."
