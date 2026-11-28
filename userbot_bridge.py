@@ -57,6 +57,8 @@ BACKROOM_SERIES_CHANNEL = os.environ.get("BACKROOM_SERIES_CHANNEL", "thebackroom
 TV_SERIES_INDEX_HINT = os.environ.get("TV_SERIES_INDEX_CHANNEL", "TV Series Index").strip()
 AUTO_DELETE_SECONDS = max(60, int(os.environ.get("AUTO_DELETE_SECONDS", "600")))
 BANNER_IMAGE_URL = os.environ.get("BANNER_IMAGE_URL", "").strip()
+BANNER_CHANNEL_ID = int(os.environ.get("BANNER_CHANNEL_ID", "-1005867811640"))
+BANNER_MSG_ID = int(os.environ.get("BANNER_MSG_ID", "0"))
 BANNER_SOURCE_CHANNEL = os.environ.get("BANNER_SOURCE_CHANNEL", "Movie").strip()
 BANNER_LOCAL_PATH = "assets/backroom_banner.jpg"
 os.makedirs("assets", exist_ok=True)
@@ -1001,6 +1003,11 @@ def register_live_delta_listeners():
     """Keeps media_mirror + indexed_files_v4 synced in real time on every upload, edit, or delete."""
     @client.on(events.NewMessage())
     async def _on_chan_new(ev):
+        global BANNER_MSG_ID
+        if ev.chat_id == BANNER_CHANNEL_ID and ev.photo:
+            BANNER_MSG_ID = ev.message.id
+            return
+
         if ev.chat_id not in set(load_all_channels_from_db().values()): return
         rec = _extract_mirror_row(ev.chat_id, ev.message)
         if not rec: return
@@ -1845,82 +1852,45 @@ async def _bot_api_post(session: aiohttp.ClientSession, token: str, method: str,
     except Exception: return {}
 
 async def ensure_backroom_banner_ready():
-    """Downloads your 'Our image' banner from the 'Movie' channel once to assets/backroom_banner.jpg."""
-    if BANNER_IMAGE_URL or os.path.exists(BANNER_LOCAL_PATH):
-        return
+    """Unlocks copying, promotes delivery bots, and grabs the latest photo ID from Posters Channel."""
+    global BANNER_MSG_ID
     try:
-        matches = await resolve_dialog_or_channel(BANNER_SOURCE_CHANNEL)
-        if not matches:
-            return
-        _, cid, _ = matches[0]
-        async for m in client.iter_messages(cid, limit=15):
+        await client(ToggleNoForwardsRequest(peer=BANNER_CHANNEL_ID, enabled=False))
+    except Exception:
+        pass
+    await promote_all_bots_in_channel(BANNER_CHANNEL_ID)
+    try:
+        async for m in client.iter_messages(BANNER_CHANNEL_ID, limit=15):
             if m.photo:
-                if "our image" in (m.text or "").lower() or not os.path.exists(BANNER_LOCAL_PATH):
-                    await client.download_media(m.photo, file=BANNER_LOCAL_PATH)
-                    if "our image" in (m.text or "").lower():
-                        break
-        if os.path.exists(BANNER_LOCAL_PATH):
-            print(f"🖼️ Loaded Backroom banner from '{BANNER_SOURCE_CHANNEL}' -> {BANNER_LOCAL_PATH}")
+                BANNER_MSG_ID = m.id
+                print(f"🖼️ Banner ready from Posters Channel ({BANNER_CHANNEL_ID}, msg {m.id})")
+                return
     except Exception as e:
         print(f"⚠️ Banner load skipped: {redact_secrets(e)}")
 
-def _get_cached_banner_id(bot_username: str) -> str:
-    conn = sqlite3.connect("storage_index.db")
-    row = conn.execute("SELECT file_id FROM bot_banner_cache WHERE bot_username=?", (bot_username.lower(),)).fetchone()
-    conn.close()
-    return row[0] if row else ""
-
-def _save_cached_banner_id(bot_username: str, file_id: str):
-    if not bot_username or not file_id:
-        return
-    conn = sqlite3.connect("storage_index.db")
-    conn.execute("INSERT OR REPLACE INTO bot_banner_cache VALUES (?, ?)", (bot_username.lower(), file_id))
-    conn.commit()
-    conn.close()
-
 async def _send_banner_options_menu(session: aiohttp.ClientSession, tok: str, bot_username: str, chat_id: int, reply_to_msg_id: int, reply_markup: dict) -> dict:
-    """Sends your THE BACKROOM banner + 'Choose Options :' caption + full-width blue buttons."""
+    """Copies your Posters Channel photo with 'Choose Options :' caption + full-width blue buttons."""
     markup_json = json.dumps(reply_markup)
-    caption = "Choose Options :"
-    cached_id = _get_cached_banner_id(bot_username)
-
-    photo_ref = cached_id or BANNER_IMAGE_URL
-    if photo_ref:
-        res = await _bot_api_post(session, tok, "sendPhoto", {
+    if not BANNER_MSG_ID:
+        await ensure_backroom_banner_ready()
+    if BANNER_MSG_ID:
+        res = await _bot_api_post(session, tok, "copyMessage", {
             "chat_id": chat_id,
-            "photo": photo_ref,
-            "caption": caption,
+            "from_chat_id": BANNER_CHANNEL_ID,
+            "message_id": BANNER_MSG_ID,
+            "caption": "Choose Options :",
             "reply_to_message_id": reply_to_msg_id,
             "reply_markup": markup_json
         })
         if res.get("ok"):
             return res
-
-    if os.path.exists(BANNER_LOCAL_PATH):
-        try:
-            form = aiohttp.FormData()
-            form.add_field("chat_id", str(chat_id))
-            form.add_field("caption", caption)
-            form.add_field("reply_to_message_id", str(reply_to_msg_id))
-            form.add_field("reply_markup", markup_json)
-            with open(BANNER_LOCAL_PATH, "rb") as f:
-                form.add_field("photo", f.read(), filename="backroom_banner.jpg", content_type="image/jpeg")
-            async with session.post(f"https://api.telegram.org/bot{tok}/sendPhoto", data=form, timeout=18) as r:
-                res = await r.json()
-                if res.get("ok"):
-                    photos = (res.get("result") or {}).get("photo") or []
-                    if photos:
-                        _save_cached_banner_id(bot_username, photos[-1]["file_id"])
-                    return res
-        except Exception as e:
-            print(f"⚠️ Banner upload error on @{bot_username}: {redact_secrets(e)}")
-
     return await _bot_api_post(session, tok, "sendMessage", {
         "chat_id": chat_id,
-        "text": caption,
+        "text": "Choose Options :",
         "reply_to_message_id": reply_to_msg_id,
         "reply_markup": markup_json
     })
+
 
 async def poll_single_delivery_bot(bot_obj: dict):
     tok, buname, off = bot_obj["token"], bot_obj.get("username", ""), 0
@@ -5064,8 +5034,8 @@ async def main():
     await client.start()
     ME_USER_ID = (await client.get_me()).id
     await sync_created_channels_from_dialogs()
-    await ensure_backroom_banner_ready()
     await init_all_delivery_bots()
+    await ensure_backroom_banner_ready()
     asyncio.create_task(poll_store_bot())
     asyncio.create_task(auto_delete_worker())
     register_live_delta_listeners()
