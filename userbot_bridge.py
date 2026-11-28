@@ -1202,45 +1202,91 @@ async def publish_poster_and_movie(dest_channel: int, video_media, poster_media,
     return await publish_file_with_green_buttons(dest_channel, video_media, final_caption, is_series=False)
 
 async def harvest_channel_or_bot(source_ref: str, mode: str = "auto", limit: int = 20) -> str:
+    """Full-channel FloodWait-proof harvester (supports limit=0 for ALL files in channel/bot)."""
     matches = await resolve_dialog_or_channel(source_ref)
-    if not matches: return f"⚠️ Could not find channel/bot matching <code>{source_ref}</code>."
+    if not matches:
+        return f"⚠️ Could not find channel/bot matching <code>{source_ref}</code>."
     sk, sid, sname = matches[0]
     if mode == "auto":
         mode = "amharic_dubbed" if re.search(r"ትርጉም|በትርጉም|hindi_amharic|ህንድ|dub", f"{sname} {sk}".lower()) else ("amharic" if re.search(r"amharic|አማርኛ|ethiopi", f"{sname} {sk}".lower()) else "amharic_dubbed")
-    msgs = [m async for m in client.iter_messages(sid, limit=min(max(limit * 3, 25), 120))]
-    msgs.reverse()
-    pub_c, clicked_stores, skipped, p_media, p_txt = 0, set(), 0, None, ""
-    for m in msgs:
-        if pub_c >= limit: break
-        if is_harvested(sid, m.id): skipped += 1; continue
+
+    max_pub = None if (limit is None or int(limit) <= 0) else int(limit)
+    pub_c, clicked_stores, skipped, scanned = 0, set(), 0, 0
+
+    async for m in iter_channel_messages_safe(sid, limit=None):
+        if max_pub is not None and pub_c >= max_pub:
+            break
+        scanned += 1
+        if is_harvested(sid, m.id):
+            skipped += 1
+            continue
+
+        # 1. Promo post with '📁 Download ↗' button -> click/join linked Store channel or bot
         if m.buttons and not (m.video or (m.document and (m.file.size or 0) >= MIN_VIDEO_SIZE_BYTES)):
             for r in m.buttons:
                 for b in r:
                     bt, burl = (b.text or "").lower(), getattr(b, "url", None) or ""
                     if any(w in bt for w in ["download", "store", "get movie", "watch", "ፊልም"]):
                         if burl and "t.me/" in burl.lower():
-                            if "start=" in burl.lower(): await smart_click_button(b); await asyncio.sleep(2.5)
-                            elif burl not in clicked_stores: clicked_stores.add(burl); await auto_join_channel(burl); await asyncio.sleep(1.5)
-                        else: await smart_click_button(b); await asyncio.sleep(2.0)
-            if m.photo: p_media, p_txt = m.media, (m.text or "")
-            mark_harvested(sid, m.id); continue
-        is_img = bool(m.document and m.file and ((m.file.mime_type or "").startswith("image/") or (m.file.name or "").lower().endswith((".jpg", ".jpeg", ".png", ".webp"))))
-        if m.photo or is_img: p_media, p_txt = m.media, ((m.text or "") or (m.file.name if m.file else "")); continue
+                            if "start=" in burl.lower():
+                                await smart_click_button(b)
+                                await asyncio.sleep(2.5)
+                            elif burl not in clicked_stores:
+                                clicked_stores.add(burl)
+                                await auto_join_channel(burl)
+                                await asyncio.sleep(1.5)
+                        else:
+                            await smart_click_button(b)
+                            await asyncio.sleep(2.0)
+            mark_harvested(sid, m.id)
+            continue
+
+        # 2. Actual Video file -> pair adjacent poster (m.id - 1 or m.id + 1), fetch real TMDB/OMDb info, publish!
         if m.video or (m.document and (m.file.size or 0) >= MIN_VIDEO_SIZE_BYTES):
-            fn, sz, cap = (m.file.name if m.file else "") or "", (m.file.size if m.file else 0) or 0, m.text or ""
+            fn = (m.file.name if m.file else "") or ""
+            sz = (m.file.size if m.file else 0) or 0
+            cap = m.text or ""
+
+            # Peek neighbor messages for paired poster photo/JPG (handles both @Amharic_Films and ትርጉም BOT)
+            p_media, p_txt = None, ""
+            try:
+                neighbors = await client.get_messages(sid, ids=[m.id - 1, m.id + 1])
+                for nb in (neighbors or []):
+                    if not nb:
+                        continue
+                    is_img = bool(nb.photo or (nb.document and nb.file and ((nb.file.mime_type or "").startswith("image/") or (nb.file.name or "").lower().endswith((".jpg", ".jpeg", ".png", ".webp")))))
+                    if is_img:
+                        p_media = nb.media
+                        p_txt = (nb.text or "") or (nb.file.name if nb.file else "")
+                        break
+            except Exception:
+                pass
+
             hint = re.sub(r"@[A-Za-z0-9_]+|Share|ምርጥ\s*ፊልም", " ", p_txt or "", flags=re.I).strip()
             seed = clean_for_movie_lookup(fn) or clean_for_movie_lookup(hint) or fn or hint
             meta = await fetch_meta(seed, extract_year_from_text(fn), force_type="movie")
             amh_dub = (mode == "amharic_dubbed") and ((meta.get("language") or "").lower() != "am")
             tch = await get_or_create_genre_channel("amharic_dubbed" if amh_dub else "amharic")
-            vk = ("AMH_DUB_" if amh_dub else "AMH_") + extract_movie_variant_key(fn, extract_resolution_tag(fn, "HD"), 2 if amh_dub else 1)
-            if is_already_in_any_channel(normalize_title_key(meta.get("public_title") or seed), "MOVIE", vk):
-                mark_harvested(sid, m.id); skipped += 1; p_media, p_txt = None, ""; continue
-            sent = await publish_poster_and_movie(tch, m.media, p_media, build_final_caption(fn, cap, meta, sz, "MOVIE", amharic_dubbed=amh_dub), meta, amharic_dubbed=amh_dub)
+            rt = extract_resolution_tag(fn, "HD") or "HD"
+            vk = ("AMH_DUB_" if amh_dub else "AMH_") + rt
+
+            if await exists_live_in_storage(meta.get("public_title") or seed, "MOVIE", vk, dest_ch=tch):
+                mark_harvested(sid, m.id)
+                skipped += 1
+                continue
+
+            sent = await publish_poster_and_movie(
+                tch, m.media, p_media,
+                build_final_caption(fn, cap, meta, sz, "MOVIE", amharic_dubbed=amh_dub),
+                meta, amharic_dubbed=amh_dub
+            )
             if sent:
-                record_indexed_file(tch, sent.id, meta["public_title"], "MOVIE", extract_resolution_tag(fn, "HD") or "HD", vk, 2 if amh_dub else 1, fn or meta["public_title"])
-                mark_harvested(sid, m.id); pub_c += 1; p_media, p_txt = None, ""; await asyncio.sleep(2.0)
-    return f"✅ Harvested <code>{sname}</code> ({mode}): Published <code>{pub_c}</code> (Poster+Movie), Skipped <code>{skipped}</code>, Linked Stores Joined <code>{len(clicked_stores)}</code>."
+                record_indexed_file(tch, sent.id, meta["public_title"], "MOVIE", rt, vk, 2 if amh_dub else 1, fn or meta["public_title"])
+                mark_harvested(sid, m.id)
+                pub_c += 1
+                await asyncio.sleep(2.2)
+
+    return f"✅ Harvested <code>{sname}</code> ({mode}): Scanned <code>{scanned}</code> msgs, Published <code>{pub_c}</code> (Poster+Movie), Skipped <code>{skipped}</code>, Linked Stores Joined <code>{len(clicked_stores)}</code>."
 
 async def update_series_index_card(meta: dict, ep_tag: str, force_resend: bool = False):
     if not BOT_POOL or not ep_tag or ep_tag == "MOVIE": return
