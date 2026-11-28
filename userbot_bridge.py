@@ -4249,6 +4249,205 @@ async def scheduled_jobs_worker():
 # ============================================================================
 # 11. NATIVE MULTI-TURN GEMINI TOOL-CALLING BRAIN (PILLARS A, B, C, D)
 # ============================================================================
+def set_scan_stop(flag: bool):
+    global SCAN_STOP
+    SCAN_STOP = bool(flag)
+
+def _pick_admin_bot_token() -> str:
+    return STORE_BOT_TOKEN or WEBSITE_BOT_TOKEN or (BOT_POOL[0]["token"] if BOT_POOL else "")
+
+def ai_search_storage(query: str, channel_filter: str = "", limit: int = 15) -> str:
+    """Sub-15ms FTS5 search across all indexed storage channels; returns exact channel_id & msg_id for follow-up actions."""
+    ch_map = load_all_channels_from_db()
+    id_to_name = {cid: name.upper() for name, cid in ch_map.items()}
+    target_cid = None
+    if channel_filter:
+        cf = channel_filter.strip().lower()
+        for cname, cid in ch_map.items():
+            if cf == cname.lower() or cf in cname.lower() or cf == str(cid):
+                target_cid = cid
+                break
+
+    raw_hits = search_all_channels_fts(query, limit=max(1, min(int(limit or 15), 40)) * (3 if target_cid else 1))
+    hits = [h for h in raw_hits if (not target_cid or int(h["channel_id"]) == int(target_cid))][:max(1, min(int(limit or 15), 40))]
+    if not hits:
+        return json.dumps({"found": 0, "query": query, "results": []})
+
+    out = []
+    for h in hits:
+        out.append({
+            "channel_id": h["channel_id"],
+            "channel": id_to_name.get(h["channel_id"], str(h["channel_id"])),
+            "msg_id": h["msg_id"],
+            "title": h["title"],
+            "ep_tag": h["ep"],
+            "res": h["res"],
+            "size_mb": h["size_mb"],
+            "file_name": h["file_name"]
+        })
+    return json.dumps({"found": len(out), "query": query, "results": out}, ensure_ascii=False)
+
+def ai_get_storage_overview() -> str:
+    """Returns live counts from the FTS5 mirror, indexed_files_v4, and series index cards."""
+    ch_map = load_all_channels_from_db()
+    id_to_name = {cid: name.upper() for name, cid in ch_map.items()}
+    conn = sqlite3.connect("storage_index.db")
+    try:
+        total_mirror = conn.execute("SELECT COUNT(*) FROM media_mirror").fetchone()[0]
+        total_indexed = conn.execute("SELECT COUNT(*) FROM indexed_files_v4 WHERE message_id>0").fetchone()[0]
+        total_series_cards = conn.execute("SELECT COUNT(*) FROM series_index_cards").fetchone()[0]
+        per_ch = conn.execute(
+            "SELECT channel_id, COUNT(*) FROM media_mirror GROUP BY channel_id ORDER BY COUNT(*) DESC LIMIT 30"
+        ).fetchall()
+    except Exception as e:
+        conn.close()
+        return json.dumps({"error": str(e)})
+    conn.close()
+    breakdown = {id_to_name.get(cid, str(cid)): cnt for cid, cnt in per_ch}
+    return json.dumps({
+        "total_mirror_files": total_mirror,
+        "total_indexed_files": total_indexed,
+        "series_index_cards": total_series_cards,
+        "channels_registered": len(ch_map),
+        "per_channel_counts": breakdown
+    }, ensure_ascii=False)
+
+async def ai_live_edit_post(
+    channel_id: int,
+    msg_id: int,
+    new_title: str = "",
+    new_year: int = 0,
+    new_genres: str = "",
+    new_rating: str = "",
+    new_ep_tag: str = "",
+    custom_caption: str = "",
+    move_to_category: str = "",
+    delete_post: bool = False,
+    refetch_tmdb: bool = False
+) -> str:
+    """Edits, moves, refreshes TMDB, or deletes any live storage channel post and syncs SQLite + FTS5 + Series Index."""
+    channel_id, msg_id = int(channel_id), int(msg_id)
+    tok = _pick_admin_bot_token()
+
+    conn = sqlite3.connect("storage_index.db")
+    row = conn.execute(
+        "SELECT file_name, caption, clean_title, ep_tag, res_tag, variant_key, file_size FROM media_mirror WHERE channel_id=? AND msg_id=?",
+        (channel_id, msg_id)
+    ).fetchone()
+    conn.close()
+
+    raw_fn = (row[0] if row else "") or "Media.mkv"
+    raw_cap = (row[1] if row else "") or ""
+    old_title = (row[2] if row else "") or normalize_title_key(raw_fn)
+    ep_tag = (new_ep_tag.strip().upper() if new_ep_tag else (row[3] if row else "MOVIE")) or "MOVIE"
+    file_size = int(row[6] if row and row[6] else 0)
+
+    async with aiohttp.ClientSession() as session:
+        # 1. Delete post
+        if delete_post:
+            deleted = False
+            if tok:
+                r = await _bot_api_post(session, tok, "deleteMessage", {"chat_id": channel_id, "message_id": msg_id})
+                deleted = bool(r.get("ok"))
+            if not deleted:
+                try:
+                    await client.delete_messages(channel_id, [msg_id])
+                    deleted = True
+                except Exception:
+                    pass
+            conn = sqlite3.connect("storage_index.db")
+            conn.execute("DELETE FROM media_mirror WHERE channel_id=? AND msg_id=?", (channel_id, msg_id))
+            conn.execute("DELETE FROM indexed_files_v4 WHERE channel_id=? AND message_id=?", (channel_id, msg_id))
+            conn.commit()
+            conn.close()
+            return json.dumps({"ok": deleted, "action": "deleted", "channel_id": channel_id, "msg_id": msg_id})
+
+        # 2. Optional move to another category channel
+        target_cid, target_mid = channel_id, msg_id
+        if move_to_category:
+            new_cid = await get_or_create_genre_channel(move_to_category.strip().lower())
+            if new_cid and new_cid != channel_id and tok:
+                cp = await _bot_api_post(session, tok, "copyMessage", {
+                    "chat_id": new_cid, "from_chat_id": channel_id, "message_id": msg_id,
+                    "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)
+                })
+                if cp.get("ok") and (cp.get("result") or {}).get("message_id"):
+                    target_cid, target_mid = new_cid, cp["result"]["message_id"]
+                    await _bot_api_post(session, tok, "deleteMessage", {"chat_id": channel_id, "message_id": msg_id})
+                    conn = sqlite3.connect("storage_index.db")
+                    conn.execute("UPDATE media_mirror SET channel_id=?, msg_id=? WHERE channel_id=? AND msg_id=?", (target_cid, target_mid, channel_id, msg_id))
+                    conn.execute("DELETE FROM indexed_files_v4 WHERE channel_id=? AND message_id=?", (channel_id, msg_id))
+                    conn.commit()
+                    conn.close()
+
+        # 3. Build updated metadata & caption
+        title_seed = new_title.strip() or old_title.title()
+        yr_seed = int(new_year) if new_year else extract_year_from_text(raw_fn)
+        is_amh_dub = bool(re.search(r"በትርጉም|ትርጉም|hindi_amharic", f"{raw_fn} {raw_cap}", re.I))
+        is_hin_dub = bool(re.search(r"\b(?:hindi\s*dub(?:bed)?|hin\s*dub)\b", f"{raw_fn} {raw_cap}", re.I))
+
+        if refetch_tmdb or new_title or new_year or new_genres or new_rating or new_ep_tag:
+            if is_amh_dub or is_hin_dub:
+                meta = await fetch_exact_dub_meta(title_seed, yr_seed, force_type="series" if ep_tag != "MOVIE" else "movie")
+            else:
+                meta = await fetch_meta(title_seed, yr_seed, force_type="series" if ep_tag != "MOVIE" else "movie")
+            if new_title.strip():
+                meta["public_title"] = new_title.strip()
+                meta["title"] = normalize_title_key(new_title.strip())
+            if new_year:
+                meta["year"] = int(new_year)
+            if new_genres.strip():
+                meta["genres"] = new_genres.strip()
+            if new_rating.strip():
+                meta["rating"] = new_rating.strip()
+        else:
+            meta = {"public_title": title_seed, "title": normalize_title_key(title_seed), "year": yr_seed, "genres": new_genres, "rating": new_rating, "language": "", "runtime": ""}
+
+        final_cap = custom_caption.strip() if custom_caption.strip() else build_final_caption(
+            raw_fn, raw_cap, meta, file_size, ep_tag, amharic_dubbed=is_amh_dub
+        )
+
+        edited = False
+        if tok:
+            res = await _bot_api_post(session, tok, "editMessageCaption", {
+                "chat_id": target_cid, "message_id": target_mid, "caption": final_cap,
+                "parse_mode": "HTML", "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)
+            })
+            edited = bool(res.get("ok") or "not modified" in (res.get("description") or "").lower())
+        if not edited:
+            try:
+                await client.edit_message(target_cid, target_mid, final_cap, parse_mode="html")
+                edited = True
+            except Exception as e:
+                return json.dumps({"ok": False, "error": redact_secrets(e)[:120]})
+
+    comb = f"{raw_fn}\n{final_cap}"
+    rt = extract_resolution_tag(comb, "HD") or "HD"
+    at = 2 if (is_amh_dub or is_hin_dub) else extract_audio_tier(comb)
+    vk = ("AMH_DUB_" if is_amh_dub else "") + (rt if ep_tag == "MOVIE" else canonical_quality_bucket(extract_movie_variant_key(comb, rt, at), rt)[0])
+    record_indexed_file(target_cid, target_mid, meta["public_title"], ep_tag, rt, vk, at, raw_fn)
+
+    conn = sqlite3.connect("storage_index.db")
+    conn.execute(
+        "UPDATE media_mirror SET clean_title=?, ep_tag=?, res_tag=?, variant_key=?, caption=? WHERE channel_id=? AND msg_id=?",
+        (normalize_title_key(meta["public_title"]), ep_tag, rt, vk, final_cap[:1500], target_cid, target_mid)
+    )
+    conn.commit()
+    conn.close()
+
+    if ep_tag != "MOVIE":
+        await update_series_index_card(meta, ep_tag)
+
+    return json.dumps({
+        "ok": True,
+        "channel_id": target_cid,
+        "msg_id": target_mid,
+        "title": meta["public_title"],
+        "ep_tag": ep_tag,
+        "moved_to": move_to_category or None
+    }, ensure_ascii=False)
+
+
 AGENT_TOOL_DECLARATIONS = [
     {"name": "tmdb_discover_or_trending", "description": "Live TMDB API: get trending or top movies/series/anime by year, genre, language, or search query (e.g. 'trending series in 2025').", "parameters": {"type": "OBJECT", "properties": {"media_type": {"type": "STRING"}, "year": {"type": "INTEGER"}, "genre": {"type": "STRING"}, "language": {"type": "STRING"}, "query": {"type": "STRING"}, "limit": {"type": "INTEGER"}}}},
     {"name": "tg_list_dialogs", "description": "Find any Telegram channel, group, or bot in the owner's account by partial English/Amharic name, username, or ID.", "parameters": {"type": "OBJECT", "properties": {"query": {"type": "STRING"}, "limit": {"type": "INTEGER"}}}},
@@ -4262,7 +4461,12 @@ AGENT_TOOL_DECLARATIONS = [
     {"name": "delete_targeted_media", "description": "Delete a specific movie, series, season, or episode list from Telegram storage & SQLite (auto-confirms if >5 posts).", "parameters": {"type": "OBJECT", "properties": {"title": {"type": "STRING"}, "season": {"type": "INTEGER"}, "episodes": {"type": "ARRAY", "items": {"type": "INTEGER"}}, "channel_key": {"type": "STRING"}}, "required": ["title"]}},
     {"name": "rename_media_or_channel", "description": "Rename a Telegram channel OR re-caption/rename exact movie/series/episode posts using real TMDB metadata.", "parameters": {"type": "OBJECT", "properties": {"target_type": {"type": "STRING"}, "target": {"type": "STRING"}, "new_name": {"type": "STRING"}, "season": {"type": "INTEGER"}, "episode": {"type": "INTEGER"}}, "required": ["target_type", "target"]}},
     {"name": "memory_upsert", "description": "Save a learned bot playbook, owner preference, permanent rule, or memory to SQLite.", "parameters": {"type": "OBJECT", "properties": {"scope": {"type": "STRING"}, "key": {"type": "STRING"}, "value": {"type": "STRING"}}, "required": ["scope", "key", "value"]}},
-    {"name": "system_control", "description": "System ops: stop, resume, switch_bot, dedup, syncbot, syncturso, add_bot, create_channel, delete_channel, list_files, search_account, inspect_website, repopulate_channel, reupload_media, rename_all_public, schedule_job, stage_skill, set_autodelete, crawler.", "parameters": {"type": "OBJECT", "properties": {"op": {"type": "STRING"}, "target": {"type": "STRING"}, "title": {"type": "STRING"}, "channel_key": {"type": "STRING"}, "seconds": {"type": "INTEGER"}, "year": {"type": "INTEGER"}, "mode": {"type": "STRING"}, "enabled": {"type": "BOOLEAN"}, "interval_minutes": {"type": "INTEGER"}, "task_prompt": {"type": "STRING"}, "cap_name": {"type": "STRING"}, "python_code": {"type": "STRING"}}, "required": ["op"]}}
+    {"name": "system_control", "description": "System ops: stop, resume, switch_bot, dedup, syncbot, syncturso, add_bot, create_channel, delete_channel, list_files, search_account, inspect_website, repopulate_channel, reupload_media, rename_all_public, schedule_job, stage_skill, set_autodelete, crawler.", "parameters": {"type": "OBJECT", "properties": {"op": {"type": "STRING"}, "target": {"type": "STRING"}, "title": {"type": "STRING"}, "channel_key": {"type": "STRING"}, "seconds": {"type": "INTEGER"}, "year": {"type": "INTEGER"}, "mode": {"type": "STRING"}, "enabled": {"type": "BOOLEAN"}, "interval_minutes": {"type": "INTEGER"}, "task_prompt": {"type": "STRING"}, "cap_name": {"type": "STRING"}, "python_code": {"type": "STRING"}}, "required": ["op"]}},
+    {"name": "search_storage_fts", "description": "Sub-15ms FTS5 search across all indexed storage channels. ALWAYS call first to check storage or get channel_id and msg_id before editing, moving, or deleting.", "parameters": {"type": "OBJECT", "properties": {"query": {"type": "STRING"}, "channel_filter": {"type": "STRING"}, "limit": {"type": "INTEGER"}}, "required": ["query"]}},
+    {"name": "scan_channels_resumable", "description": "Starts, resumes, or stops the 3-pass resumable background scanner for 10k+ file channels.", "parameters": {"type": "OBJECT", "properties": {"target": {"type": "STRING"}, "force_full": {"type": "BOOLEAN"}, "stop": {"type": "BOOLEAN"}}, "required": ["target"]}},
+    {"name": "live_edit_storage_post", "description": "Live-edits, refreshes TMDB, moves to another category channel, or deletes an existing storage post and syncs SQLite + FTS5 + Series Index.", "parameters": {"type": "OBJECT", "properties": {"channel_id": {"type": "INTEGER"}, "msg_id": {"type": "INTEGER"}, "new_title": {"type": "STRING"}, "new_year": {"type": "INTEGER"}, "new_genres": {"type": "STRING"}, "new_rating": {"type": "STRING"}, "new_ep_tag": {"type": "STRING"}, "custom_caption": {"type": "STRING"}, "move_to_category": {"type": "STRING"}, "refetch_tmdb": {"type": "BOOLEAN"}, "delete_post": {"type": "BOOLEAN"}}, "required": ["channel_id", "msg_id"]}},
+    {"name": "get_storage_overview", "description": "Returns live file counts across FTS5 mirror, indexed_files_v4, series cards, and per-channel totals.", "parameters": {"type": "OBJECT", "properties": {}}},
+
 ]
 
 def build_dynamic_system_prompt() -> str:
@@ -4310,6 +4514,43 @@ async def dispatch_native_tool(name: str, args: dict, raw_req: str) -> str:
         return f"Queued '{args['title']}' (seasons={seasons_val or 'ALL_SEASONS'}, bot={cmd['bot_entity'] or 'TV Series Index + Bot Pool'})."
     if name == "harvest_channel_or_bot":
         return await harvest_channel_or_bot(args["source"], mode=args.get("mode", "auto"), limit=int(args.get("limit") or 15))
+        if name == "search_storage_fts":
+        return ai_search_storage(
+            str(args.get("query", "")),
+            channel_filter=str(args.get("channel_filter", "")),
+            limit=int(args.get("limit", 15) or 15)
+        )
+
+    if name == "get_storage_overview":
+        return ai_get_storage_overview()
+
+    if name == "scan_channels_resumable":
+        if bool(args.get("stop", False)):
+            set_scan_stop(True)
+            return json.dumps({"ok": True, "status": "Stop signal sent to active channel scanner."})
+        set_scan_stop(False)
+        target = str(args.get("target", "all") or "all")
+        force_full = bool(args.get("force_full", False))
+        async def _bg_scan():
+            rep = await scan_all_channels_detailed(target, force_full=force_full)
+            await client.send_message("me", rep, parse_mode="HTML")
+        asyncio.create_task(_bg_scan())
+        return json.dumps({"ok": True, "status": f"Started background scan for '{target}' (force_full={force_full}). Report will be sent to Saved Messages when finished."})
+
+    if name == "live_edit_storage_post":
+        return await ai_live_edit_post(
+            channel_id=int(args["channel_id"]),
+            msg_id=int(args["msg_id"]),
+            new_title=str(args.get("new_title", "")),
+            new_year=int(args.get("new_year", 0) or 0),
+            new_genres=str(args.get("new_genres", "")),
+            new_rating=str(args.get("new_rating", "")),
+            new_ep_tag=str(args.get("new_ep_tag", "")),
+            custom_caption=str(args.get("custom_caption", "")),
+            move_to_category=str(args.get("move_to_category", "")),
+            delete_post=bool(args.get("delete_post", False)),
+            refetch_tmdb=bool(args.get("refetch_tmdb", False))
+        )
     if name == "repopulate_series_index":
         if REBUILD_RUNNING:
             return "Series index rebuild is already running in the background."
