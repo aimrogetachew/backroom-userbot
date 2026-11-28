@@ -4126,7 +4126,7 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
                     rc = await smart_click_button(bc, active_bot)
                     if rc.get("external_url"): return {"status": "BLOCKED", "bot": active_bot, "verified": verified}
                     upd = await wait_for_bot_response(rc.get("switched_bot") or active_bot, None if rc.get("switched_bot") else tid, "" if rc.get("switched_bot") else osig, max_wait=5.0)
-                                        if upd and inspect_bot_message(upd)["state"] == "EPISODE_OR_FILE_GRID":
+                    if upd and inspect_bot_message(upd)["state"] == "EPISODE_OR_FILE_GRID":
                         grid_bot = rc.get("switched_bot") or active_bot
                         verified += await download_from_grid(upd, query, ts, opt["descriptor"].get("resolution") or "", teps, ty, grid_bot, qp, lp, ap)
                         # Re-fetch updated message after paging, then navigate Back if more qualities remain
