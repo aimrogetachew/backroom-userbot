@@ -168,7 +168,7 @@ def redact_secrets(text: str) -> str:
     s = str(text or "")
     s = re.sub(r"\b\d{7,12}:[A-Za-z0-9_-]{25,}\b", "[REDACTED_BOT_TOKEN]", s)
     s = re.sub(r"\bAIza[A-Za-z0-9_-]{20,}\b", "[REDACTED_GEMINI_KEY]", s)
-        for sec in (API_HASH, SESSION_STRING, WEBSITE_BOT_TOKEN, STORE_BOT_TOKEN, TURSO_AUTH_TOKEN, TMDB_API_KEY, OMDB_API_KEY, WEBHOOK_SECRET):
+    for sec in (API_HASH, SESSION_STRING, WEBSITE_BOT_TOKEN, STORE_BOT_TOKEN, TURSO_AUTH_TOKEN, TMDB_API_KEY, OMDB_API_KEY, WEBHOOK_SECRET):
         if sec and len(sec) >= 8 and sec in s: s = s.replace(sec, "[REDACTED]")
     for tok in RAW_BOT_TOKENS + GEMINI_KEYS:
         if tok and len(tok) >= 8 and tok in s: s = s.replace(tok, "[REDACTED]")
