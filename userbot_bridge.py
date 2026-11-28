@@ -1421,7 +1421,7 @@ async def poll_single_delivery_bot(bot_obj: dict):
                             if em.get("ok"): schedule_bot_auto_delete(buname, cid, em["result"]["message_id"])
                             continue
                         qf = [{"text": f"✅ {v['label']} ({v['ep_count']} {'Eps' if v['ep_count']>1 else 'Ep'})", "callback_data": f"dlq_{register_delivery_cb_token(slug, sc, v['variant_key'], v['label'])}", "style": "primary"} for v in vs]
-                        qbtns = [[b] for b in qf] for i in range(0, len(qf), 2)]
+                        qbtns = [[b] for b in qf]
                         if len(vs) > 1: qbtns.append([{"text": f"📦 Send All ({len(all_r)} Files)", "callback_data": f"dlall_{slug}_{sc}", "style": "success"}])
                         mm = await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "text": f"📺 <b>Season {snum:02d} — Available Qualities</b>\n👇 <i>Select a confirmed quality (auto-deletes in {mins} min):</i>", "parse_mode": "HTML", "reply_markup": json.dumps({"inline_keyboard": qbtns})})
                         if mm.get("ok"): schedule_bot_auto_delete(buname, cid, mm["result"]["message_id"])
