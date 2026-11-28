@@ -53,13 +53,13 @@ SOURCE_BOT = os.environ.get("SOURCE_BOT", "fileserverxrobot").lstrip("@").strip(
 BACKUP_BOT = os.environ.get("BACKUP_BOT", "Hislordship_Movies_bot").lstrip("@").strip()
 EXTRA_MOVIE_BOTS = [b.lstrip("@").strip() for b in os.environ.get("MOVIE_BOTS", "").split(",") if b.lstrip("@").strip()]
 SERIES_INDEX_CHANNEL = int(os.environ.get("SERIES_INDEX_CHANNEL", "0"))
-BACKROOM_SERIES_CHANNEL = os.environ.get("BACKROOM_SERIES_CHANNEL", "thebackroomseries").lstrip("@").strip()
-TV_SERIES_INDEX_HINT = os.environ.get("TV_SERIES_INDEX_CHANNEL", "TV Series Index").strip()
+BACKROOM_SERIES_CHANNEL = os.environ.get("BACKROOM_SERIES_CHANNEL", "thebackroomseries").lstrip("@")
+TV_SERIES_INDEX_HINT = os.environ.get("TV_SERIES_INDEX_CHANNEL", "Series Index Cards").strip()
 AUTO_DELETE_SECONDS = max(60, int(os.environ.get("AUTO_DELETE_SECONDS", "600")))
 BANNER_IMAGE_URL = os.environ.get("BANNER_IMAGE_URL", "").strip()
-BANNER_CHANNEL_ID = int(os.environ.get("BANNER_CHANNEL_ID", "-1005867811640"))
+BANNER_CHANNEL_ID = int(os.environ.get("BANNER_CHANNEL_ID", "0"))
 BANNER_MSG_ID = int(os.environ.get("BANNER_MSG_ID", "0"))
-BANNER_SOURCE_CHANNEL = os.environ.get("BANNER_SOURCE_CHANNEL", "Movie").strip()
+BANNER_SOURCE_CHANNEL = os.environ.get("BANNER_SOURCE_CHANNEL", "Posters Channel").strip()
 BANNER_LOCAL_PATH = "assets/backroom_banner.jpg"
 os.makedirs("assets", exist_ok=True)
 STORE_BOT_USERNAME = os.environ.get("STORE_BOT_USERNAME", "Backroomstorebot").lstrip("@").strip()
@@ -75,7 +75,7 @@ os.makedirs("backups", exist_ok=True)
 os.makedirs("development", exist_ok=True)
 
 DEFAULT_CHANNELS = {
-    "hindi": -1004364094932, "english": -1003900997247, "series": -100606821853,
+    "hindi": -1004364094932, "english": -1003900997247, "series": -1004399588627,
     "amharic": -1004308570128, "korean": -1003974632071, "horror": -1004416107106,
     "action": -1004426568341, "anime": -1004390808391, "animation": -1003778945725,
     "upcoming": -1004356513920, "turkish": -1003605533639, "other": -1003900997247
@@ -90,7 +90,7 @@ DETAILED_GENRE_TITLES = {
     "war_history": "Vault • War & Historical Epic", "south_indian": "Vault • South Indian Cinema",
     "chinese_donghua": "Vault • Chinese & Donghua", "european": "Vault • European Cinema",
     "classic_90s": "Vault • 90s & Classic Cinema", "franchise_vault": "Vault • Movie Franchises",
-    "series_index": "The Backroom • Series Season Index"
+    "series_index": "Series Index Cards"
 }
 CATEGORY_EMOJIS = {
     "hindi": "🇮🇳", "english": "🌎", "series": "📺", "amharic": "🇪🇹", "amharic_dubbed": "🎙️🇪🇹",
@@ -1852,8 +1852,14 @@ async def _bot_api_post(session: aiohttp.ClientSession, token: str, method: str,
     except Exception: return {}
 
 async def ensure_backroom_banner_ready():
-    """Unlocks copying, promotes delivery bots, and grabs the latest photo ID from Posters Channel."""
-    global BANNER_MSG_ID
+    """Auto-finds Posters Channel by name, unlocks copying, promotes bots, and grabs latest photo ID."""
+    global BANNER_CHANNEL_ID, BANNER_MSG_ID
+    if not BANNER_CHANNEL_ID:
+        matches = await resolve_dialog_or_channel(BANNER_SOURCE_CHANNEL)
+        if not matches:
+            print(f"⚠️ Banner channel '{BANNER_SOURCE_CHANNEL}' not found.")
+            return
+        _, BANNER_CHANNEL_ID, _ = matches[0]
     try:
         await client(ToggleNoForwardsRequest(peer=BANNER_CHANNEL_ID, enabled=False))
     except Exception:
@@ -1863,10 +1869,11 @@ async def ensure_backroom_banner_ready():
         async for m in client.iter_messages(BANNER_CHANNEL_ID, limit=15):
             if m.photo:
                 BANNER_MSG_ID = m.id
-                print(f"🖼️ Banner ready from Posters Channel ({BANNER_CHANNEL_ID}, msg {m.id})")
+                print(f"🖼️ Banner ready from {BANNER_SOURCE_CHANNEL} ({BANNER_CHANNEL_ID}, msg {m.id})")
                 return
     except Exception as e:
         print(f"⚠️ Banner load skipped: {redact_secrets(e)}")
+
 
 async def _send_banner_options_menu(session: aiohttp.ClientSession, tok: str, bot_username: str, chat_id: int, reply_to_msg_id: int, reply_markup: dict) -> dict:
     """Copies your Posters Channel photo with 'Choose Options :' caption + full-width blue buttons."""
