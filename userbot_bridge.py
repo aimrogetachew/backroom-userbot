@@ -3959,7 +3959,7 @@ async def smart_click_button(btn, bot_entity: str = None) -> dict:
             return {"ok": bool(ent), "switched_channel": ent, "target_msg_id": mid, "switched_bot": None, "external_url": None}
         return {"ok": False, "switched_bot": None, "external_url": url}
     try:
-        res = await asyncio.wait_for(btn.click(), timeout=3.5)
+        res = await asyncio.wait_for(btn.click(), timeout=7.0)
         ru = getattr(res, "url", None)
         if ru and "t.me/" in ru.lower() and "start=" in ru.lower():
             p = urlparse(ru); tb = p.path.strip("/").split("/")[0] or bot_entity or SOURCE_BOT
@@ -4418,11 +4418,8 @@ async def collect_confirmed_qualities_across_pages(bot_entity: str, start_msg, m
     confirmed.sort(key=lambda x: (x["descriptor"].get("rank", 0), x["label"]))
     return confirmed
 
-async def exists_live_in_storage(pub_title: str, ep_tag: str, vk: str, dest_ch: int = None, file_unique_id: str = None, file_size: int = 0) -> bool:
-    """
-    Zero-Duplicates Guard: checks SQLite (indexed_files_v4 + media_mirror by title/ep/bucket, file_unique_id, and size),
-    then checks live Telegram storage channel messages across ALL storage channels so duplicates are NEVER uploaded!
-    """
+async def exists_live_in_storage(pub_title: str, ep_tag: str, vk: str, dest_ch: int = None, file_unique_id: str = None, file_size: int = 0, live_tg_fallback: bool = False) -> bool:
+    """Fast SQLite zero-duplicate check (<1ms); optional live Telegram search only when explicitly requested."""
     clean_t = normalize_title_key(pub_title)
     b_vk, _, _ = canonical_quality_bucket(vk, extract_resolution_tag(vk, ""))
     chk_vk = b_vk if b_vk != "STANDARD" else (vk or "STD").upper()
@@ -4430,7 +4427,6 @@ async def exists_live_in_storage(pub_title: str, ep_tag: str, vk: str, dest_ch: 
     if is_already_in_any_channel(pub_title, ep_tag, chk_vk) or is_already_in_any_channel(pub_title, ep_tag, vk):
         return True
 
-    # Cross-channel SQL check on media_mirror for exact file_unique_id or matching size
     conn = sqlite3.connect("storage_index.db")
     try:
         if file_unique_id and len(str(file_unique_id)) >= 12:
@@ -4444,8 +4440,10 @@ async def exists_live_in_storage(pub_title: str, ep_tag: str, vk: str, dest_ch: 
         pass
     conn.close()
 
-    ch_map = load_all_channels_from_db()
-    cids = [dest_ch] if dest_ch else list(dict.fromkeys([int(r[0]) for r in get_all_registered_storage_channels(include_disabled=False)] + list(ch_map.values())))
+    if not live_tg_fallback:
+        return False
+
+    cids = [dest_ch] if dest_ch else list(dict.fromkeys([int(r[0]) for r in get_all_registered_storage_channels(include_disabled=False)] + list(load_all_channels_from_db().values())))
     target_res = extract_resolution_tag(vk, "")
     for cid in cids:
         if not cid:
@@ -4754,8 +4752,11 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
             if p: min_id = p[0].id
         except Exception: pass
         await client.send_message(active_bot, query if (etype == "series" or not ty) else f"{query} {ty}")
-        cur = await wait_for_bot_response(active_bot, min_msg_id=min_id, max_wait=7.0)
-    else: cur = initial_msg
+        cur = await wait_for_bot_response(active_bot, min_msg_id=min_id, max_wait=9.0)
+    elif initial_msg:
+        cur = initial_msg
+    else:
+        cur = await wait_for_bot_response(active_bot, min_msg_id=0, max_wait=9.0)
 
     goal = f"Find {'series' if etype == 'series' else 'movie'} '{query}'{f' Season {ts}' if etype == 'series' else ''}{f' Quality: {qp}' if qp else ''}"
 
@@ -4792,15 +4793,21 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
                 nxt = insp["by_kind"].get("next_page", [])
                 if nxt and insp["sig"] not in vsigs:
                     vsigs.add(insp["sig"]); osig = insp["sig"]; await smart_click_button(nxt[0]["btn"], active_bot)
-                    cur = await wait_for_bot_response(active_bot, tid, osig, max_wait=5.0); continue
+                    cur = await wait_for_bot_response(active_bot, tid, osig, max_wait=7.0); continue
                 chosen = await ai_choose_button_from_live_menu(insp, f"Select Season {ts} ONLY of {query}", clicked)
                 if not chosen: return {"status": "NO_RESULT", "bot": active_bot, "verified": verified}
             ck = f"{cur.id}:{chosen['text']}"
-            if ck in clicked: return {"status": "NO_RESULT", "bot": active_bot, "verified": verified}
+            if ck in clicked:
+                late = await find_latest_bot_message(active_bot, tid)
+                if late and inspect_bot_message(late)["sig"] != insp["sig"]:
+                    cur = late
+                    continue
+                return {"status": "NO_RESULT", "bot": active_bot, "verified": verified}
             clicked.add(ck); osig = insp["sig"]; rc = await smart_click_button(chosen["btn"], active_bot)
             if rc.get("switched_bot") and rc["switched_bot"].lower() != active_bot.lower():
-                active_bot, tid = rc["switched_bot"], None; cur = await wait_for_bot_response(active_bot, max_wait=6.5)
-            else: cur = await wait_for_bot_response(active_bot, tid, osig, max_wait=6.0)
+                active_bot, tid = rc["switched_bot"], None; cur = await wait_for_bot_response(active_bot, max_wait=10.0)
+            else:
+                cur = await wait_for_bot_response(active_bot, tid, osig, max_wait=10.0)
             continue
 
         if st == "LANGUAGE_MENU":
