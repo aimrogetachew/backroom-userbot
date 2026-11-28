@@ -4580,7 +4580,7 @@ async def on_outgoing_trigger(event):
         if low.startswith(".addbot "):
             await event.reply(add_search_bot_to_pool(text.split(maxsplit=1)[1].strip()), parse_mode="HTML"); return
 
-                if low.startswith((".rebuildindex", ".fixindex", ".refillindex", ".repopulateindex")):
+        if low.startswith((".rebuildindex", ".fixindex", ".refillindex", ".repopulateindex")):
             if REBUILD_RUNNING:
                 await event.reply("⏳ Series Index repopulation is already running in the background.", parse_mode="HTML"); return
             refill = low.startswith((".refillindex", ".repopulateindex"))
