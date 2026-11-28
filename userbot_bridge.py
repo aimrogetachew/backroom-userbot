@@ -4529,7 +4529,7 @@ async def run_autonomous_ai_agent(user_msg: str, event=None):
 
 @client.on(events.NewMessage(outgoing=True))
 async def on_outgoing_trigger(event):
-        global SKIP_CURRENT_TITLE, AUTO_DISCOVERY_ENABLED, SYNCBOT_STOP, SYNCTURSO_STOP, SCAN_STOP, ME_USER_ID, PENDING_CONFIRMATION, AUTO_DELETE_SECONDS
+    global SKIP_CURRENT_TITLE, AUTO_DISCOVERY_ENABLED, SYNCBOT_STOP, SYNCTURSO_STOP, SCAN_STOP, ME_USER_ID, PENDING_CONFIRMATION, AUTO_DELETE_SECONDS
     text = (event.message.text or "").strip()
     if not text or text.startswith(("/", "✅", "⏳", "🏁", "⚠️", "🔗", "📋", "🛑", "🔎", "🎬", "🤖", "⚡", "♻️", "🆕", "📖", "🌐", "🧠", "🗑️", "🧹", "✏️", "🔑", "📜", "🧬", "🔍", "⏰", "📡", "📂", "🎞️", "📺", "🎯", "🔄", "▶️", "ℹ️", "🔥")):
         return
