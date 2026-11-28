@@ -1652,14 +1652,75 @@ def detect_category(filename, caption, meta, amharic_dubbed: bool = False):
     if lang == "tr": return "turkish"
     return "english"
 
+PLAIN_BRAND_MARKUP = {"inline_keyboard": [[
+    {"text": "Series", "url": "https://t.me/thebackroomseries"},
+    {"text": "Anime", "url": "https://t.me/thebackroomanime"},
+    {"text": "Movies", "url": "https://t.me/thebackroommovies"}
+]]}
+
+async def _attach_green_buttons_reliable(dest_channel: int, message_id: int, is_series: bool = False) -> bool:
+    """Reliably attaches green inline buttons using all available bots, auto-promoting if needed."""
+    if not dest_channel or not message_id:
+        return False
+
+    ordered_tokens = []
+    primary = pick_bot_for_role("series" if is_series else "movies").get("token")
+    for tok in [primary, STORE_BOT_TOKEN, WEBSITE_BOT_TOKEN] + [b.get("token") for b in BOT_POOL]:
+        if tok and tok not in ordered_tokens:
+            ordered_tokens.append(tok)
+    if not ordered_tokens:
+        return False
+
+    await asyncio.sleep(0.45)
+    promoted_once = False
+
+    async with aiohttp.ClientSession() as session:
+        for attempt in range(2):
+            need_promote = False
+            for tok in ordered_tokens:
+                for markup in (GREEN_BOT_API_MARKUP, PLAIN_BRAND_MARKUP):
+                    try:
+                        async with session.post(
+                            f"https://api.telegram.org/bot{tok}/editMessageReplyMarkup",
+                            data={
+                                "chat_id": dest_channel,
+                                "message_id": message_id,
+                                "reply_markup": json.dumps(markup)
+                            },
+                            timeout=10
+                        ) as r:
+                            res = await r.json()
+                            if res.get("ok"):
+                                return True
+                            desc = (res.get("description") or "").lower()
+                            if "message is not modified" in desc:
+                                return True
+                            if r.status == 429:
+                                wait_s = int(((res.get("parameters") or {}).get("retry_after")) or 3)
+                                await asyncio.sleep(min(wait_s + 1, 15))
+                                continue
+                            if any(k in desc for k in ("not enough rights", "chat not found", "not a member", "kicked", "administrator", "forbidden")):
+                                need_promote = True
+                                break
+                            if "style" in desc or "reply markup" in desc:
+                                continue
+                            break
+                    except Exception:
+                        break
+            if need_promote and not promoted_once:
+                promoted_once = True
+                await promote_all_bots_in_channel(dest_channel)
+                await asyncio.sleep(1.0)
+                continue
+            break
+
+    print(f"⚠️ Could not attach inline buttons on channel {dest_channel} msg {message_id} (check bot admin rights).")
+    return False
+
 async def publish_file_with_green_buttons(dest_channel: int, media, final_caption: str, is_series: bool = False):
-    sent_msg = await client.send_file(dest_channel, file=media, caption=final_caption, buttons=INLINE_BUTTONS, parse_mode="HTML")
-    token = WEBSITE_BOT_TOKEN or pick_bot_for_role("series" if is_series else "movies").get("token")
-    if token and sent_msg:
-        try:
-            async with aiohttp.ClientSession() as session:
-                await session.post(f"https://api.telegram.org/bot{token}/editMessageReplyMarkup", data={"chat_id": dest_channel, "message_id": sent_msg.id, "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)}, timeout=8)
-        except Exception: pass
+    sent_msg = await client.send_file(dest_channel, file=media, caption=final_caption, parse_mode="HTML")
+    if sent_msg:
+        await _attach_green_buttons_reliable(dest_channel, sent_msg.id, is_series=is_series)
     return sent_msg
 
 async def publish_poster_and_movie(dest_channel: int, video_media, poster_media, final_caption: str, meta: dict, amharic_dubbed: bool = False):
@@ -1682,20 +1743,10 @@ async def publish_raw_amharic_with_buttons(dest_channel: int, src_msg):
         dest_channel,
         file=src_msg.media,
         caption=raw_caption,
-        buttons=INLINE_BUTTONS,
         parse_mode="HTML" if ("<b>" in raw_caption or "<code>" in raw_caption) else None
     )
-    token = WEBSITE_BOT_TOKEN or pick_bot_for_role("movies").get("token")
-    if token and sent_msg:
-        try:
-            async with aiohttp.ClientSession() as session:
-                await session.post(
-                    f"https://api.telegram.org/bot{token}/editMessageReplyMarkup",
-                    data={"chat_id": dest_channel, "message_id": sent_msg.id, "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)},
-                    timeout=8
-                )
-        except Exception:
-            pass
+    if sent_msg:
+        await _attach_green_buttons_reliable(dest_channel, sent_msg.id, is_series=False)
     return sent_msg
 
 async def fetch_exact_dub_meta(raw_name: str, target_year: int = None, force_type: str = "movie") -> dict:
