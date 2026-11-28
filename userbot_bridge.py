@@ -75,9 +75,9 @@ os.makedirs("development", exist_ok=True)
 
 DEFAULT_CHANNELS = {
     "hindi": -1004364094932, "english": -1003900997247, "series_index": -1005974744576,
-    "amharic": -1004308570128, "korean": -1003974632071, "horror": -100...,
-    "action": -1004426568341, "anime": -1004390808391, "animation": -100...,
-    "upcoming": -1004356513920, "turkish": -1003605533639, "other": -100...,
+    "amharic": -1004308570128, "korean": -1003974632071, "horror": -1004416107106,
+    "action": -1004426568341, "anime": -1004390808391, "animation": -1003778945725,
+    "upcoming": -1004356513920, "turkish": -1003605533639, "other": -1003900997247,
     "series": -1005680288077, "series_2": -1005980392497,
     "series_3": -1006068218538, "series_4": -1003602783407,
 }
