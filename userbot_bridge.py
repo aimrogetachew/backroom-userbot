@@ -2894,14 +2894,14 @@ async def execute_quality_offer_choice(choice_text: str) -> str:
     return f"⚠️ Selected <code>{chosen['label']}</code> on @{tb}, but no verified file arrived."
 
 async def run_autonomous_ai_agent(user_msg: str, event=None):
-    """Pillar A/C/D: Native multi-turn Gemini function-calling brain with instant stop & smart fallback."""
+    """Pillar A/C/D: Native multi-turn Gemini tool-calling brain with guaranteed final synthesis."""
     async def _send_reply(html_text: str):
         if event is not None: await event.reply(html_text, parse_mode="HTML")
         else: await client.send_message("me", html_text, parse_mode="HTML")
 
     low = (user_msg or "").lower().strip()
 
-    # 1. INSTANT STOP / CANCEL (works immediately without waiting for LLM!)
+    # 1. INSTANT STOP / CANCEL
     if re.fullmatch(r"(?:stop(?:\s+it|\s+all|\s+now|\s+searching)?|cancel(?:\s+(?:it|all|the\s+(?:current\s+)?search))?|abort|halt|pause)", low):
         out = await dispatch_native_tool("system_control", {"op": "stop"}, user_msg)
         WORKING_MEMORY.append({"role": "user", "text": user_msg})
@@ -2924,42 +2924,64 @@ async def run_autonomous_ai_agent(user_msg: str, event=None):
         prefix = "[SYSTEM EVENT] " if item["role"] == "system_event" else ""
         contents.append({"role": role, "parts": [{"text": f"{prefix}{item['text']}"}]})
 
-    complex_task = bool(len(low.split()) >= 8 or any(w in low for w in ["trending", "repopulate", "refill", "missing", "amharic", "season", "rest", "delete", "rename", "schedule", "why", "analyze", "fix", "all"]))
+    complex_task = bool(len(low.split()) >= 8 or any(w in low for w in ["trending", "repopulate", "refill", "missing", "amharic", "season", "rest", "delete", "rename", "schedule", "why", "analyze", "fix", "all", "quality", "how many", "hw many"]))
     sys_prompt = build_dynamic_system_prompt()
-    seen_calls = set()
+    seen_calls, tool_log = set(), []
 
     if GEMINI_KEYS:
-        for _ in range(8):
+        for _ in range(6):
             model_content = await call_gemini_native(contents, sys_prompt, AGENT_TOOL_DECLARATIONS, complex_task=complex_task)
-            if not model_content: break
+            if not model_content:
+                break
             parts = model_content.get("parts") or []
             fn_calls = [p["functionCall"] for p in parts if "functionCall" in p]
             txt_reply = "".join(p.get("text", "") for p in parts if "text" in p and not p.get("thought")).strip()
 
             if not fn_calls:
                 if txt_reply:
-                    WORKING_MEMORY.append({"role": "assistant", "text": txt_reply})
                     txt_reply = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", txt_reply)
+                    WORKING_MEMORY.append({"role": "assistant", "text": txt_reply})
                     await _send_reply(f"🧠 {txt_reply}")
                     return
-                break
+                break  # Empty parts (e.g. malformed tool turn) -> fall through to tool-free synthesis below
 
-            contents.append(model_content)
+            contents.append({"role": "model", "parts": parts})
             async def _run_one(fc):
                 fn_name, fn_args = fc.get("name", ""), fc.get("args") or {}
                 sig = f"{fn_name}:{json.dumps(fn_args, sort_keys=True)}"
                 if sig in seen_calls:
-                    return {"functionResponse": {"name": fn_name, "response": {"result": "LOOP_REFLECTION: Already ran this exact call. Adapt or report result."}}}
+                    return {"functionResponse": {"name": fn_name, "response": {"result": "LOOP_REFLECTION: Already ran this exact call. Answer the owner directly now."}}}
                 seen_calls.add(sig)
-                try: res_str = await dispatch_native_tool(fn_name, fn_args, user_msg)
-                except Exception as e: res_str = f"TOOL_ERROR: {redact_secrets(e)}"
+                try:
+                    res_str = await dispatch_native_tool(fn_name, fn_args, user_msg)
+                except Exception as e:
+                    res_str = f"TOOL_ERROR: {redact_secrets(e)}"
+                tool_log.append(f"{fn_name}: {str(res_str)[:600]}")
                 return {"functionResponse": {"name": fn_name, "response": {"result": str(res_str)[:3500]}}}
 
             fn_responses = await asyncio.gather(*[_run_one(fc) for fc in fn_calls[:4]])
             contents.append({"role": "user", "parts": list(fn_responses)})
             complex_task = False
 
-    # 4. Safe offline fallback (ONLY triggers on explicit intents — NEVER searches "Hey", "No", or chat!)
+        # 4. Guaranteed clean tool-free synthesis if Gemini returned empty parts OR finished tool turns
+        if tool_log or str(LAST_GEMINI_ERROR).startswith("OK"):
+            synth_prompt = f'Owner asked: "{user_msg}"\n'
+            if tool_log:
+                synth_prompt += "Live tool results:\n" + "\n".join(tool_log[-4:]) + "\n"
+            synth_prompt += "Give a concise, accurate answer in Telegram HTML (<b>, <code>) with no markdown **bold**."
+            synth = await call_gemini_native([{"role": "user", "parts": [{"text": synth_prompt}]}], sys_prompt, tool_declarations=None, complex_task=False)
+            if synth:
+                stxt = "".join(p.get("text", "") for p in (synth.get("parts") or []) if "text" in p and not p.get("thought")).strip()
+                if stxt:
+                    stxt = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", stxt)
+                    WORKING_MEMORY.append({"role": "assistant", "text": stxt})
+                    await _send_reply(f"🧠 {stxt}")
+                    return
+            if tool_log:
+                await _send_reply("📋 <b>Result:</b>\n<code>" + "\n".join(tool_log[-3:])[:1500] + "</code>")
+                return
+
+    # 5. Safe offline fallback (only if ALL Gemini keys failed)
     if re.search(r"\b(?:trend\w*|popular|top)\b.*\b(?:series|shows?|tv|movies?|anime)\b", low):
         yr = extract_year_from_text(user_msg)
         mt = "tv" if any(w in low for w in ["series", "show", "tv", "anime"]) else "movie"
@@ -2979,8 +3001,7 @@ async def run_autonomous_ai_agent(user_msg: str, event=None):
             out = await dispatch_native_tool("queue_media_download", {"title": parsed["title"], "year": parsed.get("year"), "media_type": parsed.get("media_type"), "seasons": parsed.get("seasons"), "episodes": parsed.get("episodes"), "quality_pref": parsed.get("quality_pref"), "language_pref": parsed.get("language_pref"), "audio_pref": parsed.get("audio_pref"), "show_qualities_only": parsed.get("show_qualities_only")}, user_msg)
             await _send_reply(f"⏳ <b>{out}</b>"); return
 
-    await _send_reply(
-        f"👋 I'm here! (Gemini didn't respond — reason: <code>{LAST_GEMINI_ERROR}</code>)\n"
+    await _send_reply(f"👋 I'm here! (Gemini status: <code>{LAST_GEMINI_ERROR}</code>)")
         f"<i>Send <code>.addgemini YOUR_KEY</code> if your key hit quota, or tell me e.g. <code>finish Teen Wolf</code> / <code>trending series in 2025</code>.</i>"
     )
 
