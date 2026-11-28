@@ -4310,7 +4310,7 @@ async def dispatch_native_tool(name: str, args: dict, raw_req: str) -> str:
             REBUILD_RUNNING = True
             try:
                 r = await rebuild_series_index_channel(refill_missing=bool(args.get("refill_missing", True)))
-                                await client.send_message("me", r["summary"], parse_mode="HTML")
+                await client.send_message("me", r["summary"], parse_mode="HTML")
             finally:
                 REBUILD_RUNNING = False
         asyncio.create_task(_bg_rebuild())
