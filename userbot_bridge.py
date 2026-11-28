@@ -3277,6 +3277,53 @@ async def smart_click_button(btn, bot_entity: str = None) -> dict:
     except asyncio.TimeoutError: return {"ok": True, "switched_bot": None, "external_url": None}
     except FloodWaitError as fw: await asyncio.sleep(min(fw.seconds + 2, 30)); return {"ok": False, "rate_limited": True}
     except Exception: return {"ok": False}
+NEXT_PAGE_RE = re.compile(
+    r"(?:\bnext\b|\bmore\b|\bload\s*more\b|\bshow\s*more\b|\bview\s*more\b|\bnext\s*page\b|⏩|⏭|➡️|➡|▶|»|›|->|>>)",
+    re.I
+)
+SEND_ALL_RE = re.compile(r"(?:\bsend\s*all\b|\bget\s*all\b|\bdownload\s*all\b|\ball\s*episodes\b)", re.I)
+BACK_EXPLORE_RE = re.compile(r"(?:\bback\b|\breturn\b|\bqualit(?:y|ies)\b|\bseasons?\b|\blanguages?\b|🔙|⬅️|◀️)", re.I)
+
+def find_next_page_button(msg):
+    if not msg or not getattr(msg, "buttons", None):
+        return None
+    for row in msg.buttons:
+        for b in row:
+            t = (b.text or "").strip()
+            if not t or re.search(r"\b(?:prev|previous|back)\b|⏪|⬅️|◀️|«", t, re.I):
+                continue
+            if NEXT_PAGE_RE.search(t):
+                return b
+    return None
+
+def find_send_all_button(msg):
+    if not msg or not getattr(msg, "buttons", None):
+        return None
+    for row in msg.buttons:
+        for b in row:
+            if SEND_ALL_RE.search((b.text or "").strip()):
+                return b
+    return None
+
+async def click_next_and_refresh(msg, bot_entity=None, wait_sec: float = 2.0):
+    nxt = find_next_page_button(msg)
+    if not nxt:
+        return None
+    old_sig = [(b.text or "") for r in (msg.buttons or []) for b in r]
+    try:
+        await smart_click_button(nxt, bot_entity)
+    except Exception:
+        try:
+            await nxt.click()
+        except Exception:
+            return None
+    await asyncio.sleep(wait_sec)
+    updated = await client.get_messages(msg.chat_id, ids=msg.id)
+    if not updated or not getattr(updated, "buttons", None):
+        return None
+    new_sig = [(b.text or "") for r in updated.buttons for b in r]
+    return updated if new_sig != old_sig else None
+
 
 async def tg_interact_primitive(peer: str, action: str, value: str = "", msg_id: int = None, wait_seconds: float = 5.0) -> dict:
     ms = await resolve_dialog_or_channel(peer)
@@ -3561,7 +3608,8 @@ def classify_button(btn, msg_text: str = "") -> dict:
     low, msg_low = txt.lower(), (msg_text or "").lower()
     raw_cb = getattr(btn, "data", None)
     cb_str = raw_cb.decode("utf-8", errors="ignore") if isinstance(raw_cb, (bytes, bytearray)) else str(raw_cb or "")
-    is_search_page = bool(re.search(r"\b\d+\s+titles?\b|\bpage\s+\d+\s+of\s+\d+\b|search\s+results|choose\s+the\s+correct\s+title", msg_low) or msg_text.strip().startswith("🔍"))
+    has_ep_or_season_header = bool(re.search(r"\b(?:total\s+episodes?|season\s*0*\d+|choose\s+options?)\b", msg_low))
+    is_search_page = bool((re.search(r"\b\d+\s+titles?\b|search\s+results|choose\s+the\s+correct\s+title", msg_low) or msg_text.strip().startswith("🔍")) and not has_ep_or_season_header)
     info = {"text": txt, "url": url, "cb_str": cb_str, "btn": btn, "kind": "unknown", "season_num": None, "ep_num": None, "quality": None, "size_mb": parse_size_mb(txt)}
     if any(w in low for w in AD_PROMO_WORDS): info["kind"] = "ad_promo"; return info
     if any(w in low for w in ["captcha", "verify", "i am not a robot", "human", "shortlink", "unlock token", "buy premium", "pay "]) or (url and "t.me/" not in url.lower() and any(w in low for w in ["verify", "token", "unlock"])):
@@ -3569,10 +3617,11 @@ def classify_button(btn, msg_text: str = "") -> dict:
     if url and "t.me/" in url.lower() and "start=" not in url.lower() and any(w in low for w in ["join", "subscribe", "backup", "updates"]) and "adult" not in low:
         info["kind"] = "join_channel"; return info
     if any(w in low for w in ["try again", "i joined", "joined", "refresh", "check again"]): info["kind"] = "retry_join"; return info
-    if any(k in low for k in ["next", "⏩", "➡", "⏭", "»"]): info["kind"] = "next_page"; return info
-    if any(k in low for k in ["prev", "previous", "⏪", "⬅", "⏮", "«"]): info["kind"] = "prev_page"; return info
-    if low in ("back", "‹ back", "« back") or low.startswith("🔙") or "go back" in low: info["kind"] = "back"; return info
+    if re.search(r"\bback\b|🔙|go\s+back", low): info["kind"] = "back"; return info
+    if re.search(r"\b(?:prev|previous)\b|⏪|⬅|⏮|«", low): info["kind"] = "prev_page"; return info
+    if NEXT_PAGE_RE.search(txt): info["kind"] = "next_page"; return info
     if any(k in low for k in ["close", "❌", "cancel", "auto-delete", "subtitles"]): info["kind"] = "close"; return info
+    if SEND_ALL_RE.search(txt): info["kind"] = "download"; return info
     if is_search_page: info["kind"] = "title"; info["quality"] = parse_quality_descriptor(txt); return info
     if not re.search(r"\bS\d{1,2}M\d{1,2}\b", txt, re.I):
         em = re.search(r"\b(?:S0*(\d{1,2})\s*)?(?:E|EP\.?|Episode\s*)0*(\d{1,3})\b", txt, re.I)
@@ -3835,16 +3884,20 @@ async def download_from_grid(initial_msg, query: str, season_num: int, active_re
     mid, cur, page, verified, rem = initial_msg.id, initial_msg, 1, 0, (set(target_eps) if target_eps else None)
     clean_title = (ACTIVE_JOB or {}).get("clean_title", query)
 
-    # 1. FAST PATH: If downloading full season (rem is None) and bot offers a green 'Send All (18)' button -> click once & collect burst!
+        # 1. FAST PATH: Click 'Send All (N)', but continue to Next pages if fewer than expected arrived
     if rem is None:
         insp0 = inspect_bot_message(cur)
-        send_all_btn = next((it["btn"] for it in insp0["buttons"] if "send all" in (it["text"] or "").lower()), None)
+        send_all_btn = next((it["btn"] for it in insp0["buttons"] if SEND_ALL_RE.search(it["text"] or "")), None)
         if send_all_btn:
+            cnt_m = re.search(r"\((\d+)\)", send_all_btn.text or "") or re.search(r"total\s+episodes?\s*:\s*(\d+)", insp0["text"] or "", re.I)
+            expected_n = int(cnt_m.group(1)) if cnt_m else 0
             ts0 = time.time()
             await smart_click_button(send_all_btn, bot_entity)
             got = await wait_for_media_burst(ts0, initial_wait=24.0, quiet_gap=11.0, max_total=240.0)
-            if got > 0:
-                return got
+            verified += got
+            if got > 0 and expected_n and got >= expected_n:
+                return verified
+
 
     # 2. PAGINATED WALK: Up to 60 pages, always anchored to exact menu ID `mid`
     seen_page_sigs = set()
@@ -3932,7 +3985,7 @@ async def download_from_grid(initial_msg, query: str, season_num: int, active_re
         if rem is not None and len(rem) == 0:
             break
 
-        # 3. RELIABLE PAGINATION: Always re-fetch exact menu message `mid` (never grab a video file!)
+                # 3. RELIABLE PAGINATION: Re-fetch `mid`, click Next, and detect either in-place edit OR new page message
         try:
             ref = await client.get_messages(bot_entity, ids=mid)
             if ref and ref.buttons:
@@ -3941,15 +3994,16 @@ async def download_from_grid(initial_msg, query: str, season_num: int, active_re
             pass
         cur_insp = inspect_bot_message(cur)
         seen_page_sigs.add(cur_insp["sig"])
-        nxt = cur_insp["by_kind"].get("next_page", [])
-        if not nxt:
+        nxt_list = cur_insp["by_kind"].get("next_page", [])
+        nxt_btn = nxt_list[0]["btn"] if nxt_list else find_next_page_button(cur)
+        if not nxt_btn:
             break
 
         osig = cur_insp["sig"]
         advanced = False
         for _retry in range(2):
-            await smart_click_button(nxt[0]["btn"], bot_entity)
-            for _w in range(14):  # wait up to 7s specifically for menu `mid` to edit!
+            await smart_click_button(nxt_btn, bot_entity)
+            for _w in range(14):  # wait up to 7s for menu edit or new page message
                 await asyncio.sleep(0.5)
                 try:
                     edited = await client.get_messages(bot_entity, ids=mid)
@@ -3959,6 +4013,14 @@ async def download_from_grid(initial_msg, query: str, season_num: int, active_re
                     nsig = inspect_bot_message(edited)["sig"]
                     if nsig != osig and nsig not in seen_page_sigs:
                         cur = edited
+                        advanced = True
+                        break
+                newer = await find_latest_bot_message(bot_entity, min_msg_id=cur.id)
+                if newer and newer.buttons:
+                    nsig = inspect_bot_message(newer)["sig"]
+                    if nsig != osig and nsig not in seen_page_sigs:
+                        cur = newer
+                        mid = newer.id
                         advanced = True
                         break
             if advanced:
@@ -4064,11 +4126,15 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
                     rc = await smart_click_button(bc, active_bot)
                     if rc.get("external_url"): return {"status": "BLOCKED", "bot": active_bot, "verified": verified}
                     upd = await wait_for_bot_response(rc.get("switched_bot") or active_bot, None if rc.get("switched_bot") else tid, "" if rc.get("switched_bot") else osig, max_wait=5.0)
-                    if upd and inspect_bot_message(upd)["state"] == "EPISODE_OR_FILE_GRID":
-                        verified += await download_from_grid(upd, query, ts, opt["descriptor"].get("resolution") or "", teps, ty, rc.get("switched_bot") or active_bot, qp, lp, ap)
-                        # Navigate back if more qualities remain
-                        if len(opts_to_run) > 1 and (bk := inspect_bot_message(upd)["by_kind"].get("back", [])):
-                            await smart_click_button(bk[0]["btn"], active_bot); await asyncio.sleep(1.5)
+                                        if upd and inspect_bot_message(upd)["state"] == "EPISODE_OR_FILE_GRID":
+                        grid_bot = rc.get("switched_bot") or active_bot
+                        verified += await download_from_grid(upd, query, ts, opt["descriptor"].get("resolution") or "", teps, ty, grid_bot, qp, lp, ap)
+                        # Re-fetch updated message after paging, then navigate Back if more qualities remain
+                        if len(opts_to_run) > 1:
+                            fresh_upd = await client.get_messages(grid_bot, ids=upd.id) or upd
+                            if (bk := inspect_bot_message(fresh_upd)["by_kind"].get("back", [])):
+                                await smart_click_button(bk[0]["btn"], grid_bot); await asyncio.sleep(1.5)
+
                     else:
                         verified += await wait_for_media_burst(ts0, initial_wait=24.0, quiet_gap=10.0)
                 await asyncio.sleep(1.5)
@@ -4085,7 +4151,15 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
                 sc = score_title_match(it["text"], query, ty, etype)
                 if sc < 60.0 and raw_q.lower() != query.lower(): sc = score_title_match(it["text"], raw_q, ty, etype)
                 if sc >= 60.0: scored.append((sc + score_quality_for_preferences(it.get("quality"), it["text"], qp, lp, ap) * 0.02, it))
-            chosen = sorted(scored, key=lambda x: x[0], reverse=True)[0][1] if scored else await ai_choose_button_from_live_menu(insp, goal, clicked)
+            if scored:
+                chosen = sorted(scored, key=lambda x: x[0], reverse=True)[0][1]
+            else:
+                nxt = insp["by_kind"].get("next_page", [])
+                if nxt and insp["sig"] not in vsigs:
+                    vsigs.add(insp["sig"]); osig = insp["sig"]; await smart_click_button(nxt[0]["btn"], active_bot)
+                    cur = await wait_for_bot_response(active_bot, tid, osig, max_wait=5.0); continue
+                chosen = await ai_choose_button_from_live_menu(insp, goal, clicked)
+
             if chosen and chosen["kind"] != "next_page":
                 clicked.add(f"{cur.id}:{chosen['text']}"); osig = insp["sig"]; ts0 = time.time()
                 rc = await smart_click_button(chosen["btn"], active_bot)
