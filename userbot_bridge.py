@@ -56,6 +56,15 @@ SERIES_INDEX_CHANNEL = int(os.environ.get("SERIES_INDEX_CHANNEL", "0"))
 BACKROOM_SERIES_CHANNEL = os.environ.get("BACKROOM_SERIES_CHANNEL", "thebackroomseries").lstrip("@").strip()
 TV_SERIES_INDEX_HINT = os.environ.get("TV_SERIES_INDEX_CHANNEL", "TV Series Index").strip()
 AUTO_DELETE_SECONDS = max(60, int(os.environ.get("AUTO_DELETE_SECONDS", "600")))
+BANNER_IMAGE_URL = os.environ.get("BANNER_IMAGE_URL", "").strip()
+BANNER_SOURCE_CHANNEL = os.environ.get("BANNER_SOURCE_CHANNEL", "Movie").strip()
+BANNER_LOCAL_PATH = "assets/backroom_banner.jpg"
+os.makedirs("assets", exist_ok=True)
+STORE_BOT_USERNAME = os.environ.get("STORE_BOT_USERNAME", "Backroomstorebot").lstrip("@").strip()
+STORE_BOT_TOKEN = os.environ.get("STORE_BOT_TOKEN", "").strip()
+STORE_BOT_OWNER_IDS = {int(x) for x in os.environ.get("OWNER_IDS", "").split(",") if x.strip().isdigit()}
+
+
 PORT = int(os.environ.get("PORT", 10000))
 MAX_STORAGE_CHANNELS = 35
 MIN_VIDEO_SIZE_BYTES = 15 * 1024 * 1024
@@ -159,7 +168,7 @@ def redact_secrets(text: str) -> str:
     s = str(text or "")
     s = re.sub(r"\b\d{7,12}:[A-Za-z0-9_-]{25,}\b", "[REDACTED_BOT_TOKEN]", s)
     s = re.sub(r"\bAIza[A-Za-z0-9_-]{20,}\b", "[REDACTED_GEMINI_KEY]", s)
-    for sec in (API_HASH, SESSION_STRING, WEBSITE_BOT_TOKEN, TURSO_AUTH_TOKEN, TMDB_API_KEY, OMDB_API_KEY, WEBHOOK_SECRET):
+        for sec in (API_HASH, SESSION_STRING, WEBSITE_BOT_TOKEN, STORE_BOT_TOKEN, TURSO_AUTH_TOKEN, TMDB_API_KEY, OMDB_API_KEY, WEBHOOK_SECRET):
         if sec and len(sec) >= 8 and sec in s: s = s.replace(sec, "[REDACTED]")
     for tok in RAW_BOT_TOKENS + GEMINI_KEYS:
         if tok and len(tok) >= 8 and tok in s: s = s.replace(tok, "[REDACTED]")
@@ -377,7 +386,9 @@ def init_storage_db():
     conn.execute("CREATE TABLE IF NOT EXISTS evolution_history (id INTEGER PRIMARY KEY AUTOINCREMENT, change_type TEXT, summary TEXT, backup_path TEXT, status TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
     conn.execute("CREATE TABLE IF NOT EXISTS audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, user_request TEXT, action_type TEXT, risk_level TEXT, status TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
     conn.execute("CREATE TABLE IF NOT EXISTS scheduled_jobs (job_id TEXT PRIMARY KEY, task_prompt TEXT NOT NULL, interval_minutes INTEGER NOT NULL, last_run REAL DEFAULT 0, active INTEGER DEFAULT 1)")
+    conn.execute("CREATE TABLE IF NOT EXISTS bot_banner_cache (bot_username TEXT PRIMARY KEY, file_id TEXT NOT NULL)")
 
+  
     conn.execute("INSERT OR IGNORE INTO crawler_state (id, current_year, current_page, media_kind) VALUES (1, ?, 1, 'movie')", (now_yr,))
     for k, cid in DEFAULT_CHANNELS.items():
         conn.execute("INSERT OR IGNORE INTO dynamic_channels (cat_key, channel_id, title) VALUES (?, ?, ?)", (k, cid, k.upper()))
@@ -593,10 +604,13 @@ def count_unique_storage_channels() -> int: return len(set(load_all_channels_fro
 async def promote_all_bots_in_channel(channel_id: int):
     rights = ChatAdminRights(post_messages=True, edit_messages=True, delete_messages=True, invite_users=True, pin_messages=True)
     unames = [b.get("username") for b in BOT_POOL if b.get("username")]
-    if WEBSITE_BOT_USERNAME and WEBSITE_BOT_USERNAME not in unames: unames.append(WEBSITE_BOT_USERNAME)
+    for extra_u in (WEBSITE_BOT_USERNAME, STORE_BOT_USERNAME):
+        if extra_u and extra_u not in unames:
+            unames.append(extra_u)
     for u in unames:
         try: await client(EditAdminRequest(channel=channel_id, user_id=u, admin_rights=rights, rank="Bot"))
         except Exception: pass
+
 
 async def sync_created_channels_from_dialogs():
     global SERIES_INDEX_CHANNEL
@@ -691,9 +705,11 @@ def canonical_quality_bucket(variant_key: str, res_tag: str = "") -> tuple:
         res_lbl = "4K 2160p" if res == "2160P" else res.lower()
         b_key = f"{res}_{codec.upper()}" if codec else res
         b_lbl = f"{res_lbl} {codec}".strip()
-        rank = RESOLUTION_RANK.get(res, 0) * 10 + (2 if codec == "x265" else (1 if codec == "x264" else 0))
+        codec_order = 0 if codec == "x265" else (1 if codec == "x264" else 2)
+        rank = RESOLUTION_RANK.get(res, 0) * 10 + codec_order
         return b_key, b_lbl, rank
-    return "STANDARD", "Standard", 0
+    return "STANDARD", "Standard", 999
+
 
 def get_season_messages_for_slug(slug_key: str, season_prefix: str, variant_filter: str = None) -> list:
     conn = sqlite3.connect("storage_index.db")
@@ -759,6 +775,251 @@ def save_db_cached_meta(cache_key: str, data: dict):
 
 init_storage_db()
 load_approved_capabilities()
+
+SCAN_RUNNING = False
+SCAN_STOP = False
+
+def init_fts_mirror_db(db_path: str = "storage_index.db"):
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS media_mirror (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel_id INTEGER NOT NULL,
+            msg_id INTEGER NOT NULL,
+            file_unique_id TEXT,
+            file_size INTEGER DEFAULT 0,
+            media_type TEXT,
+            raw_filename TEXT,
+            caption TEXT,
+            clean_title TEXT,
+            ep_tag TEXT,
+            res_tag TEXT,
+            variant_key TEXT,
+            audio_tier INTEGER DEFAULT 1,
+            msg_date INTEGER DEFAULT 0,
+            UNIQUE(channel_id, msg_id)
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mm_dedup ON media_mirror(clean_title, ep_tag, variant_key, file_size);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mm_chan ON media_mirror(channel_id, msg_id);")
+    conn.execute("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS media_mirror_fts USING fts5(
+            raw_filename, caption, clean_title, ep_tag, res_tag,
+            content='media_mirror', content_rowid='id',
+            tokenize='unicode61 remove_diacritics 2'
+        )
+    """)
+    conn.executescript("""
+        CREATE TRIGGER IF NOT EXISTS mm_ai AFTER INSERT ON media_mirror BEGIN
+            INSERT INTO media_mirror_fts(rowid, raw_filename, caption, clean_title, ep_tag, res_tag)
+            VALUES (new.id, new.raw_filename, new.caption, new.clean_title, new.ep_tag, new.res_tag);
+        END;
+        CREATE TRIGGER IF NOT EXISTS mm_ad AFTER DELETE ON media_mirror BEGIN
+            INSERT INTO media_mirror_fts(media_mirror_fts, rowid, raw_filename, caption, clean_title, ep_tag, res_tag)
+            VALUES ('delete', old.id, old.raw_filename, old.caption, old.clean_title, old.ep_tag, old.res_tag);
+        END;
+        CREATE TRIGGER IF NOT EXISTS mm_au AFTER UPDATE ON media_mirror BEGIN
+            INSERT INTO media_mirror_fts(media_mirror_fts, rowid, raw_filename, caption, clean_title, ep_tag, res_tag)
+            VALUES ('delete', old.id, old.raw_filename, old.caption, old.clean_title, old.ep_tag, old.res_tag);
+            INSERT INTO media_mirror_fts(rowid, raw_filename, caption, clean_title, ep_tag, res_tag)
+            VALUES (new.id, new.raw_filename, new.caption, new.clean_title, new.ep_tag, new.res_tag);
+        END;
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS channel_scan_state (
+            channel_id INTEGER PRIMARY KEY,
+            channel_title TEXT,
+            oldest_msg_id INTEGER DEFAULT 0,
+            newest_msg_id INTEGER DEFAULT 0,
+            backfill_done INTEGER DEFAULT 0,
+            total_indexed INTEGER DEFAULT 0,
+            updated_at REAL DEFAULT 0
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+def _extract_mirror_row(channel_id: int, m):
+    if not (m.video or m.document):
+        return None
+    sz = (m.file.size if m.file else 0) or 0
+    fn = (m.file.name if m.file else "") or ""
+    mime = (m.file.mime_type if m.file else "") or ""
+    if mime.startswith(("image/", "audio/")) or fn.lower().endswith((".srt", ".sub", ".ass", ".txt", ".jpg", ".png", ".webp")):
+        return None
+    if not m.video and sz < MIN_VIDEO_SIZE_BYTES:
+        return None
+    cap = (m.text or "")[:1500]
+    comb = f"{fn}\n{cap}"
+    rfn = extract_real_filename(fn, cap)
+    ct = normalize_title_key(rfn)
+    ep = extract_season_ep_tag(comb, "S01")
+    rt = extract_resolution_tag(comb, "") or "STD"
+    at = extract_audio_tier(comb)
+    b_key, _, _ = canonical_quality_bucket(extract_movie_variant_key(comb, rt, at), rt)
+    vk = rt if ep == "MOVIE" else b_key
+    f_uid = str(getattr(getattr(m, "document", None), "id", "") or m.id)
+    return (channel_id, m.id, f_uid, sz, "video" if m.video else "document", fn or rfn, cap, ct, ep, rt, vk, at, int(m.date.timestamp()) if m.date else 0)
+
+def _flush_mirror_and_index(conn, batch: list):
+    if not batch:
+        return
+    conn.executemany("""
+        INSERT OR REPLACE INTO media_mirror
+        (channel_id, msg_id, file_unique_id, file_size, media_type, raw_filename, caption, clean_title, ep_tag, res_tag, variant_key, audio_tier, msg_date)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, batch)
+    idx_rows = [
+        (r[0], r[1], r[7], make_slug_key(r[7]), r[8], r[9], r[10], r[11], r[5])
+        for r in batch if r[7] and r[7] != "unknown"
+    ]
+    if idx_rows:
+        conn.executemany("""
+            INSERT OR REPLACE INTO indexed_files_v4
+            (channel_id, message_id, clean_title, slug_key, ep_tag, res_tag, variant_key, audio_tier, file_name)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, idx_rows)
+    conn.commit()
+
+async def scan_channel_resumable(channel_id: int, channel_title: str = "", force_full: bool = False) -> dict:
+    """Scans 10k-100k+ messages with explicit offset_id checkpointing and zero inline API lookups."""
+    peer = await client.get_input_entity(channel_id)
+    conn = sqlite3.connect("storage_index.db")
+    row = conn.execute(
+        "SELECT oldest_msg_id, newest_msg_id, backfill_done, total_indexed FROM channel_scan_state WHERE channel_id=?",
+        (channel_id,)
+    ).fetchone()
+    oldest_id, newest_id, backfill_done, total_indexed = row if row else (0, 0, 0, 0)
+    added_now, skipped_other = 0, 0
+
+    if newest_id > 0 and not force_full:
+        delta = []
+        async for m in client.iter_messages(peer, min_id=newest_id, limit=None):
+            if SCAN_STOP: break
+            newest_id = max(newest_id, m.id)
+            rec = _extract_mirror_row(channel_id, m)
+            if rec: delta.append(rec)
+            else: skipped_other += 1
+            if len(delta) >= 500:
+                _flush_mirror_and_index(conn, delta); added_now += len(delta); total_indexed += len(delta); delta.clear()
+        if delta:
+            _flush_mirror_and_index(conn, delta); added_now += len(delta); total_indexed += len(delta)
+
+    if not backfill_done or force_full:
+        offset_id = 0 if force_full else oldest_id
+        batch = []
+        while not SCAN_STOP:
+            try:
+                msgs = await client.get_messages(peer, limit=100, offset_id=offset_id)
+            except FloodWaitError as fw:
+                await asyncio.sleep(fw.seconds + 3); continue
+            if not msgs:
+                backfill_done = 1; break
+            for m in msgs:
+                newest_id = max(newest_id, m.id)
+                rec = _extract_mirror_row(channel_id, m)
+                if rec: batch.append(rec)
+                else: skipped_other += 1
+            offset_id = msgs[-1].id
+            oldest_id = offset_id if oldest_id == 0 else min(oldest_id, offset_id)
+            if len(batch) >= 500:
+                _flush_mirror_and_index(conn, batch); added_now += len(batch); total_indexed += len(batch); batch.clear()
+                conn.execute("INSERT OR REPLACE INTO channel_scan_state VALUES (?, ?, ?, ?, ?, ?, ?)",
+                             (channel_id, channel_title, oldest_id, newest_id, 0, total_indexed, time.time()))
+                conn.commit()
+            if offset_id <= 1:
+                backfill_done = 1; break
+            await asyncio.sleep(0.85)
+        if batch:
+            _flush_mirror_and_index(conn, batch); added_now += len(batch); total_indexed += len(batch)
+
+    conn.execute("INSERT OR REPLACE INTO channel_scan_state VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 (channel_id, channel_title, oldest_id, newest_id, backfill_done, total_indexed, time.time()))
+    conn.commit(); conn.close()
+    return {"channel_id": channel_id, "title": channel_title, "added": added_now, "total": total_indexed, "skipped": skipped_other, "complete": bool(backfill_done)}
+
+async def scan_all_channels_detailed(target_filter: str = "all", force_full: bool = False) -> str:
+    global SCAN_RUNNING, SCAN_STOP
+    if SCAN_RUNNING:
+        return "⏳ A full channel scan is already running. Send <code>.scan stop</code> to pause."
+    SCAN_RUNNING, SCAN_STOP = True, False
+    try:
+        await sync_created_channels_from_dialogs()
+        ch_map = load_all_channels_from_db()
+        ich = SERIES_INDEX_CHANNEL or ch_map.get("series_index", 0)
+        if target_filter and target_filter.lower() not in ("all", "*"):
+            ms = await resolve_dialog_or_channel(target_filter)
+            targets = [(m[1], m[2]) for m in ms]
+        else:
+            seen, targets = set(), []
+            for k, cid in ch_map.items():
+                if cid and cid != ich and cid not in seen:
+                    seen.add(cid); targets.append((cid, k.upper()))
+        lines, grand_added, grand_total = ["📡 <b>Detailed Channel Scan Report</b>"], 0, 0
+        for idx, (cid, name) in enumerate(targets, 1):
+            if SCAN_STOP:
+                lines.append("🛑 <i>Scan paused by owner (checkpoint saved).</i>"); break
+            res = await scan_channel_resumable(cid, name, force_full=force_full)
+            grand_added += res["added"]; grand_total += res["total"]
+            ic = "✅" if res["complete"] else "⏸️"
+            lines.append(f"{ic} <b>{name}</b>: <code>+{res['added']}</code> new | <code>{res['total']}</code> total | <code>{res['skipped']}</code> non-video")
+            if idx % 5 == 0 and idx < len(targets):
+                await client.send_message("me", f"📡 <b>Scan Progress:</b> <code>{idx}/{len(targets)}</code> channels | <code>{grand_total}</code> indexed...", parse_mode="HTML")
+        lines.append(f"\n🏁 <b>Grand Total:</b> <code>{grand_total}</code> files indexed (<code>+{grand_added}</code> this run) across <code>{len(targets)}</code> channel(s).")
+        return "\n".join(lines)
+    finally:
+        SCAN_RUNNING = False
+
+def search_all_channels_fts(query: str, channel_id: int = None, ep_prefix: str = None, limit: int = 30) -> list:
+    tokens = [f'"{tok}"*' for tok in re.findall(r"[\w\u1200-\u137F]+", query or "") if len(tok) >= 2]
+    if not tokens: return []
+    sql = """
+        SELECT m.channel_id, m.msg_id, m.clean_title, m.ep_tag, m.res_tag, m.variant_key, m.file_size, m.raw_filename
+        FROM media_mirror_fts f JOIN media_mirror m ON m.id = f.rowid
+        WHERE media_mirror_fts MATCH ?
+    """
+    params = [" AND ".join(tokens)]
+    if channel_id: sql += " AND m.channel_id = ?"; params.append(int(channel_id))
+    if ep_prefix: sql += " AND m.ep_tag LIKE ?"; params.append(f"{ep_prefix.upper()}%")
+    sql += " ORDER BY bm25(media_mirror_fts) ASC LIMIT ?"; params.append(int(limit))
+    conn = sqlite3.connect("storage_index.db")
+    rows = conn.execute(sql, params).fetchall()
+    conn.close()
+    return [{"channel_id": r[0], "msg_id": r[1], "title": r[2], "ep": r[3], "res": r[4], "variant": r[5], "size_mb": round(r[6] / 1048576, 1), "file_name": r[7]} for r in rows]
+
+def register_live_delta_listeners():
+    """Keeps media_mirror + indexed_files_v4 synced in real time on every upload, edit, or delete."""
+    @client.on(events.NewMessage())
+    async def _on_chan_new(ev):
+        if ev.chat_id not in set(load_all_channels_from_db().values()): return
+        rec = _extract_mirror_row(ev.chat_id, ev.message)
+        if not rec: return
+        conn = sqlite3.connect("storage_index.db")
+        _flush_mirror_and_index(conn, [rec])
+        conn.execute("UPDATE channel_scan_state SET newest_msg_id=MAX(newest_msg_id, ?), total_indexed=total_indexed+1 WHERE channel_id=?", (ev.message.id, ev.chat_id))
+        conn.commit(); conn.close()
+
+    @client.on(events.MessageEdited())
+    async def _on_chan_edit(ev):
+        if ev.chat_id not in set(load_all_channels_from_db().values()): return
+        rec = _extract_mirror_row(ev.chat_id, ev.message)
+        if not rec: return
+        conn = sqlite3.connect("storage_index.db")
+        _flush_mirror_and_index(conn, [rec])
+        conn.commit(); conn.close()
+
+    @client.on(events.MessageDeleted())
+    async def _on_chan_del(ev):
+        if ev.chat_id not in set(load_all_channels_from_db().values()) or not ev.deleted_ids: return
+        conn = sqlite3.connect("storage_index.db")
+        conn.executemany("DELETE FROM media_mirror WHERE channel_id=? AND msg_id=?", [(ev.chat_id, mid) for mid in ev.deleted_ids])
+        conn.executemany("DELETE FROM indexed_files_v4 WHERE channel_id=? AND message_id=?", [(ev.chat_id, mid) for mid in ev.deleted_ids])
+        conn.commit(); conn.close()
+
+init_fts_mirror_db()
+
 
 # ============================================================================
 # 4. NATIVE GEMINI MULTI-TURN TOOL CALLING + TWO-TIER ROUTING & TMDB/OMDB API
@@ -1201,8 +1462,44 @@ async def publish_poster_and_movie(dest_channel: int, video_media, poster_media,
                 except Exception: pass
     return await publish_file_with_green_buttons(dest_channel, video_media, final_caption, is_series=False)
 
+async def publish_raw_amharic_with_buttons(dest_channel: int, src_msg):
+    """Forwards/copies original Amharic movies AS-IS (zero added info), attaching ONLY the green inline buttons."""
+    raw_caption = src_msg.text or ""
+    sent_msg = await client.send_file(
+        dest_channel,
+        file=src_msg.media,
+        caption=raw_caption,
+        buttons=INLINE_BUTTONS,
+        parse_mode="HTML" if ("<b>" in raw_caption or "<code>" in raw_caption) else None
+    )
+    token = WEBSITE_BOT_TOKEN or pick_bot_for_role("movies").get("token")
+    if token and sent_msg:
+        try:
+            async with aiohttp.ClientSession() as session:
+                await session.post(
+                    f"https://api.telegram.org/bot{token}/editMessageReplyMarkup",
+                    data={"chat_id": dest_channel, "message_id": sent_msg.id, "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)},
+                    timeout=8
+                )
+        except Exception:
+            pass
+    return sent_msg
+
+async def fetch_exact_dub_meta(raw_name: str, target_year: int = None, force_type: str = "movie") -> dict:
+    """Enforces exact title parity for Hindi/Amharic dubbed movies — never swaps to a loosely matched title."""
+    seed = clean_for_movie_lookup(raw_name) or strip_uploader_and_junk(raw_name)
+    meta = await fetch_meta(seed, target_year, force_type=force_type)
+    pub = (meta.get("public_title") or "").strip()
+    exact_seed = re.sub(r"\s+", " ", seed).strip()
+    # Keep TMDB/OMDb title ONLY if it is a strict exact-level match (>= 80); otherwise preserve exact source title
+    if not pub or (exact_seed and score_title_match(pub, exact_seed, target_year, force_type) < 80.0):
+        meta = dict(meta)
+        meta["public_title"] = exact_seed.title() if exact_seed else pub
+        meta["title"] = normalize_title_key(meta["public_title"])
+    return meta
+
 async def harvest_channel_or_bot(source_ref: str, mode: str = "auto", limit: int = 20) -> str:
-    """Full-channel FloodWait-proof harvester (supports limit=0 for ALL files in channel/bot)."""
+    """Full-channel harvester: raw pass-through + buttons for Amharic movies; exact title + poster for dubbed movies."""
     matches = await resolve_dialog_or_channel(source_ref)
     if not matches:
         return f"⚠️ Could not find channel/bot matching <code>{source_ref}</code>."
@@ -1221,7 +1518,6 @@ async def harvest_channel_or_bot(source_ref: str, mode: str = "auto", limit: int
             skipped += 1
             continue
 
-        # 1. Promo post with '📁 Download ↗' button -> click/join linked Store channel or bot
         if m.buttons and not (m.video or (m.document and (m.file.size or 0) >= MIN_VIDEO_SIZE_BYTES)):
             for r in m.buttons:
                 for b in r:
@@ -1229,31 +1525,40 @@ async def harvest_channel_or_bot(source_ref: str, mode: str = "auto", limit: int
                     if any(w in bt for w in ["download", "store", "get movie", "watch", "ፊልም"]):
                         if burl and "t.me/" in burl.lower():
                             if "start=" in burl.lower():
-                                await smart_click_button(b)
-                                await asyncio.sleep(2.5)
+                                await smart_click_button(b); await asyncio.sleep(2.5)
                             elif burl not in clicked_stores:
-                                clicked_stores.add(burl)
-                                await auto_join_channel(burl)
-                                await asyncio.sleep(1.5)
+                                clicked_stores.add(burl); await auto_join_channel(burl); await asyncio.sleep(1.5)
                         else:
-                            await smart_click_button(b)
-                            await asyncio.sleep(2.0)
+                            await smart_click_button(b); await asyncio.sleep(2.0)
             mark_harvested(sid, m.id)
             continue
 
-        # 2. Actual Video file -> pair adjacent poster (m.id - 1 or m.id + 1), fetch real TMDB/OMDb info, publish!
         if m.video or (m.document and (m.file.size or 0) >= MIN_VIDEO_SIZE_BYTES):
             fn = (m.file.name if m.file else "") or ""
             sz = (m.file.size if m.file else 0) or 0
             cap = m.text or ""
+            is_dub_tag = bool(re.search(r"በትርጉም|ትርጉም|hindi_amharic|dub", f"{fn} {cap}".lower()))
 
-            # Peek neighbor messages for paired poster photo/JPG (handles both @Amharic_Films and ትርጉም BOT)
+            # 1. Original Amharic Movie -> Forward AS-IS with inline buttons ONLY (zero added info!)
+            if mode == "amharic" and not is_dub_tag:
+                tch = await get_or_create_genre_channel("amharic")
+                rt = extract_resolution_tag(fn, "HD") or "HD"
+                raw_key = normalize_title_key(fn or (cap.splitlines()[0] if cap else f"amharic_{m.id}"))
+                vk = f"AMH_{rt}"
+                if raw_key != "unknown" and await exists_live_in_storage(raw_key, "MOVIE", vk, dest_ch=tch):
+                    mark_harvested(sid, m.id); skipped += 1; continue
+                sent = await publish_raw_amharic_with_buttons(tch, m)
+                if sent:
+                    record_indexed_file(tch, sent.id, raw_key if raw_key != "unknown" else f"amharic_{m.id}", "MOVIE", rt, vk, 1, fn or "Amharic Movie")
+                    mark_harvested(sid, m.id); pub_c += 1; await asyncio.sleep(2.0)
+                continue
+
+            # 2. Dubbed Movie (Hindi / Amharic Dubbed) -> Exact title parity + poster + clean caption
             p_media, p_txt = None, ""
             try:
                 neighbors = await client.get_messages(sid, ids=[m.id - 1, m.id + 1])
                 for nb in (neighbors or []):
-                    if not nb:
-                        continue
+                    if not nb: continue
                     is_img = bool(nb.photo or (nb.document and nb.file and ((nb.file.mime_type or "").startswith("image/") or (nb.file.name or "").lower().endswith((".jpg", ".jpeg", ".png", ".webp")))))
                     if is_img:
                         p_media = nb.media
@@ -1264,16 +1569,14 @@ async def harvest_channel_or_bot(source_ref: str, mode: str = "auto", limit: int
 
             hint = re.sub(r"@[A-Za-z0-9_]+|Share|ምርጥ\s*ፊልም", " ", p_txt or "", flags=re.I).strip()
             seed = clean_for_movie_lookup(fn) or clean_for_movie_lookup(hint) or fn or hint
-            meta = await fetch_meta(seed, extract_year_from_text(fn), force_type="movie")
+            meta = await fetch_exact_dub_meta(seed, extract_year_from_text(fn), force_type="movie")
             amh_dub = (mode == "amharic_dubbed") and ((meta.get("language") or "").lower() != "am")
             tch = await get_or_create_genre_channel("amharic_dubbed" if amh_dub else "amharic")
             rt = extract_resolution_tag(fn, "HD") or "HD"
             vk = ("AMH_DUB_" if amh_dub else "AMH_") + rt
 
             if await exists_live_in_storage(meta.get("public_title") or seed, "MOVIE", vk, dest_ch=tch):
-                mark_harvested(sid, m.id)
-                skipped += 1
-                continue
+                mark_harvested(sid, m.id); skipped += 1; continue
 
             sent = await publish_poster_and_movie(
                 tch, m.media, p_media,
@@ -1282,112 +1585,219 @@ async def harvest_channel_or_bot(source_ref: str, mode: str = "auto", limit: int
             )
             if sent:
                 record_indexed_file(tch, sent.id, meta["public_title"], "MOVIE", rt, vk, 2 if amh_dub else 1, fn or meta["public_title"])
-                mark_harvested(sid, m.id)
-                pub_c += 1
-                await asyncio.sleep(2.2)
+                mark_harvested(sid, m.id); pub_c += 1; await asyncio.sleep(2.2)
 
-    return f"✅ Harvested <code>{sname}</code> ({mode}): Scanned <code>{scanned}</code> msgs, Published <code>{pub_c}</code> (Poster+Movie), Skipped <code>{skipped}</code>, Linked Stores Joined <code>{len(clicked_stores)}</code>."
+    return f"✅ Harvested <code>{sname}</code> ({mode}): Scanned <code>{scanned}</code> msgs, Published <code>{pub_c}</code>, Skipped <code>{skipped}</code>, Linked Stores Joined <code>{len(clicked_stores)}</code>."
 
-async def update_series_index_card(meta: dict, ep_tag: str, force_resend: bool = False):
-    if not BOT_POOL or not ep_tag or ep_tag == "MOVIE": return
-    index_ch = SERIES_INDEX_CHANNEL or load_all_channels_from_db().get("series_index", 0)
-    if not index_ch or index_ch == DEFAULT_CHANNELS["other"]: return
-    pub, slug = meta.get("public_title") or "Series", make_slug_key(meta.get("public_title") or "Series")
-    sc = (re.match(r"^(S\d{2})", ep_tag.upper()) or type("M", (), {"group": lambda *a: "S01"})()).group(1)
-    ab = assign_bot_for_series(slug)
-    if not ab or not ab.get("username"): return
+
+def _find_linked_movies_for_series(clean_t: str) -> list:
+    """Finds franchise/companion movies stored in any channel for a series (e.g. 'Teen Wolf: The Movie')."""
+    if not clean_t or clean_t == "unknown":
+        return []
     conn = sqlite3.connect("storage_index.db")
-    row = conn.execute("SELECT index_message_id, seasons_json FROM series_index_cards WHERE slug_key=?", (slug,)).fetchone()
-    emid, sset = (row[0], set(json.loads(row[1]))) if row else (0, set())
-    for (r_s,) in conn.execute("SELECT DISTINCT substr(ep_tag,1,3) FROM indexed_files_v4 WHERE slug_key=? AND ep_tag LIKE 'S%' AND message_id>0", (slug,)).fetchall():
-        if r_s: sset.add(r_s.upper())
-    sset.add(sc); s_list = sorted(list(sset))
-    btns = [{"text": f"📺 Season {int(x[1:]) if x[1:].isdigit() else 1:02d} ↗", "url": f"https://t.me/{ab['username']}?start=season_{slug}_{x}", "style": "primary"} for x in s_list]
-    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)] + [GREEN_BRAND_ROW]
-    yr_str = f" ({meta['year']})" if meta.get("year") else ""
-    card = f"📺 <b>{pub}{yr_str}</b>\n🎭 <b>Genre:</b> {meta.get('genres') or 'Series'} • ⭐ <b>{meta.get('rating') or 'HD'}</b>\n📦 <b>Seasons:</b> <code>{', '.join(s_list)}</code>\n\n👇 <i>Tap a Season below to choose available qualities inside the bot!</i>"
-    tok = BOT_POOL[0]["token"]
-    try:
-        if emid and force_resend:
-            try: await client.delete_messages(index_ch, [emid])
-            except Exception: pass
-            emid = 0
-        async with aiohttp.ClientSession() as s:
-            if emid:
-                async with s.post(f"https://api.telegram.org/bot{tok}/editMessageText", data={"chat_id": index_ch, "message_id": emid, "text": card, "parse_mode": "HTML", "reply_markup": json.dumps({"inline_keyboard": rows})}, timeout=8) as r:
-                    rd = await r.json()
-                    if rd.get("ok") or "not modified" in (rd.get("description") or "").lower():
-                        conn.execute("INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)", (slug, normalize_title_key(pub), pub, index_ch, emid, json.dumps(s_list))); conn.commit(); conn.close(); return
-            async with s.post(f"https://api.telegram.org/bot{tok}/sendMessage", data={"chat_id": index_ch, "text": card, "parse_mode": "HTML", "reply_markup": json.dumps({"inline_keyboard": rows})}, timeout=8) as r:
-                d = await r.json()
-                if d.get("ok"): conn.execute("INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)", (slug, normalize_title_key(pub), pub, index_ch, d["result"]["message_id"], json.dumps(s_list))); conn.commit()
-    except Exception: pass
-    finally: conn.close()
+    rows = conn.execute(
+        "SELECT DISTINCT clean_title FROM indexed_files_v4 "
+        "WHERE ep_tag='MOVIE' AND message_id>0 AND (clean_title=? OR clean_title LIKE ?)",
+        (clean_t, f"{clean_t} %")
+    ).fetchall()
+    conn.close()
+    seen, out = set(), []
+    for (mt,) in rows:
+        if mt and mt != "unknown" and mt not in seen:
+            seen.add(mt)
+            out.append(mt)
+    return out[:6]
 
-async def rebuild_series_index_channel(refill_missing: bool = False) -> dict:
-    await sync_created_channels_from_dialogs()
-    ch_map = load_all_channels_from_db()
-    id_to_name = {v: k.upper() for k, v in ch_map.items()}
-    index_ch = SERIES_INDEX_CHANNEL or ch_map.get("series_index", 0) or await get_or_create_genre_channel("series_index")
-    old_ids = [m.id async for m in iter_channel_messages_safe(index_ch, limit=None)]
-    for i in range(0, len(old_ids), 100):
-        try:
-            await client.delete_messages(index_ch, old_ids[i:i + 100])
-            await asyncio.sleep(0.4)
-        except Exception:
-            pass
+async def _sync_existing_index_cards_from_channel(index_ch: int) -> dict:
+    """Scans the Series Index channel so existing cards are updated in-place instead of duplicated after restarts."""
+    found = {}
     conn = sqlite3.connect("storage_index.db")
-    conn.execute("DELETE FROM series_index_cards")
-    conn.execute("DELETE FROM series_bot_assignments")
+    async for m in iter_channel_messages_safe(index_ch, limit=None):
+        txt = (m.text or "").strip()
+        if not txt:
+            continue
+        first_line = txt.splitlines()[0]
+        clean_line = re.sub(r"<[^>]+>", "", first_line).replace("📺", "").strip()
+        clean_line = re.sub(r"\(\s*\d{4}\s*\)", "", clean_line).strip()
+        ct = normalize_title_key(clean_line)
+        if not ct or ct == "unknown":
+            continue
+        slug = make_slug_key(ct)
+        if slug not in found:
+            found[slug] = {"msg_id": m.id, "is_photo": bool(m.photo)}
+            row = conn.execute("SELECT seasons_json FROM series_index_cards WHERE slug_key=?", (slug,)).fetchone()
+            s_json = row[0] if row else "[]"
+            conn.execute(
+                "INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
+                (slug, ct, clean_line or ct.title(), index_ch, m.id, s_json)
+            )
     conn.commit()
     conn.close()
+    return found
 
-    smap, total_scanned = {}, 0
-    cids = list(dict.fromkeys([cid for cid in ch_map.values() if cid and cid != index_ch]))
-    for idx_i, cid in enumerate(cids, 1):
-        db_batch, ch_cnt = [], 0
-        async for m in iter_channel_messages_safe(cid, limit=None):
-            if not (m.video or m.document):
-                continue
-            ch_cnt += 1
-            total_scanned += 1
-            fn = (m.file.name if m.file else "") or ""
-            txt = f"{fn}\n{m.text or ''}"
-            rfn = extract_real_filename(fn, m.text or "")
-            ct = normalize_title_key(rfn)
-            if ct == "unknown":
-                continue
-            ep = extract_season_ep_tag(txt, "S01")
-            rt = extract_resolution_tag(txt, "") or "STD"
-            at = extract_audio_tier(txt)
-            b_key, _, _ = canonical_quality_bucket(extract_movie_variant_key(txt, rt, at), rt)
-            vk = rt if ep == "MOVIE" else b_key
-            db_batch.append((cid, m.id, ct, make_slug_key(ct), ep, rt, vk, at, rfn))
-            if ep != "MOVIE":
-                smap.setdefault(make_slug_key(ct), (ct, set()))[1].add(ep)
-            if len(db_batch) >= 100:
-                batch_record_indexed_files(db_batch)
-                db_batch.clear()
-        if db_batch:
-            batch_record_indexed_files(db_batch)
-        if idx_i % 5 == 0 or idx_i == len(cids):
+async def update_series_index_card(meta: dict, ep_tag: str = "S01E01", force_resend: bool = False, linked_movies: list = None):
+    """Poster + Clean Inline Buttons Series Card (1 balanced bot/series, includes franchise movies, updates existing or creates missing)."""
+    if not BOT_POOL:
+        return "skipped"
+    index_ch = SERIES_INDEX_CHANNEL or load_all_channels_from_db().get("series_index", 0)
+    if not index_ch or index_ch == DEFAULT_CHANNELS["other"]:
+        return "no_index_channel"
+
+    pub = meta.get("public_title") or "Series"
+    clean_t, slug = normalize_title_key(pub), make_slug_key(pub)
+    ab = assign_bot_for_series(slug)
+    if not ab or not ab.get("username"):
+        return "no_bot"
+
+    conn = sqlite3.connect("storage_index.db")
+    row = conn.execute("SELECT index_message_id, seasons_json FROM series_index_cards WHERE slug_key=?", (slug,)).fetchone()
+    emid = row[0] if row else 0
+    sset = set(json.loads(row[1])) if row else set()
+    for (r_s,) in conn.execute(
+        "SELECT DISTINCT substr(ep_tag,1,3) FROM indexed_files_v4 WHERE slug_key=? AND ep_tag LIKE 'S%' AND message_id>0",
+        (slug,)
+    ).fetchall():
+        if r_s:
+            sset.add(r_s.upper())
+    if ep_tag and ep_tag.upper().startswith("S"):
+        sset.add(ep_tag.upper()[:3])
+
+    s_list = sorted(list(sset))
+    if linked_movies is None:
+        linked_movies = _find_linked_movies_for_series(clean_t)
+
+    # Clean 2-column Season buttons + Linked Movie buttons + Brand row
+    season_btns = [
+        {"text": f"Season {int(x[1:]) if x[1:].isdigit() else 1:02d}", "url": f"https://t.me/{ab['username']}?start=season_{slug}_{x}", "style": "primary"}
+        for x in s_list
+    ]
+    rows = [season_btns[i:i + 2] for i in range(0, len(season_btns), 2)]
+    for m_title in linked_movies[:4]:
+        m_slug = make_slug_key(m_title)
+        short_m = m_title.title()[:26]
+        rows.append([{"text": f"🎬 {short_m}", "url": f"https://t.me/{ab['username']}?start=movie_{m_slug}", "style": "primary"}])
+    rows.append(GREEN_BRAND_ROW)
+
+    yr_str = f" ({meta['year']})" if meta.get("year") else ""
+    meta_bar = " • ".join(p for p in [f"🎭 {meta['genres']}" if meta.get("genres") else "", f"⭐ {meta['rating']}" if meta.get("rating") else ""] if p)
+    card_text = (
+        f"📺 <b>{pub}{yr_str}</b>\n"
+        + (f"{meta_bar}\n" if meta_bar else "")
+        + f"📦 <b>Seasons:</b> <code>{len(s_list)}</code>"
+        + (f" • 🎬 <b>Movies:</b> <code>{len(linked_movies)}</code>" if linked_movies else "")
+    ).strip()
+
+    tok = BOT_POOL[0]["token"]
+    poster_url = meta.get("poster_url") or ""
+    markup_json = json.dumps({"inline_keyboard": rows})
+    status = "error"
+    try:
+        if emid and force_resend:
             try:
-                await client.send_message("me", f"📡 <b>Full Scan Progress:</b> <code>{idx_i}/{len(cids)}</code> channels done (last: <code>{id_to_name.get(cid, cid)}</code> • {ch_cnt} files, total {total_scanned} indexed)", parse_mode="HTML")
+                await client.delete_messages(index_ch, [emid])
             except Exception:
                 pass
+            emid = 0
 
-    cards, refills = 0, []
-    for slug, (ct, eps) in smap.items():
+        async with aiohttp.ClientSession() as s:
+            if emid:
+                # Try caption edit first (photo card), then text edit (legacy text card)
+                for method, body_key in (("editMessageCaption", "caption"), ("editMessageText", "text")):
+                    async with s.post(f"https://api.telegram.org/bot{tok}/{method}", data={
+                        "chat_id": index_ch, "message_id": emid, body_key: card_text,
+                        "parse_mode": "HTML", "reply_markup": markup_json
+                    }, timeout=10) as r:
+                        rd = await r.json()
+                        if rd.get("ok") or "not modified" in (rd.get("description") or "").lower():
+                            conn.execute("INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
+                                         (slug, clean_t, pub, index_ch, emid, json.dumps(s_list)))
+                            conn.commit()
+                            return "updated"
+
+            sent_mid = 0
+            if poster_url:
+                async with s.post(f"https://api.telegram.org/bot{tok}/sendPhoto", data={
+                    "chat_id": index_ch, "photo": poster_url, "caption": card_text,
+                    "parse_mode": "HTML", "reply_markup": markup_json
+                }, timeout=12) as r:
+                    d = await r.json()
+                    if d.get("ok"):
+                        sent_mid = d["result"]["message_id"]
+            if not sent_mid:
+                async with s.post(f"https://api.telegram.org/bot{tok}/sendMessage", data={
+                    "chat_id": index_ch, "text": card_text,
+                    "parse_mode": "HTML", "reply_markup": markup_json
+                }, timeout=10) as r:
+                    d = await r.json()
+                    if d.get("ok"):
+                        sent_mid = d["result"]["message_id"]
+            if sent_mid:
+                conn.execute("INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
+                             (slug, clean_t, pub, index_ch, sent_mid, json.dumps(s_list)))
+                conn.commit()
+                status = "created"
+    except Exception:
+        status = "error"
+    finally:
+        conn.close()
+    return status
+
+async def rebuild_series_index_channel(refill_missing: bool = False, force_recreate_all: bool = False) -> dict:
+    """Detailed Series Index Repopulation: scans all 10k+ channels, updates existing cards with seasons+movies, creates missing poster cards, and queues missing episodes across all search bots."""
+    await scan_all_channels_detailed("all", force_full=False)
+    ch_map = load_all_channels_from_db()
+    index_ch = SERIES_INDEX_CHANNEL or ch_map.get("series_index", 0) or await get_or_create_genre_channel("series_index")
+    cids = list(dict.fromkeys([cid for cid in ch_map.values() if cid and cid != index_ch]))
+
+    if force_recreate_all:
+        old_ids = [m.id async for m in iter_channel_messages_safe(index_ch, limit=None)]
+        for i in range(0, len(old_ids), 100):
+            try:
+                await client.delete_messages(index_ch, old_ids[i:i + 100])
+                await asyncio.sleep(0.4)
+            except Exception:
+                pass
+        conn = sqlite3.connect("storage_index.db")
+        conn.execute("DELETE FROM series_index_cards")
+        conn.execute("DELETE FROM series_bot_assignments")
+        conn.commit()
+        conn.close()
+        existing_cards = {}
+    else:
+        existing_cards = await _sync_existing_index_cards_from_channel(index_ch)
+
+    conn = sqlite3.connect("storage_index.db")
+    rows = conn.execute("SELECT DISTINCT slug_key, clean_title, ep_tag FROM indexed_files_v4 WHERE ep_tag LIKE 'S%' AND message_id>0").fetchall()
+    conn.close()
+
+    smap = {}
+    for slug, ct, ep in rows:
+        if ct and ct != "unknown":
+            smap.setdefault(slug, (ct, set()))[1].add(ep)
+
+    created, updated, movies_linked, refills = 0, 0, 0, []
+    created_names, updated_names = [], []
+    for slug, (ct, eps) in sorted(smap.items()):
         meta = await fetch_meta(ct, force_type="series")
-        await update_series_index_card(meta, sorted(list(eps))[0], force_resend=True)
-        cards += 1
+        lm = _find_linked_movies_for_series(ct)
+        movies_linked += len(lm)
+
+        # Upgrade text-only cards or missing cards to clean poster cards automatically
+        need_fresh = force_recreate_all or (slug not in existing_cards) or (meta.get("poster_url") and not existing_cards[slug].get("is_photo"))
+        st = await update_series_index_card(meta, sorted(list(eps))[0], force_resend=need_fresh, linked_movies=lm)
+        if st == "created":
+            created += 1
+            created_names.append(meta["public_title"])
+        elif st == "updated":
+            updated += 1
+            updated_names.append(meta["public_title"])
+
         if refill_missing:
             cat = await fetch_official_catalog(meta.get("public_title") or ct)
             have = get_indexed_seasons_and_eps(ct)
             miss_s = []
             for sn, oeps in sorted((cat.get("seasons") or {}).items()):
-                he = set(have.get(sn, []))
-                me = [e for e in oeps if e not in he]
+                me = [e for e in oeps if e not in set(have.get(sn, []))]
                 if len(me) == len(oeps):
                     miss_s.append(sn)
                 elif me:
@@ -1396,10 +1806,27 @@ async def rebuild_series_index_channel(refill_missing: bool = False) -> dict:
             if miss_s:
                 TITLE_QUEUE.append(({"raw": f"{meta['public_title']} S{miss_s}", "title": meta["public_title"], "year": meta.get("year"), "media_type": "series", "seasons": miss_s, "season": miss_s[0], "episodes": None, "all_qualities": True, "manual": True}, True))
                 refills.append(f"{meta['public_title']} S{miss_s}")
-        await asyncio.sleep(0.9)
+        await asyncio.sleep(0.8)
+
     if refills:
         asyncio.create_task(process_queue())
-    return {"cards": cards, "channels_scanned": len(cids), "total_scanned": total_scanned, "refill_queued": refills}
+
+    lines = [
+        "📺 <b>Detailed Series Index Repopulation Report</b>",
+        f"• <b>Channels Scanned:</b> <code>{len(cids)}</code> | <b>Total Series Found:</b> <code>{len(smap)}</code>",
+        f"• <b>New Poster Cards Added:</b> <code>{created}</code> | <b>Existing Cards Updated:</b> <code>{updated}</code>",
+        f"• <b>Linked Franchise Movies Added:</b> <code>{movies_linked}</code>",
+    ]
+    if created_names:
+        lines.append(f"• <b>Added:</b> {', '.join(f'<code>{x}</code>' for x in created_names[:10])}" + (f" (+{len(created_names)-10} more)" if len(created_names) > 10 else ""))
+    if refills:
+        lines.append(f"• <b>Missing Gaps Queued ({len(refills)}):</b> {', '.join(f'<code>{x}</code>' for x in refills[:8])}")
+    return {
+        "cards": created + updated, "created": created, "updated": updated,
+        "channels_scanned": len(cids), "movies_linked": movies_linked,
+        "refill_queued": refills, "summary": "\n".join(lines)
+    }
+
 
 # ============================================================================
 # 6. DELIVERY BOTS: REAL-ONLY QUALITIES + 10-MIN PERSISTENT AUTO-DELETE
@@ -1408,6 +1835,84 @@ async def _bot_api_post(session: aiohttp.ClientSession, token: str, method: str,
     try:
         async with session.post(f"https://api.telegram.org/bot{token}/{method}", data=data, timeout=12) as r: return await r.json()
     except Exception: return {}
+
+async def ensure_backroom_banner_ready():
+    """Downloads your 'Our image' banner from the 'Movie' channel once to assets/backroom_banner.jpg."""
+    if BANNER_IMAGE_URL or os.path.exists(BANNER_LOCAL_PATH):
+        return
+    try:
+        matches = await resolve_dialog_or_channel(BANNER_SOURCE_CHANNEL)
+        if not matches:
+            return
+        _, cid, _ = matches[0]
+        async for m in client.iter_messages(cid, limit=15):
+            if m.photo:
+                if "our image" in (m.text or "").lower() or not os.path.exists(BANNER_LOCAL_PATH):
+                    await client.download_media(m.photo, file=BANNER_LOCAL_PATH)
+                    if "our image" in (m.text or "").lower():
+                        break
+        if os.path.exists(BANNER_LOCAL_PATH):
+            print(f"🖼️ Loaded Backroom banner from '{BANNER_SOURCE_CHANNEL}' -> {BANNER_LOCAL_PATH}")
+    except Exception as e:
+        print(f"⚠️ Banner load skipped: {redact_secrets(e)}")
+
+def _get_cached_banner_id(bot_username: str) -> str:
+    conn = sqlite3.connect("storage_index.db")
+    row = conn.execute("SELECT file_id FROM bot_banner_cache WHERE bot_username=?", (bot_username.lower(),)).fetchone()
+    conn.close()
+    return row[0] if row else ""
+
+def _save_cached_banner_id(bot_username: str, file_id: str):
+    if not bot_username or not file_id:
+        return
+    conn = sqlite3.connect("storage_index.db")
+    conn.execute("INSERT OR REPLACE INTO bot_banner_cache VALUES (?, ?)", (bot_username.lower(), file_id))
+    conn.commit()
+    conn.close()
+
+async def _send_banner_options_menu(session: aiohttp.ClientSession, tok: str, bot_username: str, chat_id: int, reply_to_msg_id: int, reply_markup: dict) -> dict:
+    """Sends your THE BACKROOM banner + 'Choose Options :' caption + full-width blue buttons."""
+    markup_json = json.dumps(reply_markup)
+    caption = "Choose Options :"
+    cached_id = _get_cached_banner_id(bot_username)
+
+    photo_ref = cached_id or BANNER_IMAGE_URL
+    if photo_ref:
+        res = await _bot_api_post(session, tok, "sendPhoto", {
+            "chat_id": chat_id,
+            "photo": photo_ref,
+            "caption": caption,
+            "reply_to_message_id": reply_to_msg_id,
+            "reply_markup": markup_json
+        })
+        if res.get("ok"):
+            return res
+
+    if os.path.exists(BANNER_LOCAL_PATH):
+        try:
+            form = aiohttp.FormData()
+            form.add_field("chat_id", str(chat_id))
+            form.add_field("caption", caption)
+            form.add_field("reply_to_message_id", str(reply_to_msg_id))
+            form.add_field("reply_markup", markup_json)
+            with open(BANNER_LOCAL_PATH, "rb") as f:
+                form.add_field("photo", f.read(), filename="backroom_banner.jpg", content_type="image/jpeg")
+            async with session.post(f"https://api.telegram.org/bot{tok}/sendPhoto", data=form, timeout=18) as r:
+                res = await r.json()
+                if res.get("ok"):
+                    photos = (res.get("result") or {}).get("photo") or []
+                    if photos:
+                        _save_cached_banner_id(bot_username, photos[-1]["file_id"])
+                    return res
+        except Exception as e:
+            print(f"⚠️ Banner upload error on @{bot_username}: {redact_secrets(e)}")
+
+    return await _bot_api_post(session, tok, "sendMessage", {
+        "chat_id": chat_id,
+        "text": caption,
+        "reply_to_message_id": reply_to_msg_id,
+        "reply_markup": markup_json
+    })
 
 async def poll_single_delivery_bot(bot_obj: dict):
     tok, buname, off = bot_obj["token"], bot_obj.get("username", ""), 0
@@ -1421,6 +1926,7 @@ async def poll_single_delivery_bot(bot_obj: dict):
                     if resp.status != 200: await asyncio.sleep(4); continue
                     for upd in ((await resp.json()).get("result") or []):
                         off = upd["update_id"] + 1
+
                         cb = upd.get("callback_query")
                         if cb:
                             cid = ((cb.get("message") or {}).get("chat") or {}).get("id")
@@ -1428,50 +1934,85 @@ async def poll_single_delivery_bot(bot_obj: dict):
                             cbd = (cb.get("data") or "").strip()
                             if not cid: continue
                             slug = sc = vf = lbl = None
-                            m1, m2, m3 = re.fullmatch(r"dlq_([a-f0-9]{12})", cbd), re.fullmatch(r"dlall_([a-z0-9]+)_(S\d{2})", cbd, re.I), re.fullmatch(r"dlq_([a-z0-9]+)_(S\d{2})_([A-Z0-9_]+)", cbd, re.I)
-                            if m1 and (rec := lookup_delivery_cb_token(m1.group(1))): slug, sc, vf, lbl = rec
-                            elif m2: slug, sc, vf, lbl = m2.group(1).lower(), m2.group(2).upper(), "ALL", "All Available"
-                            elif m3: slug, sc, vf, lbl = m3.group(1).lower(), m3.group(2).upper(), m3.group(3).upper(), format_variant_key_human(m3.group(3))
+                            m1 = re.fullmatch(r"dlq_([a-f0-9]{12})", cbd)
+                            m3 = re.fullmatch(r"dlq_([a-z0-9]+)_(S\d{2})_([A-Z0-9_]+)", cbd, re.I)
+                            if m1 and (rec := lookup_delivery_cb_token(m1.group(1))):
+                                slug, sc, vf, lbl = rec
+                            elif m3:
+                                slug, sc, vf, lbl = m3.group(1).lower(), m3.group(2).upper(), m3.group(3).upper(), format_variant_key_human(m3.group(3))
                             if not slug or not sc:
-                                await _bot_api_post(session, tok, "answerCallbackQuery", {"callback_query_id": cb.get("id"), "text": "⚠️ Menu expired.", "show_alert": True}); continue
+                                await _bot_api_post(session, tok, "answerCallbackQuery", {"callback_query_id": cb.get("id"), "text": "⚠️ Menu expired. Open the Season link again.", "show_alert": True})
+                                continue
                             rows = get_season_messages_for_slug(slug, sc, variant_filter=vf)
                             if not rows:
-                                await _bot_api_post(session, tok, "answerCallbackQuery", {"callback_query_id": cb.get("id"), "text": "⚠️ No verified files for this quality.", "show_alert": True}); continue
+                                await _bot_api_post(session, tok, "answerCallbackQuery", {"callback_query_id": cb.get("id"), "text": "⚠️ No verified files for this quality.", "show_alert": True})
+                                continue
                             await _bot_api_post(session, tok, "answerCallbackQuery", {"callback_query_id": cb.get("id"), "text": f"📥 Sending {len(rows)} file(s)..."})
                             if smid: schedule_bot_auto_delete(buname, cid, smid)
-                            hdr = await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "text": f"📺 <b>Delivering {len(rows)} episode(s) — Season {sc[1:]} ({lbl})...</b>", "parse_mode": "HTML"})
-                            if hdr.get("ok"): schedule_bot_auto_delete(buname, cid, hdr["result"]["message_id"])
                             sent_ids = []
                             for sch, sm, _, _, _ in rows:
                                 cp = await _bot_api_post(session, tok, "copyMessage", {"chat_id": cid, "from_chat_id": sch, "message_id": sm, "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)})
                                 if cp.get("ok") and (cp.get("result") or {}).get("message_id"):
-                                    mid = cp["result"]["message_id"]; sent_ids.append(mid); schedule_bot_auto_delete(buname, cid, mid)
+                                    mid = cp["result"]["message_id"]
+                                    sent_ids.append(mid)
+                                    schedule_bot_auto_delete(buname, cid, mid)
                                 await asyncio.sleep(0.45)
                             if sent_ids:
-                                wn = await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "text": f"⏳ <b>Auto-Delete Warning ({mins} Minutes)</b>\n\n✅ Delivered <b>{len(sent_ids)}</b> file(s).\n⚠️ <b>Please forward/save these files now!</b>\n🗑️ They will be <b>automatically deleted in {mins} minutes</b>.", "parse_mode": "HTML"})
+                                wn = await _bot_api_post(session, tok, "sendMessage", {
+                                    "chat_id": cid,
+                                    "text": f"⏳ <b>Auto-Delete ({mins} Minutes)</b>\n✅ Sent <b>{len(sent_ids)}</b> file(s) ({lbl}).\n⚠️ <b>Forward/save now</b> — files auto-delete in {mins} min.",
+                                    "parse_mode": "HTML"
+                                })
                                 if wn.get("ok"): schedule_bot_auto_delete(buname, cid, wn["result"]["message_id"])
                             continue
+
                         msg = upd.get("message") or {}
-                        text, cid = (msg.get("text") or "").strip(), (msg.get("chat") or {}).get("id")
+                        text, cid, umid = (msg.get("text") or "").strip(), (msg.get("chat") or {}).get("id"), msg.get("message_id")
                         if not cid or not text.startswith("/start"): continue
+
+                        m_mov = re.match(r"^/start\s+movie_([a-z0-9]+)", text, re.I)
+                        if m_mov:
+                            mslug = m_mov.group(1).lower()
+                            conn = sqlite3.connect("storage_index.db")
+                            m_rows = conn.execute("SELECT channel_id, message_id FROM indexed_files_v4 WHERE slug_key=? AND ep_tag='MOVIE' AND message_id>0", (mslug,)).fetchall()
+                            conn.close()
+                            if not m_rows:
+                                em = await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "reply_to_message_id": umid, "text": "⚠️ No verified movie files found yet."})
+                                if em.get("ok"): schedule_bot_auto_delete(buname, cid, em["result"]["message_id"])
+                                continue
+                            for sch, sm in m_rows:
+                                cp = await _bot_api_post(session, tok, "copyMessage", {"chat_id": cid, "from_chat_id": sch, "message_id": sm, "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)})
+                                if cp.get("ok") and (cp.get("result") or {}).get("message_id"):
+                                    schedule_bot_auto_delete(buname, cid, cp["result"]["message_id"])
+                                await asyncio.sleep(0.45)
+                            continue
+
                         m = re.match(r"^/start\s+season_([a-z0-9]+)_(S\d{2})", text, re.I)
                         if not m:
-                            im = await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "text": "🎬 Tap a Season button in our Series Index Channel to see confirmed qualities!", "parse_mode": "HTML"})
+                            im = await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "reply_to_message_id": umid, "text": "🎬 Tap a Season button in our Series Index Channel to choose your quality."})
                             if im.get("ok"): schedule_bot_auto_delete(buname, cid, im["result"]["message_id"])
                             continue
+
                         slug, sc = m.group(1).lower(), m.group(2).upper()
                         snum = int(sc[1:]) if sc[1:].isdigit() else 1
-                        vs, all_r = get_available_season_variants(slug, sc), get_season_messages_for_slug(slug, sc, "ALL")
-                        if not vs or not all_r:
-                            em = await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "text": f"⚠️ <b>Season {snum:02d}</b> has no verified files uploaded yet.", "parse_mode": "HTML"})
+                        vs = get_available_season_variants(slug, sc)
+                        if not vs:
+                            em = await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "reply_to_message_id": umid, "text": f"⚠️ <b>Season {snum:02d}</b> has no verified files uploaded yet.", "parse_mode": "HTML"})
                             if em.get("ok"): schedule_bot_auto_delete(buname, cid, em["result"]["message_id"])
                             continue
-                        qf = [{"text": f"✅ {v['label']} ({v['ep_count']} {'Eps' if v['ep_count']>1 else 'Ep'})", "callback_data": f"dlq_{register_delivery_cb_token(slug, sc, v['variant_key'], v['label'])}", "style": "primary"} for v in vs]
-                        qbtns = [[b] for b in qf]
-                        if len(vs) > 1: qbtns.append([{"text": f"📦 Send All ({len(all_r)} Files)", "callback_data": f"dlall_{slug}_{sc}", "style": "success"}])
-                        mm = await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "text": f"📺 <b>Season {snum:02d} — Available Qualities</b>\n👇 <i>Select a confirmed quality (auto-deletes in {mins} min):</i>", "parse_mode": "HTML", "reply_markup": json.dumps({"inline_keyboard": qbtns})})
-                        if mm.get("ok"): schedule_bot_auto_delete(buname, cid, mm["result"]["message_id"])
-            except Exception: await asyncio.sleep(4)
+
+                        qbtns = [[{
+                            "text": v["label"],
+                            "callback_data": f"dlq_{register_delivery_cb_token(slug, sc, v['variant_key'], v['label'])}",
+                            "style": "primary"
+                        }] for v in vs]
+
+                        mm = await _send_banner_options_menu(session, tok, buname, cid, umid, {"inline_keyboard": qbtns})
+                        if mm.get("ok"):
+                            schedule_bot_auto_delete(buname, cid, mm["result"]["message_id"])
+            except Exception:
+                await asyncio.sleep(4)
+
 
 async def init_all_delivery_bots():
     global BOT_POOL
@@ -1482,10 +2023,537 @@ async def init_all_delivery_bots():
                 async with s.get(f"https://api.telegram.org/bot{tok}/getMe", timeout=8) as r:
                     d = await r.json()
                     if d.get("ok"):
-                        b = {"token": tok, "username": d["result"].get("username", ""), "role": roles[i] if i < 3 else "backup"}
-                        BOT_POOL.append(b); asyncio.create_task(poll_single_delivery_bot(b))
-            except Exception: pass
-    for cid in set(load_all_channels_from_db().values()): await promote_all_bots_in_channel(cid)
+                        uname = d["result"].get("username", "")
+                        b = {"token": tok, "username": uname, "role": roles[i] if i < 3 else "backup"}
+                        BOT_POOL.append(b)
+                        # Let poll_store_bot() own @Backroomstorebot so Telegram never throws 409 Conflict
+                        if uname.lower() != STORE_BOT_USERNAME.lower() and tok != STORE_BOT_TOKEN:
+                            asyncio.create_task(poll_single_delivery_bot(b))
+            except Exception:
+                pass
+    for cid in set(load_all_channels_from_db().values()):
+        await promote_all_bots_in_channel(cid)
+
+# ============================================================================
+# 6B. @BACKROOMSTOREBOT — MULTI-FILE/SERIES BATCH UPLOADER & LIVE EDIT STUDIO
+# ============================================================================
+STOREBOT_BURST_BUFFER = {}   # chat_id -> {"items": [...], "timer": Task}
+STOREBOT_EDIT_STATE = {}     # chat_id -> {"mode": "single"|"batch", "rec_id": str, "field": str, "panel_mid": int}
+STOREBOT_RECORDS = {}        # rec_id -> record dict
+STOREBOT_BATCHES = {}        # batch_id -> [rec_id, ...]
+
+def _is_store_owner(user_id: int) -> bool:
+    if STORE_BOT_OWNER_IDS:
+        return int(user_id) in STORE_BOT_OWNER_IDS
+    return ME_USER_ID is not None and int(user_id) == int(ME_USER_ID)
+
+def _build_edit_studio_markup(rec_id: str) -> dict:
+    return {"inline_keyboard": [
+        [{"text": "✏️ Title", "callback_data": f"sb_ed:{rec_id}:title"}, {"text": "📅 Year", "callback_data": f"sb_ed:{rec_id}:year"}],
+        [{"text": "🎭 Genre", "callback_data": f"sb_ed:{rec_id}:genres"}, {"text": "⭐ Rating", "callback_data": f"sb_ed:{rec_id}:rating"}],
+        [{"text": "🗣 Language", "callback_data": f"sb_ed:{rec_id}:language"}, {"text": "⏱ Duration", "callback_data": f"sb_ed:{rec_id}:runtime"}],
+        [{"text": "📺 Season/Ep", "callback_data": f"sb_ed:{rec_id}:ep_tag"}, {"text": "🎞 Quality/Specs", "callback_data": f"sb_ed:{rec_id}:quality"}],
+        [{"text": "🎙 Audio/Dub", "callback_data": f"sb_ed:{rec_id}:audio"}, {"text": "📝 Custom Caption", "callback_data": f"sb_ed:{rec_id}:raw_cap"}],
+        [{"text": "📂 Move Channel", "callback_data": f"sb_mv:{rec_id}"}, {"text": "🖼 Send Poster", "callback_data": f"sb_ed:{rec_id}:poster"}],
+        [{"text": "🔄 Re-Fetch TMDB", "callback_data": f"sb_tmdb:{rec_id}"}, {"text": "🗑 Delete Post", "callback_data": f"sb_del:{rec_id}"}],
+        [{"text": "✅ Done", "callback_data": f"sb_done:{rec_id}"}]
+    ]}
+
+def _build_batch_edit_markup(batch_id: str, rec_ids: list) -> dict:
+    rows = [
+        [{"text": "✏️ Batch Title (All)", "callback_data": f"sb_bed:{batch_id}:title"}, {"text": "📅 Batch Year (All)", "callback_data": f"sb_bed:{batch_id}:year"}],
+        [{"text": "📺 Batch Season (All)", "callback_data": f"sb_bed:{batch_id}:season"}, {"text": "📂 Move All to Channel", "callback_data": f"sb_bmv:{batch_id}"}],
+        [{"text": "🔄 Re-Fetch TMDB (All)", "callback_data": f"sb_btmdb:{batch_id}"}, {"text": "🗑 Delete Batch", "callback_data": f"sb_bdel:{batch_id}"}]
+    ]
+    for rid in rec_ids[:10]:
+        r = STOREBOT_RECORDS.get(rid)
+        if r:
+            rows.append([{"text": f"🛠 Edit: {r['meta']['public_title'][:20]} [{r['ep_tag']}]", "callback_data": f"sb_open:{rid}"}])
+    rows.append([{"text": "✅ Done", "callback_data": f"sb_done:{batch_id}"}])
+    return {"inline_keyboard": rows}
+
+def _format_studio_status(rec: dict) -> str:
+    m = rec["meta"]
+    mode_lbl = "Raw Amharic" if rec.get("amharic_raw") else ("Amharic Dubbed" if rec.get("amharic_dubbed") else ("Hindi Dubbed" if rec.get("hindi_dubbed") else "Standard"))
+    return (
+        f"🛠 <b>Live Manual Edit Studio</b>\n"
+        f"• <b>Title:</b> <code>{m.get('public_title')}</code> ({m.get('year') or 'N/A'})\n"
+        f"• <b>Tag:</b> <code>{rec['ep_tag']}</code> | <b>Mode:</b> <code>{mode_lbl}</code>\n"
+        f"• <b>Genre:</b> <code>{m.get('genres') or 'N/A'}</code> | ⭐ <code>{m.get('rating') or 'N/A'}</code>\n"
+        f"• <b>Lang:</b> <code>{m.get('language') or 'N/A'}</code> | <b>Dur:</b> <code>{m.get('runtime') or 'N/A'}</code>\n"
+        f"• <b>Channel:</b> <code>{rec.get('cat', rec['channel_id'])}</code> | <b>Msg:</b> <code>{rec['msg_id']}</code>\n\n"
+        f"👇 <i>Tap any option below to edit live inside the channel:</i>"
+    )
+
+async def _apply_live_channel_edit(session: aiohttp.ClientSession, tok: str, rec: dict) -> bool:
+    """Edits the live channel post caption in real time and syncs SQLite + FTS5 + Series Index."""
+    if rec.get("custom_caption") is not None:
+        cap = rec["custom_caption"]
+    elif rec.get("amharic_raw"):
+        cap = rec.get("raw_cap", "")
+    else:
+        cap = build_final_caption(
+            rec["raw_fn"], rec["raw_cap"], rec["meta"], rec["file_size"], rec["ep_tag"], amharic_dubbed=rec.get("amharic_dubbed", False)
+        )
+    res = await _bot_api_post(session, tok, "editMessageCaption", {
+        "chat_id": rec["channel_id"],
+        "message_id": rec["msg_id"],
+        "caption": cap,
+        "parse_mode": "HTML",
+        "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)
+    })
+    ok = bool(res.get("ok") or "not modified" in (res.get("description") or "").lower())
+    if ok:
+        comb = f"{rec['raw_fn']}\n{cap}"
+        rt = extract_resolution_tag(comb, "HD") or "HD"
+        at = 2 if (rec.get("amharic_dubbed") or rec.get("hindi_dubbed")) else extract_audio_tier(comb)
+        vk = rt if rec["ep_tag"] == "MOVIE" else canonical_quality_bucket(extract_movie_variant_key(comb, rt, at), rt)[0]
+        record_indexed_file(rec["channel_id"], rec["msg_id"], rec["meta"]["public_title"], rec["ep_tag"], rt, vk, at, rec["raw_fn"])
+        conn = sqlite3.connect("storage_index.db")
+        conn.execute(
+            "UPDATE media_mirror SET clean_title=?, ep_tag=?, res_tag=?, variant_key=?, caption=? WHERE channel_id=? AND msg_id=?",
+            (normalize_title_key(rec["meta"]["public_title"]), rec["ep_tag"], rt, vk, cap[:1500], rec["channel_id"], rec["msg_id"])
+        )
+        conn.commit()
+        conn.close()
+        if rec["ep_tag"] != "MOVIE":
+            await update_series_index_card(rec["meta"], rec["ep_tag"])
+    return ok
+
+async def _process_storebot_burst(session: aiohttp.ClientSession, tok: str, chat_id: int):
+    """Collects 1 to 100+ forwarded files sent at once, sorts episodes chronologically, fetches metadata first, and uploads cleanly."""
+    await asyncio.sleep(3.0)
+    entry = STOREBOT_BURST_BUFFER.pop(chat_id, None)
+    if not entry or not entry["items"]:
+        return
+    items = entry["items"]
+
+    def _sort_key(m):
+        fobj = m.get("video") or m.get("document") or {}
+        fn = fobj.get("file_name") or (m.get("caption") or "")
+        ep = extract_season_ep_tag(fn, "S01")
+        sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep)
+        return (normalize_title_key(fn), int(sm.group(1)) if sm else 0, int(sm.group(2)) if sm else 0, m.get("message_id", 0))
+    items.sort(key=_sort_key)
+
+    status_msg = await _bot_api_post(session, tok, "sendMessage", {
+        "chat_id": chat_id,
+        "text": f"⚡ <b>Uploading batch of <code>{len(items)}</code> file(s)...</b>\n<i>Fetching verified metadata & sorting episodes first...</i>",
+        "parse_mode": "HTML"
+    })
+    status_mid = (status_msg.get("result") or {}).get("message_id")
+
+    meta_batch_cache, series_cards_to_update, uploaded_rids, skipped_dups = {}, {}, [], 0
+
+    for m in items:
+        is_vid = bool(m.get("video"))
+        fobj = m.get("video") or m.get("document") or {}
+        file_id = fobj.get("file_id")
+        if not file_id:
+            continue
+        raw_fn = fobj.get("file_name") or (m.get("caption") or "Media.mkv").splitlines()[0]
+        raw_cap = m.get("caption") or ""
+        fsize = int(fobj.get("file_size") or 0)
+        comb = f"{raw_fn}\n{raw_cap}"
+        ep_tag = extract_season_ep_tag(comb, "S01")
+        clean_k = normalize_title_key(extract_real_filename(raw_fn, raw_cap))
+
+        is_amh_dub = bool(re.search(r"በትርጉም|ትርጉም|hindi_amharic|amharic\s*dub", comb, re.I))
+        is_hin_dub = bool(re.search(r"\b(?:hindi\s*dub(?:bed)?|hin\s*dub|dubbed\s*in\s*hindi)\b", comb, re.I))
+        is_amh_raw = bool(re.search(r"[\u1200-\u137F]", comb) and not is_amh_dub and not is_hin_dub and ep_tag == "MOVIE")
+
+        method = "sendVideo" if is_vid else "sendDocument"
+        key_field = "video" if is_vid else "document"
+
+        if is_amh_raw:
+            # Rule 1: Original Amharic movies -> forward AS-IS with green inline buttons ONLY (zero added info)
+            cat = "amharic"
+            dest_ch = await get_or_create_genre_channel("amharic")
+            pub_lbl = raw_fn.rsplit(".", 1)[0]
+            meta = {"public_title": pub_lbl, "title": clean_k if clean_k != "unknown" else pub_lbl.lower(), "year": extract_year_from_text(comb), "genres": "Amharic", "rating": "", "language": "am", "runtime": ""}
+            sent = await _bot_api_post(session, tok, method, {
+                "chat_id": dest_ch, key_field: file_id, "caption": raw_cap,
+                "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)
+            })
+        else:
+            cache_k = f"{clean_k}:{ep_tag != 'MOVIE'}:{is_amh_dub}:{is_hin_dub}"
+            if cache_k not in meta_batch_cache:
+                if is_amh_dub or is_hin_dub:
+                    # Rule 2: Exact title parity for dubbed movies
+                    meta_batch_cache[cache_k] = await fetch_exact_dub_meta(raw_fn, extract_year_from_text(comb), force_type="series" if ep_tag != "MOVIE" else "movie")
+                else:
+                    meta_batch_cache[cache_k] = await fetch_meta(clean_k, extract_year_from_text(comb), force_type="series" if ep_tag != "MOVIE" else "movie")
+            meta = dict(meta_batch_cache[cache_k])
+            if is_amh_dub and (meta.get("language") or "").lower() == "am":
+                is_amh_dub = False
+            cat = detect_category(raw_fn, raw_cap, meta, amharic_dubbed=is_amh_dub)
+            dest_ch = await get_or_create_genre_channel(cat)
+
+            rt_chk = extract_resolution_tag(comb, "HD") or "HD"
+            at_chk = 2 if (is_amh_dub or is_hin_dub) else extract_audio_tier(comb)
+            vk_chk = ("AMH_DUB_" if is_amh_dub else "") + (rt_chk if ep_tag == "MOVIE" else canonical_quality_bucket(extract_movie_variant_key(comb, rt_chk, at_chk), rt_chk)[0])
+            if await exists_live_in_storage(meta["public_title"], ep_tag, vk_chk, dest_ch=dest_ch):
+                skipped_dups += 1
+                continue
+
+            final_cap = build_final_caption(raw_fn, raw_cap, meta, fsize, ep_tag, amharic_dubbed=is_amh_dub)
+            if is_amh_dub and meta.get("poster_url"):
+                await _bot_api_post(session, tok, "sendPhoto", {
+                    "chat_id": dest_ch, "photo": meta["poster_url"],
+                    "caption": f"🎬 <b>{meta['public_title']}</b>" + (f" ({meta['year']})" if meta.get("year") else "") + "\n🎙️ <b>Amharic Dubbed (በትርጉም)</b>",
+                    "parse_mode": "HTML"
+                })
+                await asyncio.sleep(0.4)
+
+            sent = await _bot_api_post(session, tok, method, {
+                "chat_id": dest_ch, key_field: file_id, "caption": final_cap,
+                "parse_mode": "HTML", "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)
+            })
+
+        if sent.get("ok") and (sent.get("result") or {}).get("message_id"):
+            smid = sent["result"]["message_id"]
+            rt = extract_resolution_tag(comb, "HD") or "HD"
+            at = 2 if (is_amh_dub or is_hin_dub) else extract_audio_tier(comb)
+            vk = ("AMH_DUB_" if is_amh_dub else "") + (rt if ep_tag == "MOVIE" else canonical_quality_bucket(extract_movie_variant_key(comb, rt, at), rt)[0])
+            record_indexed_file(dest_ch, smid, meta["public_title"], ep_tag, rt, vk, at, raw_fn)
+            conn = sqlite3.connect("storage_index.db")
+            _flush_mirror_and_index(conn, [(dest_ch, smid, str(file_id), fsize, "video" if is_vid else "document", raw_fn, raw_cap[:1500], normalize_title_key(meta["public_title"]), ep_tag, rt, vk, at, int(time.time()))])
+            conn.close()
+            if ep_tag != "MOVIE":
+                series_cards_to_update[make_slug_key(meta["public_title"])] = (meta, ep_tag)
+
+            rid = hashlib.sha1(f"{dest_ch}:{smid}:{time.time()}".encode()).hexdigest()[:10]
+            STOREBOT_RECORDS[rid] = {
+                "channel_id": dest_ch, "msg_id": smid, "file_id": file_id, "is_vid": is_vid,
+                "meta": meta, "ep_tag": ep_tag, "raw_fn": raw_fn, "raw_cap": raw_cap,
+                "file_size": fsize, "amharic_dubbed": is_amh_dub, "hindi_dubbed": is_hin_dub,
+                "amharic_raw": is_amh_raw, "cat": cat.upper()
+            }
+            uploaded_rids.append(rid)
+        await asyncio.sleep(0.55)
+
+    for _, (smeta, sep) in series_cards_to_update.items():
+        await update_series_index_card(smeta, sep)
+
+    if status_mid:
+        await _bot_api_post(session, tok, "deleteMessage", {"chat_id": chat_id, "message_id": status_mid})
+
+    if len(uploaded_rids) == 1:
+        rid = uploaded_rids[0]
+        rec = STOREBOT_RECORDS[rid]
+        await _bot_api_post(session, tok, "sendMessage", {
+            "chat_id": chat_id,
+            "text": f"✅ <b>Uploaded to <code>{rec['cat']}</code>!</b>\n\n{_format_studio_status(rec)}",
+            "parse_mode": "HTML",
+            "reply_markup": json.dumps(_build_edit_studio_markup(rid))
+        })
+    elif uploaded_rids:
+        bid = hashlib.sha1(f"batch:{chat_id}:{time.time()}".encode()).hexdigest()[:8]
+        STOREBOT_BATCHES[bid] = uploaded_rids
+        summary_txt = (
+            f"✅ <b>Series / Batch Upload Complete!</b>\n"
+            f"• <b>Uploaded:</b> <code>{len(uploaded_rids)}/{len(items)}</code> file(s)\n"
+            + (f"• <b>Duplicates Skipped:</b> <code>{skipped_dups}</code>\n" if skipped_dups else "")
+            + (f"• <b>Series Index Cards Updated:</b> <code>{len(series_cards_to_update)}</code>\n" if series_cards_to_update else "")
+            + "\n👇 <i>Edit the whole batch at once OR tap any file for Live Manual Edit Studio:</i>"
+        )
+        await _bot_api_post(session, tok, "sendMessage", {
+            "chat_id": chat_id, "text": summary_txt, "parse_mode": "HTML",
+            "reply_markup": json.dumps(_build_batch_edit_markup(bid, uploaded_rids))
+        })
+    elif skipped_dups:
+        await _bot_api_post(session, tok, "sendMessage", {"chat_id": chat_id, "text": f"ℹ️ All <code>{skipped_dups}</code> file(s) already exist in your storage channels.", "parse_mode": "HTML"})
+
+async def poll_store_bot():
+    """Owns @Backroomstorebot: Multi-File/Series Uploader + Live Manual Edit Studio + Reference Delivery Menus."""
+    tok = STORE_BOT_TOKEN or next((b["token"] for b in BOT_POOL if (b.get("username") or "").lower() == STORE_BOT_USERNAME.lower()), "")
+    if not tok:
+        print(f"ℹ️ Set STORE_BOT_TOKEN (or add @{STORE_BOT_USERNAME} token to BOT_TOKEN_*) to enable @Backroomstorebot Studio.")
+        return
+    buname = STORE_BOT_USERNAME
+    mins = max(1, round(AUTO_DELETE_SECONDS / 60))
+    offset = 0
+    async with aiohttp.ClientSession() as session:
+        try: await session.get(f"https://api.telegram.org/bot{tok}/deleteWebhook?drop_pending_updates=false", timeout=8)
+        except Exception: pass
+        while True:
+            try:
+                async with session.get(f"https://api.telegram.org/bot{tok}/getUpdates?offset={offset}&timeout=20", timeout=25) as resp:
+                    if resp.status != 200:
+                        await asyncio.sleep(4); continue
+                    for upd in ((await resp.json()).get("result") or []):
+                        offset = upd["update_id"] + 1
+
+                        # 1. CALLBACK QUERIES (Delivery quality clicks + Live Edit Studio)
+                        cb = upd.get("callback_query")
+                        if cb:
+                            uid = (cb.get("from") or {}).get("id", 0)
+                            cid = ((cb.get("message") or {}).get("chat") or {}).get("id")
+                            mid = (cb.get("message") or {}).get("message_id")
+                            data = (cb.get("data") or "").strip()
+                            if not cid: continue
+
+                            # A. Regular user quality button click (if @Backroomstorebot also delivers series)
+                            if data.startswith("dlq_"):
+                                slug = sc = vf = lbl = None
+                                m1 = re.fullmatch(r"dlq_([a-f0-9]{12})", data)
+                                m3 = re.fullmatch(r"dlq_([a-z0-9]+)_(S\d{2})_([A-Z0-9_]+)", data, re.I)
+                                if m1 and (rec_d := lookup_delivery_cb_token(m1.group(1))):
+                                    slug, sc, vf, lbl = rec_d
+                                elif m3:
+                                    slug, sc, vf, lbl = m3.group(1).lower(), m3.group(2).upper(), m3.group(3).upper(), format_variant_key_human(m3.group(3))
+                                rows = get_season_messages_for_slug(slug, sc, variant_filter=vf) if (slug and sc) else []
+                                if not rows:
+                                    await _bot_api_post(session, tok, "answerCallbackQuery", {"callback_query_id": cb["id"], "text": "⚠️ Menu expired or no files found.", "show_alert": True})
+                                    continue
+                                await _bot_api_post(session, tok, "answerCallbackQuery", {"callback_query_id": cb["id"], "text": f"📥 Sending {len(rows)} file(s)..."})
+                                if mid: schedule_bot_auto_delete(buname, cid, mid)
+                                sent_ids = []
+                                for sch, sm, _, _, _ in rows:
+                                    cp = await _bot_api_post(session, tok, "copyMessage", {"chat_id": cid, "from_chat_id": sch, "message_id": sm, "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)})
+                                    if cp.get("ok") and (cp.get("result") or {}).get("message_id"):
+                                        dm = cp["result"]["message_id"]; sent_ids.append(dm); schedule_bot_auto_delete(buname, cid, dm)
+                                    await asyncio.sleep(0.45)
+                                if sent_ids:
+                                    wn = await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "text": f"⏳ <b>Auto-Delete ({mins} Minutes)</b>\n✅ Sent <b>{len(sent_ids)}</b> file(s) ({lbl}).\n⚠️ <b>Forward/save now!</b>", "parse_mode": "HTML"})
+                                    if wn.get("ok"): schedule_bot_auto_delete(buname, cid, wn["result"]["message_id"])
+                                continue
+
+                            # B. Owner-only Live Edit Studio controls
+                            if not _is_store_owner(uid):
+                                await _bot_api_post(session, tok, "answerCallbackQuery", {"callback_query_id": cb["id"], "text": "⛔ Owner only.", "show_alert": True})
+                                continue
+                            await _bot_api_post(session, tok, "answerCallbackQuery", {"callback_query_id": cb["id"]})
+
+                            if data.startswith("sb_open:"):
+                                rid = data.split(":")[1]
+                                rec = STOREBOT_RECORDS.get(rid)
+                                if rec:
+                                    await _bot_api_post(session, tok, "editMessageText", {"chat_id": cid, "message_id": mid, "text": _format_studio_status(rec), "parse_mode": "HTML", "reply_markup": json.dumps(_build_edit_studio_markup(rid))})
+                            elif data.startswith("sb_ed:"):
+                                _, rid, field = data.split(":")
+                                STOREBOT_EDIT_STATE[cid] = {"mode": "single", "rec_id": rid, "field": field, "panel_mid": mid}
+                                prompts = {
+                                    "title": "✏️ Send the exact new <b>Title</b>:",
+                                    "year": "📅 Send the <b>Release Year</b> (e.g. <code>2024</code>):",
+                                    "genres": "🎭 Send the <b>Genres</b> (e.g. <code>Action, Thriller</code>):",
+                                    "rating": "⭐ Send the <b>Rating</b> (e.g. <code>8.4/10</code>):",
+                                    "language": "🗣 Send the <b>Language code/name</b> (e.g. <code>hi</code>, <code>en</code>, <code>ko</code>, <code>am</code>):",
+                                    "runtime": "⏱ Send the <b>Duration</b> (e.g. <code>2h 15m</code>):",
+                                    "ep_tag": "📺 Send <b>Season/Ep</b> (e.g. <code>S02E05</code> or <code>MOVIE</code>):",
+                                    "quality": "🎞 Send <b>Quality/Specs</b> (e.g. <code>1080p WEB-DL x265</code>):",
+                                    "audio": "🎙 Send audio mode: <code>amharic_dub</code>, <code>hindi_dub</code>, <code>dual</code>, <code>multi</code>, <code>raw_amharic</code>, or <code>original</code>:",
+                                    "raw_cap": "📝 Send the complete custom <b>HTML caption</b>:",
+                                    "poster": "🖼 Send a <b>Photo</b> or <b>Image URL</b> to post as poster:"
+                                }
+                                await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "text": prompts.get(field, "Send new value:"), "parse_mode": "HTML"})
+                            elif data.startswith("sb_mv:"):
+                                rid = data.split(":")[1]
+                                ckeys = sorted(load_all_channels_from_db().keys())
+                                cbtns = [[{"text": f"📂 {k.upper()}", "callback_data": f"sb_mvgo:{rid}:{k}"} for k in ckeys[i:i + 2]] for i in range(0, len(ckeys), 2)]
+                                cbtns.append([{"text": "⬅️ Back", "callback_data": f"sb_open:{rid}"}])
+                                await _bot_api_post(session, tok, "editMessageText", {"chat_id": cid, "message_id": mid, "text": "📂 <b>Move Post to Channel:</b>", "parse_mode": "HTML", "reply_markup": json.dumps({"inline_keyboard": cbtns})})
+                            elif data.startswith("sb_mvgo:"):
+                                _, rid, new_cat = data.split(":")
+                                rec = STOREBOT_RECORDS.get(rid)
+                                if rec:
+                                    new_cid = await get_or_create_genre_channel(new_cat)
+                                    cp = await _bot_api_post(session, tok, "copyMessage", {"chat_id": new_cid, "from_chat_id": rec["channel_id"], "message_id": rec["msg_id"], "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)})
+                                    if cp.get("ok"):
+                                        await _bot_api_post(session, tok, "deleteMessage", {"chat_id": rec["channel_id"], "message_id": rec["msg_id"]})
+                                        conn = sqlite3.connect("storage_index.db")
+                                        conn.execute("DELETE FROM media_mirror WHERE channel_id=? AND msg_id=?", (rec["channel_id"], rec["msg_id"]))
+                                        conn.execute("DELETE FROM indexed_files_v4 WHERE channel_id=? AND message_id=?", (rec["channel_id"], rec["msg_id"]))
+                                        conn.commit(); conn.close()
+                                        rec["channel_id"], rec["msg_id"], rec["cat"] = new_cid, cp["result"]["message_id"], new_cat.upper()
+                                        await _apply_live_channel_edit(session, tok, rec)
+                                    await _bot_api_post(session, tok, "editMessageText", {"chat_id": cid, "message_id": mid, "text": f"✅ Moved to <code>{new_cat.upper()}</code>!\n\n{_format_studio_status(rec)}", "parse_mode": "HTML", "reply_markup": json.dumps(_build_edit_studio_markup(rid))})
+                            elif data.startswith("sb_tmdb:"):
+                                rid = data.split(":")[1]
+                                rec = STOREBOT_RECORDS.get(rid)
+                                if rec:
+                                    rec["meta"] = await (fetch_exact_dub_meta if (rec.get("amharic_dubbed") or rec.get("hindi_dubbed")) else fetch_meta)(
+                                        rec["meta"]["public_title"], rec["meta"].get("year"), force_type="series" if rec["ep_tag"] != "MOVIE" else "movie"
+                                    )
+                                    rec.pop("custom_caption", None)
+                                    await _apply_live_channel_edit(session, tok, rec)
+                                    await _bot_api_post(session, tok, "editMessageText", {"chat_id": cid, "message_id": mid, "text": f"🔄 Refreshed from TMDB!\n\n{_format_studio_status(rec)}", "parse_mode": "HTML", "reply_markup": json.dumps(_build_edit_studio_markup(rid))})
+                            elif data.startswith("sb_del:"):
+                                rid = data.split(":")[1]
+                                rec = STOREBOT_RECORDS.pop(rid, None)
+                                if rec:
+                                    await _bot_api_post(session, tok, "deleteMessage", {"chat_id": rec["channel_id"], "message_id": rec["msg_id"]})
+                                    conn = sqlite3.connect("storage_index.db")
+                                    conn.execute("DELETE FROM indexed_files_v4 WHERE channel_id=? AND message_id=?", (rec["channel_id"], rec["msg_id"]))
+                                    conn.execute("DELETE FROM media_mirror WHERE channel_id=? AND msg_id=?", (rec["channel_id"], rec["msg_id"]))
+                                    conn.commit(); conn.close()
+                                    await _bot_api_post(session, tok, "editMessageText", {"chat_id": cid, "message_id": mid, "text": "🗑 <b>Deleted post from channel & SQLite.</b>", "parse_mode": "HTML"})
+                            elif data.startswith("sb_bed:"):
+                                _, bid, field = data.split(":")
+                                STOREBOT_EDIT_STATE[cid] = {"mode": "batch", "rec_id": bid, "field": field, "panel_mid": mid}
+                                b_prompts = {"title": "✏️ Send new <b>Title</b> for ALL files in this batch:", "year": "📅 Send new <b>Year</b> for ALL files:", "season": "📺 Send <b>Season number</b> (e.g. <code>2</code>) for ALL files:"}
+                                await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "text": b_prompts.get(field, "Send value for batch:"), "parse_mode": "HTML"})
+                            elif data.startswith("sb_bmv:"):
+                                bid = data.split(":")[1]
+                                ckeys = sorted(load_all_channels_from_db().keys())
+                                cbtns = [[{"text": f"📂 {k.upper()}", "callback_data": f"sb_bmvgo:{bid}:{k}"} for k in ckeys[i:i + 2]] for i in range(0, len(ckeys), 2)]
+                                await _bot_api_post(session, tok, "editMessageText", {"chat_id": cid, "message_id": mid, "text": "📂 <b>Move Entire Batch to Channel:</b>", "parse_mode": "HTML", "reply_markup": json.dumps({"inline_keyboard": cbtns})})
+                            elif data.startswith("sb_bmvgo:"):
+                                _, bid, new_cat = data.split(":")
+                                rids = STOREBOT_BATCHES.get(bid, [])
+                                new_cid, moved = await get_or_create_genre_channel(new_cat), 0
+                                for rid in rids:
+                                    rec = STOREBOT_RECORDS.get(rid)
+                                    if not rec: continue
+                                    cp = await _bot_api_post(session, tok, "copyMessage", {"chat_id": new_cid, "from_chat_id": rec["channel_id"], "message_id": rec["msg_id"], "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)})
+                                    if cp.get("ok"):
+                                        await _bot_api_post(session, tok, "deleteMessage", {"chat_id": rec["channel_id"], "message_id": rec["msg_id"]})
+                                        rec["channel_id"], rec["msg_id"], rec["cat"] = new_cid, cp["result"]["message_id"], new_cat.upper()
+                                        await _apply_live_channel_edit(session, tok, rec); moved += 1
+                                    await asyncio.sleep(0.35)
+                                await _bot_api_post(session, tok, "editMessageText", {"chat_id": cid, "message_id": mid, "text": f"✅ Moved <code>{moved}</code> file(s) to <code>{new_cat.upper()}</code>!", "parse_mode": "HTML", "reply_markup": json.dumps(_build_batch_edit_markup(bid, rids))})
+                            elif data.startswith("sb_btmdb:"):
+                                bid = data.split(":")[1]
+                                rids = STOREBOT_BATCHES.get(bid, [])
+                                if rids and (first := STOREBOT_RECORDS.get(rids[0])):
+                                    fresh = await fetch_meta(first["meta"]["public_title"], first["meta"].get("year"), force_type="series" if first["ep_tag"] != "MOVIE" else "movie")
+                                    for rid in rids:
+                                        if (rec := STOREBOT_RECORDS.get(rid)):
+                                            rec["meta"] = dict(fresh); rec.pop("custom_caption", None)
+                                            await _apply_live_channel_edit(session, tok, rec); await asyncio.sleep(0.35)
+                                await _bot_api_post(session, tok, "editMessageText", {"chat_id": cid, "message_id": mid, "text": f"🔄 Refreshed TMDB metadata across <code>{len(rids)}</code> file(s)!", "parse_mode": "HTML", "reply_markup": json.dumps(_build_batch_edit_markup(bid, rids))})
+                            elif data.startswith("sb_bdel:"):
+                                bid = data.split(":")[1]
+                                rids = STOREBOT_BATCHES.pop(bid, [])
+                                conn = sqlite3.connect("storage_index.db")
+                                for rid in rids:
+                                    rec = STOREBOT_RECORDS.pop(rid, None)
+                                    if rec:
+                                        await _bot_api_post(session, tok, "deleteMessage", {"chat_id": rec["channel_id"], "message_id": rec["msg_id"]})
+                                        conn.execute("DELETE FROM indexed_files_v4 WHERE channel_id=? AND message_id=?", (rec["channel_id"], rec["msg_id"]))
+                                        conn.execute("DELETE FROM media_mirror WHERE channel_id=? AND msg_id=?", (rec["channel_id"], rec["msg_id"]))
+                                        await asyncio.sleep(0.25)
+                                conn.commit(); conn.close()
+                                await _bot_api_post(session, tok, "editMessageText", {"chat_id": cid, "message_id": mid, "text": f"🗑 <b>Deleted entire batch (<code>{len(rids)}</code> files).</b>", "parse_mode": "HTML"})
+                            elif data.startswith("sb_done:"):
+                                await _bot_api_post(session, tok, "editMessageText", {"chat_id": cid, "message_id": mid, "text": "✅ <b>Edits finalized & live!</b>", "parse_mode": "HTML"})
+                            continue
+
+                        # 2. INCOMING MESSAGES
+                        msg = upd.get("message") or {}
+                        cid, uid, umid = (msg.get("chat") or {}).get("id"), (msg.get("from") or {}).get("id", 0), msg.get("message_id")
+                        if not cid: continue
+                        txt = (msg.get("text") or "").strip()
+
+                        # A. Public /start season_... or /start movie_... (uses Step 1 banner + Choose Options : menu)
+                        if txt.startswith("/start"):
+                            m_mov = re.match(r"^/start\s+movie_([a-z0-9]+)", txt, re.I)
+                            if m_mov:
+                                conn = sqlite3.connect("storage_index.db")
+                                m_rows = conn.execute("SELECT channel_id, message_id FROM indexed_files_v4 WHERE slug_key=? AND ep_tag='MOVIE' AND message_id>0", (m_mov.group(1).lower(),)).fetchall()
+                                conn.close()
+                                for sch, sm in m_rows:
+                                    cp = await _bot_api_post(session, tok, "copyMessage", {"chat_id": cid, "from_chat_id": sch, "message_id": sm, "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)})
+                                    if cp.get("ok") and (cp.get("result") or {}).get("message_id"):
+                                        schedule_bot_auto_delete(buname, cid, cp["result"]["message_id"])
+                                    await asyncio.sleep(0.45)
+                                continue
+                            m_s = re.match(r"^/start\s+season_([a-z0-9]+)_(S\d{2})", txt, re.I)
+                            if m_s:
+                                slug, sc = m_s.group(1).lower(), m_s.group(2).upper()
+                                vs = get_available_season_variants(slug, sc)
+                                if not vs:
+                                    em = await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "reply_to_message_id": umid, "text": f"⚠️ <b>Season {sc[1:]}</b> has no verified files yet.", "parse_mode": "HTML"})
+                                    if em.get("ok"): schedule_bot_auto_delete(buname, cid, em["result"]["message_id"])
+                                else:
+                                    qbtns = [[{"text": v["label"], "callback_data": f"dlq_{register_delivery_cb_token(slug, sc, v['variant_key'], v['label'])}", "style": "primary"}] for v in vs]
+                                    mm = await _send_banner_options_menu(session, tok, buname, cid, umid, {"inline_keyboard": qbtns})
+                                    if mm.get("ok"): schedule_bot_auto_delete(buname, cid, mm["result"]["message_id"])
+                                continue
+                            if _is_store_owner(uid):
+                                await _bot_api_post(session, tok, "sendMessage", {
+                                    "chat_id": cid,
+                                    "text": "🎬 <b>@Backroomstorebot Studio Ready!</b>\n• Forward <b>1 or 50+ files at once</b> to auto-fetch metadata & upload.\n• Send <code>/edit &lt;title&gt;</code> to live-edit any file across all 10k+ channels.",
+                                    "parse_mode": "HTML"
+                                })
+                            continue
+
+                        if not _is_store_owner(uid):
+                            continue
+
+                        # B. Pending Live Edit Reply (Single or Batch)
+                        if cid in STOREBOT_EDIT_STATE:
+                            st = STOREBOT_EDIT_STATE.pop(cid)
+                            f, val = st["field"], txt
+                            if st["mode"] == "batch":
+                                rids = STOREBOT_BATCHES.get(st["rec_id"], [])
+                                for rid in rids:
+                                    rec = STOREBOT_RECORDS.get(rid)
+                                    if not rec: continue
+                                    if f == "title": rec["meta"]["public_title"] = val; rec["meta"]["title"] = normalize_title_key(val)
+                                    elif f == "year" and val.isdigit(): rec["meta"]["year"] = int(val)
+                                    elif f == "season" and val.isdigit():
+                                        em = re.search(r"E(\d{2,3})", rec["ep_tag"])
+                                        rec["ep_tag"] = f"S{int(val):02d}E{em.group(1)}" if em else f"S{int(val):02d}E01"
+                                    await _apply_live_channel_edit(session, tok, rec); await asyncio.sleep(0.35)
+                                await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "text": f"✅ Updated <code>{f}</code> across <code>{len(rids)}</code> files live!", "parse_mode": "HTML", "reply_markup": json.dumps(_build_batch_edit_markup(st["rec_id"], rids))})
+                            else:
+                                rec = STOREBOT_RECORDS.get(st["rec_id"])
+                                if rec:
+                                    if f == "title": rec["meta"]["public_title"] = val; rec["meta"]["title"] = normalize_title_key(val)
+                                    elif f == "year" and val.isdigit(): rec["meta"]["year"] = int(val)
+                                    elif f == "genres": rec["meta"]["genres"] = val
+                                    elif f == "rating": rec["meta"]["rating"] = val
+                                    elif f == "language": rec["meta"]["language"] = val.lower()[:2]
+                                    elif f == "runtime": rec["meta"]["runtime"] = val
+                                    elif f == "ep_tag": rec["ep_tag"] = val.upper()
+                                    elif f == "quality": rec["raw_fn"] += f" {val}"
+                                    elif f == "audio":
+                                        lv = val.lower()
+                                        rec["amharic_dubbed"] = "amharic_dub" in lv
+                                        rec["amharic_raw"] = "raw_amharic" in lv
+                                        rec["hindi_dubbed"] = "hindi_dub" in lv
+                                        rec["raw_fn"] += f" {val}"
+                                    elif f == "raw_cap": rec["custom_caption"] = val
+                                    elif f == "poster":
+                                        pref = (msg.get("photo")[-1]["file_id"] if msg.get("photo") else val)
+                                        if pref:
+                                            rec["meta"]["poster_url"] = pref
+                                            await _bot_api_post(session, tok, "sendPhoto", {"chat_id": rec["channel_id"], "photo": pref, "caption": f"🎬 <b>{rec['meta']['public_title']}</b>", "parse_mode": "HTML"})
+                                    if f != "poster":
+                                        await _apply_live_channel_edit(session, tok, rec)
+                                    await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "text": f"✅ Updated <code>{f}</code> live!\n\n{_format_studio_status(rec)}", "parse_mode": "HTML", "reply_markup": json.dumps(_build_edit_studio_markup(st["rec_id"]))})
+                            continue
+
+                        # C. /edit <query> -> Search all 10k+ channels instantly via FTS5
+                        if txt.lower().startswith("/edit "):
+                            hits = search_all_channels_fts(txt[6:].strip(), limit=12)
+                            if not hits:
+                                await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "text": "⚠️ No matching files found in your FTS5 index."})
+                                continue
+                            btns = []
+                            for h in hits:
+                                rid = hashlib.sha1(f"{h['channel_id']}:{h['msg_id']}".encode()).hexdigest()[:10]
+                                STOREBOT_RECORDS[rid] = {
+                                    "channel_id": h["channel_id"], "msg_id": h["msg_id"], "file_id": "", "is_vid": True,
+                                    "meta": {"public_title": h["title"].title(), "title": h["title"], "year": extract_year_from_text(h["file_name"]), "genres": "", "rating": "", "language": "", "runtime": ""},
+                                    "ep_tag": h["ep"], "raw_fn": h["file_name"], "raw_cap": "", "file_size": int(h["size_mb"] * 1048576),
+                                    "amharic_dubbed": False, "hindi_dubbed": False, "amharic_raw": False, "cat": str(h["channel_id"])
+                                }
+                                btns.append([{"text": f"✏️ {h['title'].title()[:22]} [{h['ep']} • {h['res']}]", "callback_data": f"sb_open:{rid}"}])
+                            await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "text": "🔍 <b>Tap any file to open Live Manual Edit Studio:</b>", "parse_mode": "HTML", "reply_markup": json.dumps({"inline_keyboard": btns})})
+                            continue
+
+                        # D. Forwarded Video/Document(s) -> Buffer into Multi-File/Series Batch Uploader
+                        if msg.get("video") or msg.get("document"):
+                            buf = STOREBOT_BURST_BUFFER.setdefault(cid, {"items": [], "timer": None})
+                            buf["items"].append(msg)
+                            if buf["timer"] and not buf["timer"].done():
+                                buf["timer"].cancel()
+                            buf["timer"] = asyncio.create_task(_process_storebot_burst(session, tok, cid))
+            except Exception:
+                await asyncio.sleep(4)
+
 
 # ============================================================================
 # 7. STORAGE OPS, RESTORED HELPERS, DEDUP, .SYNCBOT & .SYNCTURSO
@@ -1542,40 +2610,108 @@ async def list_storage_files_summary(target_channel_key: str = "") -> str:
     return "\n".join(lines) if len(lines) > 1 else "ℹ️ No video files found."
 
 async def count_matching_media_for_delete(title: str, season: int = None, episodes: list = None, channel_key: str = None) -> tuple:
+    """Instant FTS5/media_mirror match across 10k+ channels (with live Telegram fallback if mirror is still backfilling)."""
     await sync_created_channels_from_dialogs()
     cq = normalize_title_key(title)
-    if not cq or cq == "unknown": return 0, []
+    if not cq or cq == "unknown":
+        return 0, []
     ch_map = load_all_channels_from_db()
-    cids = [ch_map[channel_key.lower()]] if (channel_key and channel_key.lower() in ch_map) else sorted(list(set(ch_map.values())))
-    ep_set, targets = ({int(e) for e in episodes} if episodes else None), []
-    for cid in cids:
-        try:
-            ids = []
-            async for m in client.iter_messages(cid, search=title, limit=120):
-                txt = f"{m.file.name if m.file else ''}\n{m.text or ''}"
-                if not is_strict_title_and_year_match(txt, cq): continue
-                ep = extract_season_ep_tag(txt, "S01")
-                if season is not None:
-                    sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep)
-                    if not sm or int(sm.group(1)) != int(season) or (ep_set is not None and int(sm.group(2)) not in ep_set): continue
-                elif ep_set is not None:
-                    sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep)
-                    if not sm or int(sm.group(2)) not in ep_set: continue
-                ids.append(m.id)
-            if ids: targets.append((cid, ids))
-        except Exception: pass
+    if channel_key and channel_key.lower() in ch_map:
+        cids = [ch_map[channel_key.lower()]]
+    else:
+        cids = sorted(list(set(ch_map.values())))
+    ep_set = {int(e) for e in episodes} if episodes else None
+
+    # 1. Fast path: query media_mirror (covers 10k-100k+ files per channel with zero 120-msg cap)
+    targets_map = {}
+    if cids:
+        conn = sqlite3.connect("storage_index.db")
+        ph = ",".join("?" for _ in cids)
+        rows = conn.execute(
+            f"SELECT channel_id, msg_id, raw_filename, caption, ep_tag, file_size FROM media_mirror "
+            f"WHERE channel_id IN ({ph}) AND (clean_title=? OR clean_title LIKE ?)",
+            (*cids, cq, f"%{cq}%")
+        ).fetchall()
+        conn.close()
+        for cid, mid, rfn, cap, ep, sz in rows:
+            if not is_strict_title_and_year_match(f"{rfn}\n{cap}", cq):
+                continue
+            if season is not None:
+                sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep or "")
+                if not sm or int(sm.group(1)) != int(season) or (ep_set is not None and int(sm.group(2)) not in ep_set):
+                    continue
+            elif ep_set is not None:
+                sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep or "")
+                if not sm or int(sm.group(2)) not in ep_set:
+                    continue
+            targets_map.setdefault(cid, []).append((mid, sz or 0))
+
+    # 2. Fallback: live Telegram search if media_mirror hasn't indexed this title yet
+    if not targets_map:
+        for cid in cids:
+            try:
+                async for m in client.iter_messages(cid, search=title, limit=250):
+                    txt = f"{m.file.name if m.file else ''}\n{m.text or ''}"
+                    if not is_strict_title_and_year_match(txt, cq):
+                        continue
+                    ep = extract_season_ep_tag(txt, "S01")
+                    if season is not None:
+                        sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep)
+                        if not sm or int(sm.group(1)) != int(season) or (ep_set is not None and int(sm.group(2)) not in ep_set):
+                            continue
+                    elif ep_set is not None:
+                        sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep)
+                        if not sm or int(sm.group(2)) not in ep_set:
+                            continue
+                    targets_map.setdefault(cid, []).append((m.id, (m.file.size if m.file else 0) or 0))
+            except Exception:
+                pass
+
+    targets = [(cid, [x[0] for x in items], sum(x[1] for x in items)) for cid, items in targets_map.items() if items]
     return sum(len(x[1]) for x in targets), targets
 
 async def delete_targeted_media(title: str, season: int = None, episodes: list = None, channel_key: str = None, precomputed: list = None) -> str:
+    """Deletes matched files from Telegram + media_mirror + indexed_files_v4 and returns a detailed per-channel report."""
     cq = normalize_title_key(title)
-    if precomputed is None: _, precomputed = await count_matching_media_for_delete(title, season, episodes, channel_key)
-    deleted = 0
-    for cid, ids in precomputed:
-        for i in range(0, len(ids), 100):
-            try: await client.delete_messages(cid, ids[i:i + 100]); deleted += len(ids[i:i + 100])
-            except Exception: pass
-    slug, ep_set = make_slug_key(cq), ({int(e) for e in episodes} if episodes else None)
+    if precomputed is None:
+        _, precomputed = await count_matching_media_for_delete(title, season, episodes, channel_key)
+    if not precomputed:
+        return f"⚠️ No matching files found to delete for <code>{title}</code>."
+
+    ch_map = load_all_channels_from_db()
+    id_to_name = {v: k.upper() for k, v in ch_map.items()}
+    deleted_total, freed_bytes, lines = 0, 0, [f"🗑️ <b>Detailed Delete Report — <code>{title}</code></b>"]
     conn = sqlite3.connect("storage_index.db")
+
+    for entry in precomputed:
+        cid = entry[0]
+        ids = entry[1]
+        sz_bytes = entry[2] if len(entry) > 2 else 0
+        ch_del = 0
+        for i in range(0, len(ids), 100):
+            chunk = ids[i:i + 100]
+            try:
+                await client.delete_messages(cid, chunk)
+                ch_del += len(chunk)
+                conn.executemany("DELETE FROM media_mirror WHERE channel_id=? AND msg_id=?", [(cid, x) for x in chunk])
+                conn.executemany("DELETE FROM indexed_files_v4 WHERE channel_id=? AND message_id=?", [(cid, x) for x in chunk])
+                await asyncio.sleep(0.35)
+            except FloodWaitError as fw:
+                await asyncio.sleep(fw.seconds + 2)
+                try:
+                    await client.delete_messages(cid, chunk)
+                    ch_del += len(chunk)
+                    conn.executemany("DELETE FROM media_mirror WHERE channel_id=? AND msg_id=?", [(cid, x) for x in chunk])
+                    conn.executemany("DELETE FROM indexed_files_v4 WHERE channel_id=? AND message_id=?", [(cid, x) for x in chunk])
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        deleted_total += ch_del
+        freed_bytes += sz_bytes
+        lines.append(f"• <b>{id_to_name.get(cid, cid)}</b>: deleted <code>{ch_del}</code> file(s)" + (f" (~<code>{sz_bytes / 1048576:.1f} MB</code>)" if sz_bytes else ""))
+
+    slug, ep_set = make_slug_key(cq), ({int(e) for e in episodes} if episodes else None)
     if season is None and ep_set is None:
         conn.execute("DELETE FROM indexed_files_v4 WHERE clean_title=? OR slug_key=?", (cq, slug))
         conn.execute("DELETE FROM series_index_cards WHERE slug_key=?", (slug,))
@@ -1585,9 +2721,105 @@ async def delete_targeted_media(title: str, season: int = None, episodes: list =
     else:
         for e in (ep_set or []):
             conn.execute("DELETE FROM indexed_files_v4 WHERE (clean_title=? OR slug_key=?) AND ep_tag LIKE ?", (cq, slug, f"S{int(season):02d}E{int(e):02d}" if season is not None else f"%E{int(e):02d}"))
-    conn.commit(); conn.close()
-    return f"🗑️ Deleted <code>{deleted}</code> post(s) for <code>{title}</code>."
+    conn.commit()
+    conn.close()
 
+    scope = f"S{int(season):02d}" + (f" Eps {sorted(list(ep_set))}" if ep_set else "") if season is not None else "All matching files"
+    lines.append(f"\n✅ <b>Total Deleted:</b> <code>{deleted_total}</code> file(s) ({scope}) | <b>Freed:</b> ~<code>{freed_bytes / 1048576:.1f} MB</code>")
+    return "\n".join(lines)
+
+
+async def collect_files_for_advanced_delete(channels: list = None, titles: list = None, seasons: list = None, episodes: list = None, qualities: list = None, msg_ids: list = None, purge_all: bool = False) -> tuple:
+    """
+    Advanced file selector — NEVER deletes channels, ONLY selects matching files/messages inside them!
+    Supports: purge_all in channel(s), multiple titles together, seasons, episodes, qualities (e.g. 360p/480p), or exact msg_ids.
+    """
+    await sync_created_channels_from_dialogs()
+    ch_map = load_all_channels_from_db()
+    id_to_name = {v: k.upper() for k, v in ch_map.items()}
+    ich = SERIES_INDEX_CHANNEL or ch_map.get("series_index", 0)
+
+    if channels and not any(str(c).lower() in ("all", "*") for c in channels):
+        cids = []
+        for c in channels:
+            ms = await resolve_dialog_or_channel(str(c))
+            for m in ms:
+                if m[1] not in cids:
+                    cids.append(m[1])
+    else:
+        cids = list(dict.fromkeys([cid for cid in ch_map.values() if cid and cid != ich]))
+
+    norm_titles = [normalize_title_key(t) for t in (titles or []) if normalize_title_key(t) != "unknown"]
+    season_set = {int(s) for s in (seasons or []) if str(s).isdigit()}
+    ep_set = {int(e) for e in (episodes or []) if str(e).isdigit()}
+    qual_list = [str(q).upper().strip() for q in (qualities or []) if str(q).strip()]
+    mid_set = {int(x) for x in (msg_ids or []) if str(x).isdigit()}
+
+    if not purge_all and not norm_titles and not season_set and not ep_set and not qual_list and not mid_set:
+        return 0, [], []
+
+    targets, ch_names = [], []
+    for cid in cids:
+        matched_ids = []
+        async for m in iter_channel_messages_safe(cid, limit=None):
+            if mid_set and m.id not in mid_set:
+                continue
+            if purge_all and not norm_titles and not season_set and not ep_set and not qual_list and not mid_set:
+                matched_ids.append(m.id)
+                continue
+            if not (m.video or m.document or m.photo):
+                continue
+            fn = (m.file.name if m.file else "") or ""
+            txt = f"{fn}\n{m.text or ''}"
+            if norm_titles and not any(is_strict_title_and_year_match(txt, nt) for nt in norm_titles):
+                continue
+            ep = extract_season_ep_tag(txt, "S01")
+            if season_set:
+                sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep)
+                if not sm or int(sm.group(1)) not in season_set:
+                    continue
+            if ep_set:
+                sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep)
+                if not sm or int(sm.group(2)) not in ep_set:
+                    continue
+            if qual_list:
+                up_txt = txt.upper()
+                if not any(q in up_txt for q in qual_list):
+                    continue
+            matched_ids.append(m.id)
+        if matched_ids:
+            targets.append((cid, matched_ids))
+            ch_names.append(f"{id_to_name.get(cid, str(cid))} ({len(matched_ids)})")
+    return sum(len(x[1]) for x in targets), targets, ch_names
+
+async def execute_advanced_file_delete(targets: list, purge_all: bool = False) -> str:
+    """Deletes ONLY the selected messages inside channels (never deletes any channel!) & cleans SQLite."""
+    deleted = 0
+    conn = sqlite3.connect("storage_index.db")
+    for cid, ids in targets:
+        for i in range(0, len(ids), 100):
+            chunk = ids[i:i + 100]
+            try:
+                await client.delete_messages(cid, chunk)
+                deleted += len(chunk)
+                if purge_all:
+                    conn.execute("DELETE FROM indexed_files_v4 WHERE channel_id=?", (cid,))
+                else:
+                    conn.executemany("DELETE FROM indexed_files_v4 WHERE channel_id=? AND message_id=?", [(cid, mid) for mid in chunk])
+                await asyncio.sleep(0.4)
+            except FloodWaitError as fw:
+                await asyncio.sleep(fw.seconds + 2)
+                try:
+                    await client.delete_messages(cid, chunk)
+                    deleted += len(chunk)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+    conn.commit()
+    conn.close()
+    return f"🗑️ <b>Deleted <code>{deleted}</code> file(s)</b> safely inside your channel(s) (no channels deleted) and cleaned SQLite!"
+  
 async def rename_targeted_media_or_channel(target_type: str, target: str, new_name: str = None, season: int = None, episode: int = None) -> str:
     if (target_type or "").lower() == "channel":
         ms = await resolve_dialog_or_channel(target)
@@ -1740,61 +2972,71 @@ def batch_record_indexed_files(rows: list):
     conn.close()
 
 async def deduplicate_storage_channels(target_filter: str = None) -> dict:
-    """Full-channel single-flight deduplicator using FloodWait-proof scanner & batched SQLite."""
+    """Detailed SQL deduplicator over 10k+ channels using media_mirror: keeps highest audio_tier, largest size, newest msg_id."""
     global DEDUP_RUNNING
     if DEDUP_RUNNING:
-        return {"already_running": True, "scanned": 0, "deleted": 0, "channels": 0}
+        return {"already_running": True, "scanned": 0, "deleted": 0, "channels": 0, "summary": "⏳ Deduplication is already running."}
     DEDUP_RUNNING = True
     try:
-        await sync_created_channels_from_dialogs()
+        await scan_all_channels_detailed(target_filter or "all", force_full=False)
         ch_map = load_all_channels_from_db()
+        id_to_name = {v: k.upper() for k, v in ch_map.items()}
         ich = SERIES_INDEX_CHANNEL or ch_map.get("series_index", 0)
-        cids = list(dict.fromkeys([m[1] for m in await resolve_dialog_or_channel(target_filter)])) if (target_filter and target_filter.lower() not in ("all", "*")) else list(dict.fromkeys([cid for cid in ch_map.values() if cid and cid != ich]))
-        seen, deleted, scanned = {}, 0, 0
-        for cid in cids:
-            db_batch = []
-            async for m in iter_channel_messages_safe(cid, limit=None):
-                if not (m.video or m.document):
-                    continue
-                sz = (m.file.size if m.file else 0) or 0
-                if sz < 1024 * 1024:
-                    continue
-                scanned += 1
-                fn = (m.file.name if m.file else "") or ""
-                txt = f"{fn}\n{m.text or ''}"
-                rfn = extract_real_filename(fn, m.text or "")
-                tk = normalize_title_key(rfn)
-                if tk == "unknown":
-                    continue
-                ep = extract_season_ep_tag(txt, "S01")
-                rt = extract_resolution_tag(txt, "") or "STD"
-                at = extract_audio_tier(txt)
-                b_key, _, _ = canonical_quality_bucket(extract_movie_variant_key(txt, rt, at), rt)
-                vk = rt if ep == "MOVIE" else b_key
-                s1, s2 = f"SZ:{tk}:{ep}:{sz}", f"VR:{tk}:{ep}:{vk}"
-                dup = seen.get(s1) or seen.get(s2)
-                if dup:
-                    pcid, pmid, pt = dup
-                    try:
-                        await client.delete_messages(pcid if at > pt else cid, [pmid if at > pt else m.id])
-                        deleted += 1
-                    except Exception:
-                        pass
-                    if at > pt:
-                        seen[s1] = seen[s2] = (cid, m.id, at)
-                        db_batch.append((cid, m.id, tk, make_slug_key(tk), ep, rt, vk, at, rfn))
-                    await asyncio.sleep(0.25)
-                else:
-                    seen[s1] = seen[s2] = (cid, m.id, at)
-                    db_batch.append((cid, m.id, tk, make_slug_key(tk), ep, rt, vk, at, rfn))
-                if len(db_batch) >= 100:
-                    batch_record_indexed_files(db_batch)
-                    db_batch.clear()
-            if db_batch:
-                batch_record_indexed_files(db_batch)
-        return {"scanned": scanned, "deleted": deleted, "channels": len(cids)}
+        if target_filter and target_filter.lower() not in ("all", "*"):
+            cids = list(dict.fromkeys([m[1] for m in await resolve_dialog_or_channel(target_filter)]))
+        else:
+            cids = list(dict.fromkeys([cid for cid in ch_map.values() if cid and cid != ich]))
+        if not cids:
+            return {"scanned": 0, "deleted": 0, "channels": 0, "summary": "⚠️ No matching storage channels found."}
+
+        conn = sqlite3.connect("storage_index.db")
+        ph = ",".join("?" for _ in cids)
+        rows = conn.execute(
+            f"SELECT channel_id, msg_id, clean_title, ep_tag, variant_key, file_size, audio_tier "
+            f"FROM media_mirror WHERE channel_id IN ({ph}) AND clean_title != 'unknown' "
+            f"ORDER BY audio_tier DESC, file_size DESC, msg_id DESC",
+            cids
+        ).fetchall()
+
+        seen_var, seen_sz, to_delete, saved_mb = set(), set(), {}, {}
+        for cid, mid, ct, ep, vk, sz, at in rows:
+            kv = (ct, ep, vk)
+            ks = (ct, ep, sz) if (sz or 0) > 0 else None
+            if kv in seen_var or (ks and ks in seen_sz):
+                to_delete.setdefault(cid, []).append(mid)
+                saved_mb[cid] = saved_mb.get(cid, 0.0) + ((sz or 0) / 1048576.0)
+            else:
+                seen_var.add(kv)
+                if ks:
+                    seen_sz.add(ks)
+
+        total_deleted, lines = 0, ["🧹 <b>Detailed Deduplication Report</b>"]
+        for cid, mids in to_delete.items():
+            ch_del = 0
+            for i in range(0, len(mids), 100):
+                chunk = mids[i:i + 100]
+                try:
+                    await client.delete_messages(cid, chunk)
+                    conn.executemany("DELETE FROM media_mirror WHERE channel_id=? AND msg_id=?", [(cid, x) for x in chunk])
+                    conn.executemany("DELETE FROM indexed_files_v4 WHERE channel_id=? AND message_id=?", [(cid, x) for x in chunk])
+                    ch_del += len(chunk)
+                    total_deleted += len(chunk)
+                    await asyncio.sleep(0.4)
+                except FloodWaitError as fw:
+                    await asyncio.sleep(fw.seconds + 2)
+                except Exception:
+                    pass
+            conn.commit()
+            lines.append(f"• <b>{id_to_name.get(cid, cid)}</b>: deleted <code>{ch_del}</code> dup(s) (~<code>{saved_mb.get(cid, 0.0):.1f} MB</code>)")
+        conn.close()
+
+        if not to_delete:
+            lines.append("• <i>Zero duplicates found — all channels are clean!</i>")
+        lines.append(f"\n✅ <b>Scanned:</b> <code>{len(rows)}</code> files | <b>Deleted:</b> <code>{total_deleted}</code> dup(s) across <code>{len(cids)}</code> channel(s).")
+        return {"scanned": len(rows), "deleted": total_deleted, "channels": len(cids), "summary": "\n".join(lines)}
     finally:
         DEDUP_RUNNING = False
+
 
 def _turso_arg(v):
     if v is None: return {"type": "null"}
@@ -2521,18 +3763,23 @@ async def on_media_arrival(event):
         FILE_COMPLETED_EVENT.set(); return
     t_meta = job_clean or normalize_title_key(rfn)
     if not t_meta or t_meta == "unknown": FILE_COMPLETED_EVENT.set(); return
-    meta = await fetch_meta(t_meta, job_year or extract_year_from_text(rfn))
+        is_hindi_dub = bool(re.search(r"\b(?:hindi\s*dub(?:bed)?|hin\s*dub|dubbed\s*in\s*hindi)\b", f"{raw_fn} {cap}", re.I))
+    is_amh_dub = bool(re.search(r"ትርጉም|በትርጉም|hindi_amharic", f"{raw_fn} {cap} {getattr(sender, 'first_name', '')}".lower()))
+    if is_hindi_dub or is_amh_dub:
+        meta = await fetch_exact_dub_meta(rfn, job_year or extract_year_from_text(rfn), force_type="series" if extract_season_ep_tag(comb, "S01") != "MOVIE" else "movie")
+    else:
+        meta = await fetch_meta(t_meta, job_year or extract_year_from_text(rfn))
+    if is_amh_dub and (meta.get("language") or "").lower() == "am":
+        is_amh_dub = False
     pk = normalize_title_key(meta.get("public_title") or t_meta)
     if pk == "unknown": FILE_COMPLETED_EVENT.set(); return
 
-    is_amh_dub = bool(re.search(r"ትርጉም|በትርጉም|hindi_amharic", f"{raw_fn} {cap} {getattr(sender, 'first_name', '')}".lower()) and (meta.get("language") or "").lower() != "am")
     sp = extract_tech_specs(raw_fn, cap, sz, meta, amharic_dubbed=is_amh_dub)
     cat = detect_category(rfn, cap, meta, amharic_dubbed=is_amh_dub)
     dest = await get_or_create_genre_channel(cat)
     ep = job.get("ep_tag") or extract_season_ep_tag(comb, job.get("season_tag", "S01"))
     rt = extract_resolution_tag(comb, job.get("res_tag", "")) or "STD"
     tk = job_clean or pk
-    # For movies, keep 1 best copy per resolution (480P / 720P / 1080P / 2160P) instead of 36 codec duplicates!
     vk = ("AMH_DUB_" if is_amh_dub else "") + (rt if ep == "MOVIE" else extract_movie_variant_key(comb, rt, sp["audio_tier"]))
 
     flight_key = f"{pk}:{ep}:{vk}"
@@ -2545,10 +3792,13 @@ async def on_media_arrival(event):
             LAST_DELIVERED_MEDIA = {"verified": True, "title": meta["public_title"], "ep_tag": ep, "variant": vk, "ts": time.time()}
             FILE_COMPLETED_EVENT.set()
             return
-        if is_amh_dub or cat == "amharic":
-            sent = await publish_poster_and_movie(dest, msg.media, None, build_final_caption(raw_fn, cap, meta, sz, ep, amharic_dubbed=is_amh_dub), meta, amharic_dubbed=is_amh_dub)
+        if cat == "amharic" and not is_amh_dub:
+            sent = await publish_raw_amharic_with_buttons(dest, msg)
+        elif is_amh_dub:
+            sent = await publish_poster_and_movie(dest, msg.media, None, build_final_caption(raw_fn, cap, meta, sz, ep, amharic_dubbed=True), meta, amharic_dubbed=True)
         else:
             sent = await publish_file_with_green_buttons(dest, msg.media, build_final_caption(raw_fn, cap, meta, sz, ep), is_series=(ep != "MOVIE"))
+
         sid = sent.id if sent else 0
         record_indexed_file(dest, sid, tk, ep, rt, vk, sp["audio_tier"], rfn)
         record_indexed_file(dest, sid, pk, ep, rt, vk, sp["audio_tier"], rfn)
@@ -3060,7 +4310,7 @@ async def dispatch_native_tool(name: str, args: dict, raw_req: str) -> str:
             REBUILD_RUNNING = True
             try:
                 r = await rebuild_series_index_channel(refill_missing=bool(args.get("refill_missing", True)))
-                await client.send_message("me", f"✅ <b>Series Index Repopulated:</b> <code>{r['cards']}</code> cards across <code>{r['channels_scanned']}</code> channels | Missing refills queued: <code>{len(r['refill_queued'])}</code>", parse_mode="HTML")
+                                await client.send_message("me", r["summary"], parse_mode="HTML")
             finally:
                 REBUILD_RUNNING = False
         asyncio.create_task(_bg_rebuild())
@@ -3095,7 +4345,7 @@ async def dispatch_native_tool(name: str, args: dict, raw_req: str) -> str:
                 return "Deduplication is already running in the background."
             async def _bg_dedup():
                 r = await deduplicate_storage_channels(args.get("target"))
-                await client.send_message("me", f"🧹 <b>Deduplication Complete:</b> Scanned <code>{r['scanned']}</code> files across <code>{r['channels']}</code> channels, deleted <code>{r['deleted']}</code> duplicates!", parse_mode="HTML")
+                await client.send_message("me", r.get("summary") or f"🧹 Scanned <code>{r['scanned']}</code>, deleted <code>{r['deleted']}</code>.", parse_mode="HTML")
             asyncio.create_task(_bg_dedup())
             return "Started full-channel deduplication in the background. I will report the exact count when finished!"
         if op == "syncbot": return json.dumps(await sync_channels_to_website_bot(args.get("target") or "all", 500))
@@ -3279,7 +4529,7 @@ async def run_autonomous_ai_agent(user_msg: str, event=None):
 
 @client.on(events.NewMessage(outgoing=True))
 async def on_outgoing_trigger(event):
-    global SKIP_CURRENT_TITLE, AUTO_DISCOVERY_ENABLED, SYNCBOT_STOP, SYNCTURSO_STOP, ME_USER_ID, PENDING_CONFIRMATION, AUTO_DELETE_SECONDS
+        global SKIP_CURRENT_TITLE, AUTO_DISCOVERY_ENABLED, SYNCBOT_STOP, SYNCTURSO_STOP, SCAN_STOP, ME_USER_ID, PENDING_CONFIRMATION, AUTO_DELETE_SECONDS
     text = (event.message.text or "").strip()
     if not text or text.startswith(("/", "✅", "⏳", "🏁", "⚠️", "🔗", "📋", "🛑", "🔎", "🎬", "🤖", "⚡", "♻️", "🆕", "📖", "🌐", "🧠", "🗑️", "🧹", "✏️", "🔑", "📜", "🧬", "🔍", "⏰", "📡", "📂", "🎞️", "📺", "🎯", "🔄", "▶️", "ℹ️", "🔥")):
         return
@@ -3330,11 +4580,22 @@ async def on_outgoing_trigger(event):
         if low.startswith(".addbot "):
             await event.reply(add_search_bot_to_pool(text.split(maxsplit=1)[1].strip()), parse_mode="HTML"); return
 
-        if low in (".rebuildindex", ".fixindex", ".refillindex", ".repopulateindex"):
-            refill = low in (".refillindex", ".repopulateindex")
-            await event.reply(f"📺 <b>Repopulating Series Index</b> (1 bot/series, refill=<code>{refill}</code>)...", parse_mode="HTML")
-            r = await rebuild_series_index_channel(refill_missing=refill)
-            await event.reply(f"✅ Rebuilt <code>{r['cards']}</code> Series Cards across <code>{r['channels_scanned']}</code> channels! Queued refills: <code>{len(r['refill_queued'])}</code>", parse_mode="HTML"); return
+                if low.startswith((".rebuildindex", ".fixindex", ".refillindex", ".repopulateindex")):
+            if REBUILD_RUNNING:
+                await event.reply("⏳ Series Index repopulation is already running in the background.", parse_mode="HTML"); return
+            refill = low.startswith((".refillindex", ".repopulateindex"))
+            force_all = "full" in low.split()
+            await event.reply(f"📺 <b>Repopulating Series Index</b> (refill_missing=<code>{refill}</code>, force_all=<code>{force_all}</code>)...", parse_mode="HTML")
+            async def _run_ri():
+                global REBUILD_RUNNING
+                REBUILD_RUNNING = True
+                try:
+                    r = await rebuild_series_index_channel(refill_missing=refill, force_recreate_all=force_all)
+                    await client.send_message("me", r["summary"], parse_mode="HTML")
+                finally:
+                    REBUILD_RUNNING = False
+            asyncio.create_task(_run_ri())
+            return
 
         if low.startswith(".syncbot"):
             arg = text.split(maxsplit=1)[1].strip() if len(text.split()) > 1 else "all"
@@ -3357,10 +4618,30 @@ async def on_outgoing_trigger(event):
             if len(pts) >= 2 and pts[1].isdigit(): AUTO_DELETE_SECONDS = max(60, int(pts[1]))
             await event.reply(f"⏳ <b>Auto-Delete:</b> <code>{AUTO_DELETE_SECONDS}s</code> ({round(AUTO_DELETE_SECONDS/60)} min)", parse_mode="HTML"); return
 
+                if low.startswith(".scan"):
+            arg = text.split(maxsplit=1)[1].strip() if len(text.split()) > 1 else "all"
+            if arg.lower() == "stop":
+                SCAN_STOP = True
+                await event.reply("🛑 <b>Pausing scan</b> — checkpoint saved, send <code>.scan</code> anytime to resume.", parse_mode="HTML")
+                return
+            force = "full" in arg.lower().split()
+            target = re.sub(r"\bfull\b", "", arg, flags=re.I).strip() or "all"
+            await event.reply(f"📡 <b>Starting Resumable 10k+ Scan</b> (<code>{target}</code>, force_full=<code>{force}</code>)...", parse_mode="HTML")
+            async def _run_scan():
+                rep = await scan_all_channels_detailed(target, force_full=force)
+                await client.send_message("me", rep, parse_mode="HTML")
+            asyncio.create_task(_run_scan())
+            return
+
         if low.startswith(".dedup"):
             arg = text.split(maxsplit=1)[1].strip() if len(text.split()) > 1 else "all"
-            r = await deduplicate_storage_channels(arg)
-            await event.reply(f"🧹 Scanned <code>{r['scanned']}</code>, deleted <code>{r['deleted']}</code> duplicates!", parse_mode="HTML"); return
+            await event.reply(f"🧹 <b>Starting Detailed Deduplication</b> (<code>{arg}</code>)...", parse_mode="HTML")
+            async def _run_dd():
+                r = await deduplicate_storage_channels(arg)
+                await client.send_message("me", r.get("summary") or f"🧹 Scanned <code>{r['scanned']}</code>, deleted <code>{r['deleted']}</code>.", parse_mode="HTML")
+            asyncio.create_task(_run_dd())
+            return
+
 
         if low.startswith(".listfiles"):
             arg = text.split(maxsplit=1)[1].strip() if len(text.split()) > 1 else ""
@@ -3460,9 +4741,12 @@ async def main():
     await client.start()
     ME_USER_ID = (await client.get_me()).id
     await sync_created_channels_from_dialogs()
+    await ensure_backroom_banner_ready()
     await init_all_delivery_bots()
+    asyncio.create_task(poll_store_bot())
     asyncio.create_task(auto_delete_worker())
-    asyncio.create_task(startup_hydrate_index())
+    register_live_delta_listeners()
+    asyncio.create_task(scan_all_channels_detailed("all", force_full=False))
     asyncio.create_task(scheduled_jobs_worker())
     asyncio.create_task(keep_alive_worker())
     asyncio.create_task(auto_discovery_crawler_worker())
