@@ -4618,7 +4618,7 @@ async def on_outgoing_trigger(event):
             if len(pts) >= 2 and pts[1].isdigit(): AUTO_DELETE_SECONDS = max(60, int(pts[1]))
             await event.reply(f"⏳ <b>Auto-Delete:</b> <code>{AUTO_DELETE_SECONDS}s</code> ({round(AUTO_DELETE_SECONDS/60)} min)", parse_mode="HTML"); return
 
-                if low.startswith(".scan"):
+        if low.startswith(".scan"):
             arg = text.split(maxsplit=1)[1].strip() if len(text.split()) > 1 else "all"
             if arg.lower() == "stop":
                 SCAN_STOP = True
