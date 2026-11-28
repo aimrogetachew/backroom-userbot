@@ -885,7 +885,15 @@ def _flush_mirror_and_index(conn, batch: list):
 
 async def scan_channel_resumable(channel_id: int, channel_title: str = "", force_full: bool = False) -> dict:
     """Scans 10k-100k+ messages with explicit offset_id checkpointing and zero inline API lookups."""
-    peer = await client.get_input_entity(channel_id)
+    try:
+        peer = await client.get_input_entity(channel_id)
+    except Exception:
+        try:
+            await client.get_dialogs(limit=None)
+            peer = await client.get_input_entity(channel_id)
+        except Exception:
+            return {"channel_id": channel_id, "title": channel_title, "added": 0, "total": 0, "skipped": 0, "complete": False, "error": "not joined or invalid ID"}
+
     conn = sqlite3.connect("storage_index.db")
     row = conn.execute(
         "SELECT oldest_msg_id, newest_msg_id, backfill_done, total_indexed FROM channel_scan_state WHERE channel_id=?",
