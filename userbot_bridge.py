@@ -4514,7 +4514,7 @@ async def dispatch_native_tool(name: str, args: dict, raw_req: str) -> str:
         return f"Queued '{args['title']}' (seasons={seasons_val or 'ALL_SEASONS'}, bot={cmd['bot_entity'] or 'TV Series Index + Bot Pool'})."
     if name == "harvest_channel_or_bot":
         return await harvest_channel_or_bot(args["source"], mode=args.get("mode", "auto"), limit=int(args.get("limit") or 15))
-        if name == "search_storage_fts":
+    if name == "search_storage_fts":
         return ai_search_storage(
             str(args.get("query", "")),
             channel_filter=str(args.get("channel_filter", "")),
