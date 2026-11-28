@@ -1879,13 +1879,18 @@ def parse_size_mb(text: str) -> float:
     return 0.0 if not m else (float(m.group(1)) * 1024.0 if m.group(2).upper() == "GB" else (float(m.group(1)) / 1024.0 if m.group(2).upper() == "KB" else float(m.group(1))))
 
 def extract_message_hyperlinks(msg) -> list:
-    """Extracts embedded MessageEntityTextUrl links (used in TV Series Index-4 A-Z lists!)."""
-    if not msg or not msg.message or not msg.entities: return []
-    txt, out = msg.message, []
+    """UTF-16 safe hyperlink extractor — works accurately even with hundreds of ▶️ emojis!"""
+    if not msg or not msg.message or not msg.entities:
+        return []
+    raw_utf16 = msg.message.encode("utf-16-le")
+    out = []
     for ent in msg.entities:
         if isinstance(ent, MessageEntityTextUrl) and getattr(ent, "url", None):
-            lbl = txt[ent.offset:ent.offset + ent.length].strip()
-            if lbl: out.append({"label": lbl, "url": ent.url})
+            start = ent.offset * 2
+            end = (ent.offset + ent.length) * 2
+            lbl = raw_utf16[start:end].decode("utf-16-le", errors="ignore").strip()
+            if lbl:
+                out.append({"label": lbl, "url": ent.url})
     return out
 
 def serialize_message_ui(msg, include_links: bool = True) -> dict:
@@ -2034,13 +2039,16 @@ async def search_tv_series_index_as_user(title: str, target_seasons: list = None
         return {"found": False, "verified": 0, "reason": "TV Series Index channel not found in dialogs."}
     _, idx_cid, idx_name = idx_matches[0]
 
-    # 1. Find series hyperlink from pinned A-Z nav OR direct search inside index channel
+    # 1. Find series hyperlink via ACTUAL Pinned A-Z Nav (all consecutive letter messages!) + multi-variant search
     series_url = None
     first_ch = normalize_title_key(title)[:1].upper()
     letter_lbl = first_ch if first_ch.isalpha() else "0-9"
     letter_msg_id = None
     try:
-        async for pm in client.iter_messages(idx_cid, limit=15):
+        from telethon.tl.types import InputMessagesFilterPinned
+        pinned_msgs = [m async for m in client.iter_messages(idx_cid, filter=InputMessagesFilterPinned(), limit=8)]
+        recent_msgs = [m async for m in client.iter_messages(idx_cid, limit=15)]
+        for pm in pinned_msgs + recent_msgs:
             if pm.buttons and any((b.text or "").strip().upper() == letter_lbl for r in pm.buttons for b in r):
                 for r in pm.buttons:
                     for b in r:
@@ -2054,19 +2062,29 @@ async def search_tv_series_index_as_user(title: str, target_seasons: list = None
     except Exception:
         pass
 
-    scan_msgs = []
+    scan_msgs, seen_mids = [], set()
     if letter_msg_id:
+        # Read ALL consecutive messages for that letter (e.g. B spans 5-10 messages!)
         try:
-            lm = await client.get_messages(idx_cid, ids=letter_msg_id)
-            if lm:
-                scan_msgs.append(lm)
+            batch = await client.get_messages(idx_cid, ids=list(range(letter_msg_id, letter_msg_id + 12)))
+            for lm in (batch or []):
+                if lm and lm.id not in seen_mids:
+                    scan_msgs.append(lm)
+                    seen_mids.add(lm.id)
         except Exception:
             pass
-    try:
-        async for m in client.iter_messages(idx_cid, search=title, limit=15):
-            scan_msgs.append(m)
-    except Exception:
-        pass
+
+    # Search both exact title, compact title ("Blackout"), and hyphenated ("Black-out")
+    compact_q = re.sub(r"[^a-zA-Z0-9]+", "", title)
+    search_variants = list(dict.fromkeys(q for q in [title, compact_q, title.split()[0] if len(title.split()[0]) >= 4 else ""] if q))
+    for sq in search_variants:
+        try:
+            async for m in client.iter_messages(idx_cid, search=sq, limit=12):
+                if m and m.id not in seen_mids:
+                    scan_msgs.append(m)
+                    seen_mids.add(m.id)
+        except Exception:
+            pass
 
     best_sc = 0.0
     for m in scan_msgs:
@@ -2076,7 +2094,7 @@ async def search_tv_series_index_as_user(title: str, target_seasons: list = None
                 best_sc, series_url = sc, lk["url"]
 
     if not series_url:
-        return {"found": False, "verified": 0, "reason": f"'{title}' link not found in {idx_name}."}
+        return {"found": False, "verified": 0, "reason": f"'{title}' link not found in {idx_name} (scanned {len(scan_msgs)} index pages)."}
 
     show_ent, _ = await resolve_tme_channel_link(series_url)
     if not show_ent:
