@@ -3763,7 +3763,7 @@ async def on_media_arrival(event):
         FILE_COMPLETED_EVENT.set(); return
     t_meta = job_clean or normalize_title_key(rfn)
     if not t_meta or t_meta == "unknown": FILE_COMPLETED_EVENT.set(); return
-        is_hindi_dub = bool(re.search(r"\b(?:hindi\s*dub(?:bed)?|hin\s*dub|dubbed\s*in\s*hindi)\b", f"{raw_fn} {cap}", re.I))
+    is_hindi_dub = bool(re.search(r"\b(?:hindi\s*dub(?:bed)?|hin\s*dub|dubbed\s*in\s*hindi)\b", f"{raw_fn} {cap}", re.I))
     is_amh_dub = bool(re.search(r"ትርጉም|በትርጉም|hindi_amharic", f"{raw_fn} {cap} {getattr(sender, 'first_name', '')}".lower()))
     if is_hindi_dub or is_amh_dub:
         meta = await fetch_exact_dub_meta(rfn, job_year or extract_year_from_text(rfn), force_type="series" if extract_season_ep_tag(comb, "S01") != "MOVIE" else "movie")
