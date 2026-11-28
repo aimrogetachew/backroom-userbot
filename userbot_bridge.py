@@ -3229,9 +3229,7 @@ async def run_autonomous_ai_agent(user_msg: str, event=None):
             out = await dispatch_native_tool("queue_media_download", {"title": parsed["title"], "year": parsed.get("year"), "media_type": parsed.get("media_type"), "seasons": parsed.get("seasons"), "episodes": parsed.get("episodes"), "quality_pref": parsed.get("quality_pref"), "language_pref": parsed.get("language_pref"), "audio_pref": parsed.get("audio_pref"), "show_qualities_only": parsed.get("show_qualities_only")}, user_msg)
             await _send_reply(f"⏳ <b>{out}</b>"); return
 
-    await _send_reply(f"👋 I'm here! (Gemini status: <code>{LAST_GEMINI_ERROR}</code>)")
-        f"<i>Send <code>.addgemini YOUR_KEY</code> if your key hit quota, or tell me e.g. <code>finish Teen Wolf</code> / <code>trending series in 2025</code>.</i>"
-    )
+    await _send_reply(f"👋 I'm here! (Gemini status: <code>{LAST_GEMINI_ERROR}</code>)"
 
 @client.on(events.NewMessage(outgoing=True))
 async def on_outgoing_trigger(event):
