@@ -1509,7 +1509,7 @@ async def fetch_meta(title: str, target_year: int = None, force_type: str = None
                                 if h: poster_url, tmdb_id = f"https://image.tmdb.org/t/p/w500{h['poster_path']}", h.get("id")
                     except Exception: pass
 
-        res_d = {"title": normalize_title_key(pub), "public_title": pub, "year": yr, "genres": ", ".join(genres), "language": lang, "runtime": runtime, "rating": rating, "plot": plot, "poster_url": poster_url, "backdrop_url": backdrop_url, "tmdb_id": tmdb_id, "is_series": is_series}
+    res_d = {"title": normalize_title_key(pub), "public_title": pub, "year": yr, "genres": ", ".join(genres), "language": lang, "runtime": runtime, "rating": rating, "plot": plot, "poster_url": poster_url, "backdrop_url": backdrop_url, "tmdb_id": tmdb_id, "is_series": is_series}
     META_CACHE[ck] = res_d; save_db_cached_meta(ck, res_d); return res_d
 
 async def fetch_official_catalog(title: str) -> dict:
