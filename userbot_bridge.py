@@ -1440,12 +1440,12 @@ async def fetch_meta(title: str, target_year: int = None, force_type: str = None
     cleaned_lookup = clean_for_movie_lookup(title) or title
     clean = normalize_title_key(cleaned_lookup)
     if not target_year: target_year = extract_year_from_text(title)
-    ck = f"v3:{clean}:{target_year or 'any'}:{force_type or 'any'}"
+    ck = f"v4:{clean}:{target_year or 'any'}:{force_type or 'any'}"
     if ck in META_CACHE: return META_CACHE[ck]
     dbc = get_db_cached_meta(ck)
     if dbc: META_CACHE[ck] = dbc; return dbc
 
-    pub, yr, genres, lang, runtime, rating, plot, poster_url, tmdb_id = cleaned_lookup.title(), target_year, [], "", "", "", "", "", None
+    pub, yr, genres, lang, runtime, rating, plot, poster_url, backdrop_url, tmdb_id = cleaned_lookup.title(), target_year, [], "", "", "", "", "", "", None
     is_series = bool(force_type == "series" or re.search(r"\b(S\d{1,2}E\d{1,3}|S\d{1,2}|Season|E\d{1,3}|Episode)\b", title, re.I))
     today = current_utc_date_str()
     if OMDB_CALL_DAY != today: OMDB_CALL_DAY, OMDB_CALL_COUNT = today, 0
@@ -1466,6 +1466,7 @@ async def fetch_meta(title: str, target_year: int = None, force_type: str = None
                                 if ep == "tv" or hit.get("media_type") == "tv": is_series = True
                                 elif ep == "movie" or hit.get("media_type") == "movie": is_series = False
                                 plot = (hit.get("overview") or "")[:260]
+                                if hit.get("backdrop_path"): backdrop_url = f"https://image.tmdb.org/t/p/w780{hit['backdrop_path']}"
                                 if hit.get("poster_path"): poster_url = f"https://image.tmdb.org/t/p/w500{hit['poster_path']}"
                                 if hit.get("vote_average"): rating = f"{float(hit['vote_average']):.1f}/10"
                                 genres = [TMDB_GENRE_MAP[g] for g in (hit.get("genre_ids") or []) if g in TMDB_GENRE_MAP]
@@ -1506,7 +1507,7 @@ async def fetch_meta(title: str, target_year: int = None, force_type: str = None
                                 if h: poster_url, tmdb_id = f"https://image.tmdb.org/t/p/w500{h['poster_path']}", h.get("id")
                     except Exception: pass
 
-    res_d = {"title": normalize_title_key(pub), "public_title": pub, "year": yr, "genres": ", ".join(genres), "language": lang, "runtime": runtime, "rating": rating, "plot": plot, "poster_url": poster_url, "tmdb_id": tmdb_id, "is_series": is_series}
+        res_d = {"title": normalize_title_key(pub), "public_title": pub, "year": yr, "genres": ", ".join(genres), "language": lang, "runtime": runtime, "rating": rating, "plot": plot, "poster_url": poster_url, "backdrop_url": backdrop_url, "tmdb_id": tmdb_id, "is_series": is_series}
     META_CACHE[ck] = res_d; save_db_cached_meta(ck, res_d); return res_d
 
 async def fetch_official_catalog(title: str) -> dict:
@@ -2466,9 +2467,38 @@ async def ensure_backroom_banner_ready():
         print(f"⚠️ Banner load skipped: {redact_secrets(e)}")
 
 
-async def _send_banner_options_menu(session: aiohttp.ClientSession, tok: str, bot_username: str, chat_id: int, reply_to_msg_id: int, reply_markup: dict) -> dict:
-    """Copies your Posters Channel photo with 'Choose Options :' caption + full-width blue buttons (exact reference UI)."""
+async def _send_banner_options_menu(session: aiohttp.ClientSession, tok: str, bot_username: str, chat_id: int, reply_to_msg_id: int, reply_markup: dict, title: str = "", scope_label: str = "", is_series: bool = True) -> dict:
+    """Shows the real 16:9 Series/Movie widescreen artwork (Netflix-style) + 'Choose Options :' + blue quality buttons."""
     markup_json = json.dumps(reply_markup)
+    art_url, pub_title, yr_str = "", title, ""
+
+    if title:
+        meta = await fetch_meta(title, force_type="series" if is_series else "movie")
+        pub_title = meta.get("public_title") or title
+        yr_str = f" ({meta['year']})" if meta.get("year") and str(meta["year"]) not in pub_title else ""
+        art_url = meta.get("backdrop_url") or meta.get("poster_url") or ""
+
+    if pub_title:
+        icon = "📺" if is_series else "🎬"
+        scope_part = f"  •  <code>{scope_label}</code>" if scope_label else ""
+        caption_html = f"{icon} <b>{pub_title}{yr_str}</b>{scope_part}\n\n<b>Choose Options :</b>"
+    else:
+        caption_html = "<b>Choose Options :</b>"
+
+    # 1. Send real 16:9 Series/Movie artwork (like Netflix Series reference!)
+    if art_url:
+        res = await _bot_api_post(session, tok, "sendPhoto", {
+            "chat_id": chat_id,
+            "photo": art_url,
+            "caption": caption_html,
+            "parse_mode": "HTML",
+            "reply_to_message_id": reply_to_msg_id,
+            "reply_markup": markup_json
+        })
+        if res.get("ok"):
+            return res
+
+    # 2. Fallback to Posters Channel Backroom banner if no TMDB art exists
     if not BANNER_MSG_ID:
         await ensure_backroom_banner_ready()
     if BANNER_MSG_ID:
@@ -2476,15 +2506,18 @@ async def _send_banner_options_menu(session: aiohttp.ClientSession, tok: str, bo
             "chat_id": chat_id,
             "from_chat_id": BANNER_CHANNEL_ID,
             "message_id": BANNER_MSG_ID,
-            "caption": "Choose Options :",
+            "caption": caption_html,
+            "parse_mode": "HTML",
             "reply_to_message_id": reply_to_msg_id,
             "reply_markup": markup_json
         })
         if res.get("ok"):
             return res
+
     return await _bot_api_post(session, tok, "sendMessage", {
         "chat_id": chat_id,
-        "text": "Choose Options :",
+        "text": caption_html,
+        "parse_mode": "HTML",
         "reply_to_message_id": reply_to_msg_id,
         "reply_markup": markup_json
     })
@@ -2575,7 +2608,7 @@ async def poll_single_delivery_bot(bot_obj: dict):
                                 "callback_data": f"dlq_{register_delivery_cb_token(mslug, 'MOVIE', v['variant_key'], v['label'])}",
                                 "style": "primary"
                             }] for v in mvs]
-                            mm = await _send_banner_options_menu(session, tok, buname, cid, umid, {"inline_keyboard": qbtns})
+                            mm = await _send_banner_options_menu(session, tok, buname, cid, umid, {"inline_keyboard": qbtns}, title=lookup_title_for_slug(mslug), scope_label="Movie", is_series=False)
                             if mm.get("ok"):
                                 schedule_bot_auto_delete(buname, cid, mm["result"]["message_id"])
                             continue
@@ -2600,7 +2633,10 @@ async def poll_single_delivery_bot(bot_obj: dict):
                             "style": "primary"
                         }] for v in vs]
 
-                        mm = await _send_banner_options_menu(session, tok, buname, cid, umid, {"inline_keyboard": qbtns})
+                        mm = await _send_banner_options_menu(
+                            session, tok, buname, cid, umid, {"inline_keyboard": qbtns},
+                            title=lookup_title_for_slug(slug), scope_label=f"Season {snum:02d}", is_series=True
+                        )
                         if mm.get("ok"):
                             schedule_bot_auto_delete(buname, cid, mm["result"]["message_id"])
             except Exception:
@@ -3033,7 +3069,7 @@ async def poll_store_bot():
                                     if em.get("ok"): schedule_bot_auto_delete(buname, cid, em["result"]["message_id"])
                                 else:
                                     qbtns = [[{"text": v["label"], "callback_data": f"dlq_{register_delivery_cb_token(mslug, 'MOVIE', v['variant_key'], v['label'])}", "style": "primary"}] for v in mvs]
-                                    mm = await _send_banner_options_menu(session, tok, buname, cid, umid, {"inline_keyboard": qbtns})
+                                    mm = await _send_banner_options_menu(session, tok, buname, cid, umid, {"inline_keyboard": qbtns}, title=lookup_title_for_slug(mslug), scope_label="Movie", is_series=False)
                                     if mm.get("ok"): schedule_bot_auto_delete(buname, cid, mm["result"]["message_id"])
                                 continue
                             m_s = re.match(r"^/start\s+season_([a-z0-9]+)_(S\d{2})", txt, re.I)
@@ -3045,7 +3081,8 @@ async def poll_store_bot():
                                     if em.get("ok"): schedule_bot_auto_delete(buname, cid, em["result"]["message_id"])
                                 else:
                                     qbtns = [[{"text": v["label"], "callback_data": f"dlq_{register_delivery_cb_token(slug, sc, v['variant_key'], v['label'])}", "style": "primary"}] for v in vs]
-                                    mm = await _send_banner_options_menu(session, tok, buname, cid, umid, {"inline_keyboard": qbtns})
+                                    snum = int(sc[1:]) if sc[1:].isdigit() else 1
+                                    mm = await _send_banner_options_menu(session, tok, buname, cid, umid, {"inline_keyboard": qbtns}, title=lookup_title_for_slug(slug), scope_label=f"Season {snum:02d}", is_series=True)
                                     if mm.get("ok"): schedule_bot_auto_delete(buname, cid, mm["result"]["message_id"])
                                 continue
                             if _is_store_owner(uid):
