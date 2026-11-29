@@ -48,9 +48,11 @@ TURSO_DATABASE_URL = os.environ.get("TURSO_DATABASE_URL", "").strip()
 TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN", "").strip()
 WEBHOOK_SECRET = (os.environ.get("TELEGRAM_WEBHOOK_SECRET") or os.environ.get("WEBHOOK_SECRET") or "").strip()
 
-SOURCE_BOT = os.environ.get("SOURCE_BOT", "fileserverxrobot").lstrip("@").strip()
-BACKUP_BOT = os.environ.get("BACKUP_BOT", "Hislordship_Movies_bot").lstrip("@").strip()
-EXTRA_MOVIE_BOTS = [b.lstrip("@").strip() for b in os.environ.get("MOVIE_BOTS", "").split(",") if b.lstrip("@").strip()]
+SOURCE_BOTS = [b.lstrip("@").strip() for b in re.split(r"[\s,]+", os.environ.get("SOURCE_BOT", "")) if b.lstrip("@").strip()]
+BACKUP_BOTS = [b.lstrip("@").strip() for b in re.split(r"[\s,]+", os.environ.get("BACKUP_BOT", "")) if b.lstrip("@").strip()]
+SOURCE_BOT = SOURCE_BOTS[0] if SOURCE_BOTS else ""
+BACKUP_BOT = BACKUP_BOTS[0] if BACKUP_BOTS else ""
+EXTRA_MOVIE_BOTS = [b.lstrip("@").strip() for b in re.split(r"[\s,]+", os.environ.get("MOVIE_BOTS", "")) if b.lstrip("@").strip()]
 SERIES_INDEX_CHANNEL = int(os.environ.get("SERIES_INDEX_CHANNEL", "0"))
 BACKROOM_SERIES_CHANNEL = os.environ.get("BACKROOM_SERIES_CHANNEL", "thebackroomseries").lstrip("@")
 TV_SERIES_INDEX_HINT = os.environ.get("TV_SERIES_INDEX_CHANNEL", "Series Index Cards").strip()
