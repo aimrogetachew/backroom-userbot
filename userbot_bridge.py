@@ -499,7 +499,7 @@ def get_configured_search_bots() -> list:
     db_bots = [r[0] for r in conn.execute("SELECT bot_username FROM extra_search_bots").fetchall()]
     conn.close()
     seen, out = set(), []
-    for raw_b in [SOURCE_BOT, BACKUP_BOT] + EXTRA_MOVIE_BOTS + db_bots:
+    for raw_b in SOURCE_BOTS + BACKUP_BOTS + EXTRA_MOVIE_BOTS + db_bots:
         u = (raw_b or "").lstrip("@").strip()
         if u and u.lower() not in seen and u.lower() not in own:
             seen.add(u.lower()); out.append(u)
