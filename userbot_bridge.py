@@ -4235,7 +4235,150 @@ async def process_queue_for_peer(peer_name: str):
                 if cmd.get("peer_name") and cmd["peer_name"] != peer_name and cmd["peer_name"] in USERBOT_PEERS:
                     TITLE_QUEUE.append((cmd, send_init)); await asyncio.sleep(0.5); continue
 
-                q, ty = cmd["titldef ai_search_storage(query: str, channel_filter: str = "", limit: int = 15) -> str:
+                q, ty = cmd["title"], cmd.get("year")
+                meta = await fetch_meta(q, ty, force_type=cmd.get("media_type"))
+                pop = meta.get("public_title") or q
+                mtype = cmd.get("media_type") or ("series" if (meta.get("is_series") or cmd.get("seasons") or cmd.get("season") or cmd.get("episodes")) else "movie")
+                clean_t = normalize_title_key(pop)
+                if clean_t == "unknown": continue
+
+                cat = await fetch_official_catalog(pop) if mtype == "series" else {"seasons": {}}
+                off_seasons = sorted((cat.get("seasons") or {}).keys())
+                req_s = cmd.get("seasons")
+                if mtype == "series":
+                    if req_s in ("remaining", "rest"):
+                        have = set(get_indexed_seasons_and_eps(clean_t).keys())
+                        req_seasons = [s for s in off_seasons if s not in have] or (off_seasons or [1])
+                    elif isinstance(req_s, list) and req_s: req_seasons = [int(x) for x in req_s if str(x).isdigit()]
+                    elif cmd.get("season"): req_seasons = [int(cmd["season"])]
+                    else: req_seasons = off_seasons or [1]
+                else:
+                    req_seasons = [1]
+
+                # Atomic Peer Claim Lock: prevents Account 1 & Account 2 from working on the exact same title+seasons!
+                claim_key = f"{make_slug_key(clean_t)}:{mtype}:{','.join(map(str, req_seasons))}"
+                if not claim_peer_job(claim_key, peer_name, ttl_seconds=900):
+                    continue
+
+                update_peer_heartbeat(peer_name, ps.get("user_id", 0), ps.get("username", ""), f"Downloading {pop}")
+                PINNED_ENTITIES.update({"last_title": pop, "last_year": ty, "last_media_type": mtype, "last_seasons": req_seasons})
+                job_dict = {"clean_title": clean_t, "year": ty, "season_tag": f"S{req_seasons[0]:02d}", "ep_tag": "", "res_tag": ""}
+                ps["active_job"] = job_dict
+                if peer_name == WORKER_ID: ACTIVE_JOB = job_dict
+
+                total_v, sources_used = 0, []
+                if mtype == "series" and not cmd.get("show_qualities_only") and not cmd.get("bot_entity"):
+                    tv_res = await search_tv_series_index_as_user(pop, target_seasons=req_seasons, quality_pref=cmd.get("quality_pref"), tg_client=cl, peer_name=peer_name)
+                    if tv_res.get("found"):
+                        sources_used.append(tv_res.get("source", "TV Series Index")); total_v += tv_res.get("verified", 0)
+
+                for si, sn in enumerate(req_seasons):
+                    if SKIP_CURRENT_TITLE or ps.get("skip"): break
+                    if mtype == "series" and not cmd.get("show_qualities_only"):
+                        have_eps = set(get_indexed_seasons_and_eps(clean_t).get(sn, []))
+                        off_eps = set((cat.get("seasons") or {}).get(sn, []))
+                        if off_eps and off_eps.issubset(have_eps) and not cmd.get("all_qualities"): continue
+                        missing_eps = sorted(list(off_eps - have_eps)) if (off_eps and have_eps) else cmd.get("episodes")
+                    else:
+                        missing_eps = cmd.get("episodes")
+
+                    job_dict.update({"season_tag": f"S{sn:02d}", "ep_tag": "", "res_tag": ""})
+                    tctx = {"title": q, "public_title": pop, "year": ty, "media_type": mtype, "season": sn, "episodes": missing_eps, "quality_pref": cmd.get("quality_pref"), "language_pref": cmd.get("language_pref"), "audio_pref": cmd.get("audio_pref"), "show_qualities_only": bool(cmd.get("show_qualities_only")), "all_qualities": True}
+                    excl, forced = set(cmd.get("exclude_bots") or []), (cmd.get("bot_entity") or "").lstrip("@").strip() or None
+                    for att in range(max(1, len(get_configured_search_bots()) + (1 if forced else 0))):
+                        if SKIP_CURRENT_TITLE or ps.get("skip"): break
+                        bu = forced if (att == 0 and forced) else select_eligible_search_bot(mtype, exclude_bots=excl)
+                        if not bu: break
+                        excl.add(bu.lower()); sources_used.append(f"@{bu}")
+                        PINNED_ENTITIES["last_bot"], PINNED_ENTITIES["tried_bots"] = bu, list(excl)
+                        if cmd.get("manual"):
+                            await cl.send_message("me", f"🔎 <b>[{peer_name}] Searching @{bu}:</b> <code>{pop}{f' S{sn:02d}' if mtype=='series' else ''}{f' ({ty})' if ty else ''}</code>...", parse_mode="HTML")
+                        out = await run_autonomous_bot_session(bu, tctx, initial_msg=None, send_search=(send_init if (si == 0 and att == 0) else True), tg_client=cl, peer_name=peer_name)
+                        st = out.get("status")
+                        if st == "QUALITIES_SHOWN" or st in ("BLOCKED", "CANCELED"): break
+                        if out.get("verified", 0) > 0:
+                            total_v += out["verified"]; record_bot_outcome(bu, mtype, success=True)
+                            if mtype == "series" and (oe := set((cat.get("seasons") or {}).get(sn, []))):
+                                he = set(get_indexed_seasons_and_eps(clean_t).get(sn, []))
+                                if oe.issubset(he): break
+                                tctx["episodes"] = sorted(list(oe - he))
+                            else: break
+                        else: record_bot_outcome(bu, mtype, success=False)
+                        await asyncio.sleep(1.5)
+
+                outcome_note = f"[{peer_name}] Finished {pop} ({mtype}, seasons={req_seasons}): {total_v} verified via {', '.join(dict.fromkeys(sources_used))}"
+                WORKING_MEMORY.append({"role": "system_event", "text": outcome_note})
+                if total_v > 0:
+                    await cl.send_message("me", f"🏁 <b>[{peer_name}] Finished:</b> <code>{pop}</code> ({total_v} verified) | 📋 <b>Queue:</b> <code>{len(TITLE_QUEUE)}</code>", parse_mode="HTML")
+                elif cmd.get("manual") and not ACTIVE_QUALITY_OFFER:
+                    await cl.send_message("me", f"⚠️ <b>[{peer_name}] Not Found:</b> <code>{pop}</code> (Checked: <code>{', '.join(dict.fromkeys(sources_used))}</code>)", parse_mode="HTML")
+            except Exception as e:
+                print(f"⚠️ [{peer_name}] Queue error: {redact_secrets(e)}"); await asyncio.sleep(2.0)
+            finally:
+                if claim_key: release_peer_job(claim_key, peer_name)
+    finally:
+        ps["busy"] = False; ps["active_job"] = None
+        update_peer_heartbeat(peer_name, ps.get("user_id", 0), ps.get("username", ""), "Idle")
+        if peer_name == WORKER_ID: ACTIVE_JOB = None
+        CURRENT_PIPELINE_ACTIVE = any(p.get("busy") for p in USERBOT_PEERS.values())
+
+CRAWLER_MODES = ["movie", "anime", "animation", "bollywood", "korean", "turkish", "horror", "action", "scifi", "crime", "tv"]
+
+async def auto_discovery_crawler_worker():
+    await asyncio.sleep(12.0)
+    while True:
+        try:
+            if not AUTO_DISCOVERY_ENABLED or CURRENT_PIPELINE_ACTIVE or len(TITLE_QUEUE) > 0: await asyncio.sleep(6.0); continue
+            yr, pg, kd = get_crawler_progress()
+            items = await tmdb_discover_or_trending(media_type="tv" if kd in ("tv", "anime") else "movie", year=yr, genre=kd if kd in GENRE_NAME_TO_ID else None, limit=8)
+            queued = False
+            for it in items:
+                tn = it.get("title") or ""; ct = normalize_title_key(tn)
+                if ct == "unknown" or is_title_crawled_recently(ct, 12): continue
+                if is_already_in_any_channel(ct, "MOVIE", "ANY") or bool(get_indexed_seasons_and_eps(ct)):
+                    mark_title_crawled(ct, it.get("year")); continue
+                mark_title_crawled(ct, it.get("year"))
+                if len(get_existing_resolutions(ct, "MOVIE")) >= 4: continue
+                TITLE_QUEUE.append(({"raw": tn, "title": tn, "year": it.get("year"), "media_type": it.get("media_type")}, True))
+                trigger_all_queue_workers(); queued = True; break
+            if not queued:
+                ni = (CRAWLER_MODES.index(kd) + 1) % len(CRAWLER_MODES) if kd in CRAWLER_MODES else 0
+                save_crawler_progress(yr if ni else (yr - 1 if yr > 1995 else current_utc_year()), pg, CRAWLER_MODES[ni])
+            await asyncio.sleep(8.0)
+        except Exception: await asyncio.sleep(12.0)
+
+async def peer_heartbeat_worker():
+    while True:
+        try:
+            for pname, ps in USERBOT_PEERS.items():
+                task_lbl = (ps.get("active_job") or {}).get("clean_title") or "Idle"
+                update_peer_heartbeat(pname, ps.get("user_id", 0), ps.get("username", ""), task_lbl, "ONLINE")
+        except Exception: pass
+        await asyncio.sleep(30.0)
+
+async def scheduled_jobs_worker():
+    await asyncio.sleep(20.0)
+    while True:
+        try:
+            now = time.time(); conn = sqlite3.connect("storage_index.db")
+            for jid, prompt, mins, lr in conn.execute("SELECT job_id, task_prompt, interval_minutes, COALESCE(last_run, 0) FROM scheduled_jobs WHERE active=1").fetchall():
+                if now - float(lr or 0) >= max(5, int(mins)) * 60:
+                    conn.execute("UPDATE scheduled_jobs SET last_run=? WHERE job_id=?", (now, jid)); conn.commit()
+                    asyncio.create_task(run_autonomous_ai_agent(prompt, None))
+            conn.close()
+        except Exception as e: print(f"⚠️ Scheduler error: {redact_secrets(e)}")
+        await asyncio.sleep(60.0)
+
+# ============================================================================
+# 11. NATIVE MULTI-TURN GEMINI TOOL-CALLING BRAIN & MULTI-ACCOUNT COMMANDS
+# ============================================================================
+def set_scan_stop(flag: bool):
+    global SCAN_STOP; SCAN_STOP = bool(flag)
+
+def _pick_admin_bot_token() -> str:
+    return STORE_BOT_TOKEN or WEBSITE_BOT_TOKEN or (BOT_POOL[0]["token"] if BOT_POOL else "")
+
+def ai_search_storage(query: str, channel_filter: str = "", limit: int = 15) -> str:
     ch_map = load_all_channels_from_db(); id_to_name = {cid: name.upper() for name, cid in ch_map.items()}
     for r in get_all_registered_storage_channels(include_disabled=True): id_to_name.setdefault(int(r[0]), (r[1] or str(r[0])).upper())
     target_cid = next((cid for cname, cid in ch_map.items() if channel_filter and (channel_filter.lower() in cname.lower() or channel_filter == str(cid))), None)
@@ -4392,7 +4535,7 @@ async def dispatch_native_tool(name: str, args: dict, raw_req: str) -> str:
             res = await refill_series_advanced(target_title=t_title, target_seasons=t_seasons, buttons_only=b_only, scan_first=True, clean_dups_first=clean_d)
             WORKING_MEMORY.append({"role": "system_event", "text": f"refill_series COMPLETED: {re.sub(r'<[^>]+>', '', res['summary'])}"})
             await client.send_message("me", res["summary"], parse_mode="HTML")
-
+            await client.send_message("me", res["summary"], parse_mode="HTML")
         asyncio.create_task(_bg_refill())
         return f"Started zero-duplicate refill for {t_title or 'ALL series'} (seasons={t_seasons or 'ALL'}, buttons_only={b_only})."
     if name == "check_latest_releases":
