@@ -228,6 +228,7 @@ def normalize_title_key(title: str) -> str:
     s = re.sub(r"\b\d{1,2}\s*Seasons?\b.*$", "", s, flags=re.I).strip()
     cut_m = re.search(r"^(.{2,}?)\s+\b(?:19[5-9]\d|20[0-3]\d|S\d{1,2}E\d{1,3}|S\d{1,2}M\d{1,2}|M0*\d+|S\d{1,2}|Season\s*\d+|E\d{1,3}|EP\.?\s*\d+|144p|240p|360p|480p|540p|576p|720p|1080p|1440p|2160p|4K|8K|BluRay|WEB-?DL|WEBRip|HDRip|DVDRip|CAMRip|HDTS|Series)\b", s, flags=re.I)
     if cut_m and not re.fullmatch(r"\d{4}", cut_m.group(1).strip()): s = cut_m.group(1)
+    s = re.sub(r"^(.{2,}?)\s+0\d{1,2}\b.*$", r"\1", s).strip()
     out_s = re.sub(r"[^a-zA-Z0-9\u1200-\u137F]+", " ", JUNK_TOKENS_RE.sub("", s)).strip().lower()
     for rom, num in ROMAN_MAP.items():
         if out_s.endswith(rom) or f"{rom} " in out_s: out_s = out_s.replace(rom, num)
@@ -317,6 +318,35 @@ def format_variant_key_human(variant_key: str, res_tag: str = "") -> str:
     if not tokens: return (res_tag or "Standard").upper()
     return " ".join("4K 2160p" if t == "2160P" else (t.lower() if re.fullmatch(r"\d{3,4}P|X264|X265", t) else ("WEB-DL" if t == "WEBDL" else ("BluRay" if t == "BLURAY" else ("Multi-Audio" if t == "MULTI" else ("Dual-Audio" if t == "DUAL" else ("10-Bit" if t == "10BIT" else t.title())))))) for t in tokens)
 
+def detect_loose_episode_num(text: str, allow_unpadded: bool = False):
+    t = str(text or "").strip()
+    if not t or re.search(r"\b(?:pdf|epub|cbz|cbr|chapter\s*\d+|manga|novel|zip|rar)\b", t, re.I):
+        return None
+    m1 = re.search(r"(?:\b(?:ep\.?|episode)\s*0*(\d{1,4})\b|[\-–]\s*0*(\d{2,4})\b)", t, re.I)
+    if m1:
+        n = int(m1.group(1) or m1.group(2))
+        if 1 <= n <= 1500 and not (1950 <= n <= 2039):
+            return n
+    s_clean = re.sub(r"@\w+", " ", t)
+    s_clean = re.sub(r"[._\-·•|:\[\]\(\)]+", " ", s_clean)
+    s_clean = re.sub(r"\b(?:144p|240p|360p|480p|540p|576p|720p|1080p|1440p|2160p|4K|8K|BluRay|WEB-?DL|WEBRip|HDRip|DVDRip|MKV|MP4|AVI|DUAL|MULTI|HEVC|x264|x265|H\.?26[45]|ESub|MSub|Sub|Dub(?:bed)?|Gallery|10bit|8bit|AAC|FLAC)\b.*$", "", s_clean, flags=re.I)
+    s_clean = re.sub(r"\b\d+(?:\.\d+)?\s*[GMK]B\b", " ", s_clean, flags=re.I)
+    s_clean = re.sub(r"\s+", " ", s_clean).strip()
+    m2 = re.search(r"^.{2,}?\s+0(\d{1,2})$", s_clean)
+    if m2:
+        n = int(m2.group(1))
+        if 1 <= n <= 99: return n
+    has_vid_tag = bool(re.search(r"\b(?:480p|540p|720p|1080p|2160p|4K|MKV|MP4|AVI|DUAL|MULTI|HEVC|x264|x265)\b", t, re.I))
+    if allow_unpadded or has_vid_tag:
+        m3 = re.search(r"^.{2,}?\s+(\d{2,4})$", s_clean)
+        if m3:
+            n = int(m3.group(1))
+            if 10 <= n <= 1500 and not (1950 <= n <= 2039) and n not in (144, 240, 360, 480, 540, 576, 720, 1080, 1440, 2160):
+                return n
+    return None
+
+
+  
 def extract_season_ep_tag(text: str, default_season: str = "S01") -> str:
     t = text or ""
     if re.search(r"\bS\d{1,2}M\d{1,2}\b", t, re.I): return "MOVIE"
@@ -4047,7 +4077,7 @@ BACK_EXPLORE_RE = re.compile(r"(?:\bback\b|\breturn\b|\bqualit(?:y|ies)\b|\bseas
 
 ACTIVE_PAGE_RE = re.compile(r"^[·•\-«\[\(]\s*(\d{1,3})\s*[·•\-»\]\)]$")
 
-def find_next_page_button(msg):
+def find_next_page_button(msg, expected_page: int = None):
     if not msg or not getattr(msg, "buttons", None): return None
     # 1. Standard Next / » / ⏩ buttons
     for row in msg.buttons:
@@ -4066,8 +4096,10 @@ def find_next_page_button(msg):
                 cur_page = int(m_act.group(1))
             elif re.fullmatch(r"\d{1,3}", t):
                 num_btns[int(t)] = b
-    if cur_page is not None and (cur_page + 1) in num_btns:
-        return num_btns[cur_page + 1]
+    base_p = cur_page if cur_page is not None else expected_page
+    if base_p is not None and (base_p + 1) in num_btns:
+        return num_btns[base_p + 1]
+
     return None
 
 
@@ -4387,10 +4419,17 @@ def classify_button(btn, msg_text: str = "") -> dict:
     if SEND_ALL_RE.search(txt): info["kind"] = "download"; return info
     if ACTIVE_PAGE_RE.match(txt) or re.fullmatch(r"(?:\d{1,3}|\.{2,3}|…)", txt): info["kind"] = "page_num"; return info
     if re.fullmatch(r"all(?:\s+qualit\w*)?", low): info["kind"] = "quality_filter"; return info
+    if re.search(r"\b(?:pdf|epub|cbz|cbr|chapter\s*\d+|manga|novel|zip|rar)\b", low):
+        info["kind"] = "non_video"; return info
     if is_search_page: info["kind"] = "title"; info["quality"] = parse_quality_descriptor(txt); return info
     if not re.search(r"\bS\d{1,2}M\d{1,2}\b", txt, re.I):
         em = re.search(r"\b(?:S0*(\d{1,2})\s*)?(?:E|EP\.?|Episode\s*)0*(\d{1,3})\b", txt, re.I)
         if em: info["kind"], info["season_num"], info["ep_num"], info["quality"] = "episode", (int(em.group(1)) if em.group(1) else None), int(em.group(2)), parse_quality_descriptor(txt); return info
+    if not is_search_page:
+        lep = detect_loose_episode_num(txt, allow_unpadded=True)
+        if lep is not None:
+            info["kind"], info["ep_num"], info["quality"] = "episode", lep, parse_quality_descriptor(txt)
+            return info 
     if re.search(r"^(?:📺\s*)?(?:season\s*0*\d{1,2}|s0*\d{1,2}(?:\s*[·•\-]\s*\d+\s*eps?)?)\b", low) or ("season" in low and re.search(r"\b0*\d{1,2}\b", low) and "seasons" not in low and len(txt) <= 34):
         nm = re.search(r"(?:season\s*|s)0*(\d{1,2})", low)
         info["kind"], info["season_num"] = "season", (int(nm.group(1)) if nm else None); return info
@@ -4666,45 +4705,37 @@ async def on_media_arrival(event):
         IN_FLIGHT_UPLOADS.discard(flight_key)
         FILE_COMPLETED_EVENT.set()
 
-async def download_from_grid(initial_msg, query: str, season_num: int, active_res: str, target_eps: set = None, target_year: int = None, bot_entity: str = None, q_pref: str = None, l_pref: str = None, a_pref: str = None) -> int:
-    """
-    Upgraded Episode & File Grid Operator:
-    - Uses 'Send All (N)' button automatically when downloading a full season (e.g. FiLE Ai).
-    - Deduplicates by clean (ep_tag, quality_bucket) so Hislordship Movies doesn't download 8 copies of S05E01!
-    - Always re-fetches exact menu message `mid` before & after clicking 'Next »' / 'Next ⏩' (up to 60 pages).
-    """
+async def _walk_single_grid_pages(initial_msg, query: str, season_num: int, active_res: str, target_eps: set = None, target_year: int = None, bot_entity: str = None, q_pref: str = None, l_pref: str = None, a_pref: str = None) -> int:
     bot_entity = bot_entity or SOURCE_BOT
     if ACTIVE_JOB is not None:
         ACTIVE_JOB["season_tag"], ACTIVE_JOB["res_tag"] = f"S{season_num:02d}", (active_res or "")
     mid, cur, page, verified, rem = initial_msg.id, initial_msg, 1, 0, (set(target_eps) if target_eps else None)
     clean_title = (ACTIVE_JOB or {}).get("clean_title", query)
 
-
     seen_page_sigs = set()
-    while not SKIP_CURRENT_TITLE and cur and page <= 60:
+    while not SKIP_CURRENT_TITLE and cur and page <= 100:
         insp = inspect_bot_message(cur)
         if insp["state"] == "CAPTCHA_BLOCKED":
             await client.send_message("me", f"🛑 <b>CAPTCHA/Verification on @{bot_entity}</b> — paused.", parse_mode="HTML")
             break
 
-        bmap, order = {}, []
-        has_labelled_res_for_ep = set()
+        skip_kinds = ("next_page", "prev_page", "back", "close", "join_channel", "captcha_or_verify", "page_num", "quality_filter", "quality", "non_video")
+        bmap, order, has_labelled_res_for_ep = {}, [], set()
         for it in insp["buttons"]:
-            if it["kind"] in ("next_page", "prev_page", "back", "close", "join_channel", "captcha_or_verify", "page_num", "quality_filter", "quality"):
+            if it["kind"] in skip_kinds:
                 continue
-            low_t = (it["text"] or "").lower()
-            if any(skip in low_t for skip in ("send all", "seasons", "watch show", "back", "close")):
+            if any(skip in (it["text"] or "").lower() for skip in ("send all", "seasons", "watch show", "back", "close")):
                 continue
             if it.get("ep_num") is not None and extract_resolution_tag(it["text"], ""):
                 has_labelled_res_for_ep.add(it["ep_num"])
 
         for it in insp["buttons"]:
-            if it["kind"] in ("next_page", "prev_page", "back", "close", "join_channel", "captcha_or_verify", "page_num", "quality_filter", "quality"):
+            if it["kind"] in skip_kinds:
                 continue
             txt, low_t, en = it["text"], (it["text"] or "").lower(), it.get("ep_num")
             if any(skip in low_t for skip in ("send all", "seasons", "watch show", "back", "close")):
                 continue
-            if target_year and (yrs := [int(y) for y in re.findall(r"\b(19[5-9]\d|20[0-3]\d)\b", txt)]) and target_year not in yrs:
+            if target_year and en is None and (yrs := [int(y) for y in re.findall(r"\b(19[5-9]\d|20[0-3]\d)\b", txt)]) and target_year not in yrs:
                 continue
             if en is not None:
                 if rem is not None and en not in rem:
@@ -4716,7 +4747,6 @@ async def download_from_grid(initial_msg, query: str, season_num: int, active_re
                 if rem is not None:
                     continue
                 ep = "MOVIE"
-
             br = extract_resolution_tag(txt, active_res or "") or "STD"
             bt = extract_audio_tier(txt)
             b_key, _, _ = canonical_quality_bucket(extract_movie_variant_key(txt, br, bt), br)
@@ -4734,39 +4764,41 @@ async def download_from_grid(initial_msg, query: str, season_num: int, active_re
             if all(x[0] == "MOVIE" for x in order):
                 order = order[:1]
 
-        if rem is None:
-            send_all_btn = next((it["btn"] for it in insp["buttons"] if SEND_ALL_RE.search(it["text"] or "")), None)
-            if send_all_btn:
-                ts0 = time.time(); await smart_click_button(send_all_btn, bot_entity)
-                verified += await wait_for_media_burst(ts0, initial_wait=24.0, quiet_gap=11.0, max_total=240.0)
-                order = []
-
-      
+        missing_order = []
         for ep, br, vk, en in order:
-            if SKIP_CURRENT_TITLE:
-                break
-            _, btn, bt = bmap[(ep, br, vk, en)]
             if await exists_live_in_storage(clean_title, ep, vk):
                 if rem is not None and en in rem:
                     rem.discard(en)
                 verified += 1
-                continue
-            if ACTIVE_JOB is not None:
-                ACTIVE_JOB["ep_tag"], ACTIVE_JOB["res_tag"] = ep, br
-            FILE_COMPLETED_EVENT.clear()
-            pts = LAST_DELIVERED_MEDIA.get("ts", 0)
-            cr = await smart_click_button(btn, bot_entity)
-            if cr.get("external_url"):
-                return verified
-            try:
-                await asyncio.wait_for(FILE_COMPLETED_EVENT.wait(), timeout=55)
-                if LAST_DELIVERED_MEDIA.get("ts", 0) > pts and LAST_DELIVERED_MEDIA.get("verified"):
-                    verified += 1
-                    if rem is not None and en in rem:
-                        rem.discard(en)
-            except asyncio.TimeoutError:
-                pass
-            await asyncio.sleep(1.5)
+            else:
+                missing_order.append((ep, br, vk, en))
+
+        send_all_btn = next((it["btn"] for it in insp["buttons"] if SEND_ALL_RE.search(it["text"] or "")), None) if (rem is None and len(missing_order) >= 2) else None
+        if send_all_btn:
+            ts0 = time.time()
+            await smart_click_button(send_all_btn, bot_entity)
+            verified += await wait_for_media_burst(ts0, initial_wait=24.0, quiet_gap=11.0, max_total=240.0)
+        else:
+            for ep, br, vk, en in missing_order:
+                if SKIP_CURRENT_TITLE:
+                    break
+                _, btn, bt = bmap[(ep, br, vk, en)]
+                if ACTIVE_JOB is not None:
+                    ACTIVE_JOB["ep_tag"], ACTIVE_JOB["res_tag"] = ep, br
+                FILE_COMPLETED_EVENT.clear()
+                pts = LAST_DELIVERED_MEDIA.get("ts", 0)
+                cr = await smart_click_button(btn, bot_entity)
+                if cr.get("external_url"):
+                    return verified
+                try:
+                    await asyncio.wait_for(FILE_COMPLETED_EVENT.wait(), timeout=55)
+                    if LAST_DELIVERED_MEDIA.get("ts", 0) > pts and LAST_DELIVERED_MEDIA.get("verified"):
+                        verified += 1
+                        if rem is not None and en in rem:
+                            rem.discard(en)
+                except asyncio.TimeoutError:
+                    pass
+                await asyncio.sleep(1.5)
 
         if rem is not None and len(rem) == 0:
             break
@@ -4780,12 +4812,11 @@ async def download_from_grid(initial_msg, query: str, season_num: int, active_re
         cur_insp = inspect_bot_message(cur)
         seen_page_sigs.add(cur_insp["sig"])
         nxt_list = cur_insp["by_kind"].get("next_page", [])
-        nxt_btn = nxt_list[0]["btn"] if nxt_list else find_next_page_button(cur)
+        nxt_btn = nxt_list[0]["btn"] if nxt_list else find_next_page_button(cur, expected_page=page)
         if not nxt_btn:
             break
 
-        osig = cur_insp["sig"]
-        advanced = False
+        osig, advanced = cur_insp["sig"], False
         for _retry in range(2):
             await smart_click_button(nxt_btn, bot_entity)
             for _w in range(14):
@@ -4814,6 +4845,48 @@ async def download_from_grid(initial_msg, query: str, season_num: int, active_re
             break
         page += 1
     return verified
+
+
+async def download_from_grid(initial_msg, query: str, season_num: int, active_res: str, target_eps: set = None, target_year: int = None, bot_entity: str = None, q_pref: str = None, l_pref: str = None, a_pref: str = None) -> int:
+    """Walks ALL resolution filter tabs (480p -> 540p -> 720p -> 1080p) AND all pages (1..100)."""
+    bot_entity = bot_entity or SOURCE_BOT
+    insp0 = inspect_bot_message(initial_msg)
+    res_tabs = [it for it in insp0["by_kind"].get("quality", []) if extract_resolution_tag(it["text"], "")]
+
+    if len(res_tabs) >= 2 and insp0["by_kind"].get("episode"):
+        if q_pref:
+            res_tabs = [max(res_tabs, key=lambda t: score_quality_for_preferences(t.get("quality"), t["text"], q_pref, l_pref, a_pref))]
+        total_v, cur_msg = 0, initial_msg
+        for tab in res_tabs:
+            if SKIP_CURRENT_TITLE:
+                break
+            tab_res = extract_resolution_tag(tab["text"], "")
+            try:
+                fresh = await client.get_messages(bot_entity, ids=cur_msg.id) or cur_msg
+                tbtn = next((b for r in (fresh.buttons or []) for b in r if (b.text or "").strip().lower() == tab["text"].strip().lower()), None)
+                if tbtn:
+                    osig = inspect_bot_message(fresh)["sig"]
+                    await smart_click_button(tbtn, bot_entity)
+                    for _ in range(10):
+                        await asyncio.sleep(0.5)
+                        try:
+                            ed = await client.get_messages(bot_entity, ids=fresh.id)
+                        except Exception:
+                            ed = None
+                        if ed and ed.buttons and inspect_bot_message(ed)["sig"] != osig:
+                            cur_msg = ed
+                            break
+                        nw = await find_latest_bot_message(bot_entity, min_msg_id=fresh.id)
+                        if nw and nw.buttons and inspect_bot_message(nw)["sig"] != osig:
+                            cur_msg = nw
+                            break
+            except Exception:
+                pass
+            total_v += await _walk_single_grid_pages(cur_msg, query, season_num, tab_res or active_res, target_eps, target_year, bot_entity, q_pref, l_pref, a_pref)
+        return total_v
+
+    return await _walk_single_grid_pages(initial_msg, query, season_num, active_res, target_eps, target_year, bot_entity, q_pref, l_pref, a_pref)
+
 
 async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_msg=None, send_search: bool = True) -> dict:
     global ACTIVE_QUALITY_OFFER
