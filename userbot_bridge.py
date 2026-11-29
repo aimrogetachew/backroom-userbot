@@ -4383,7 +4383,7 @@ def inspect_bot_message(msg) -> dict:
     elif by_kind.get("join_channel") or "must join" in low: st = "JOIN_GATE"
     elif any(w in low for w in ["no results", "not found", "couldn't find", "no matching", "0 results", "no files found"]): st = "NO_RESULT"
     elif by_kind.get("season") and not by_kind.get("episode"): st = "SEASON_MENU"
-    elif by_kind.get("quality") and not by_kind.get("episode") and len(by_kind.get("quality", []))
+    elif by_kind.get("quality") and not by_kind.get("episode") and len(by_kind.get("quality", [])) >= max(1, len(by_kind.get("title", []))): st = "QUALITY_MENU"
     elif by_kind.get("language") and not by_kind.get("title"): st = "LANGUAGE_MENU"
     elif by_kind.get("title") and not by_kind.get("episode"): st = "TITLE_LIST"
     elif by_kind.get("episode") or by_kind.get("download"): st = "EPISODE_OR_FILE_GRID"
