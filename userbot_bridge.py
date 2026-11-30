@@ -230,7 +230,7 @@ def clean_for_movie_lookup(raw_name: str) -> str:
 
 def normalize_title_key(title: str) -> str:
     s = AMHARIC_JUNK_RE.sub(" ", strip_emojis_and_diacritics(strip_uploader_and_junk(title)))
-        s = re.sub(r"\(\s*unknown\s*\)", " ", s, flags=re.I)
+    s = re.sub(r"\(\s*unknown\s*\)", " ", s, flags=re.I)
     s = re.sub(r"['’`]", "", s)
     s = re.sub(r"\s*&\s*", " and ", s)
     s = re.sub(r"[._\-·•|:]+", " ", s).strip()
@@ -4804,7 +4804,7 @@ async def on_media_arrival(event):
     job = ACTIVE_JOB or {}
     job_clean = job.get("clean_title", "")
     job_year = job.get("year")
-        sender_uname = (getattr(sender, "username", "") or "").lower()
+    sender_uname = (getattr(sender, "username", "") or "").lower()
     is_active_bot_ep = bool(
         job_clean
         and job.get("ep_tag", "").startswith("S")
