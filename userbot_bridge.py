@@ -465,7 +465,15 @@ def extract_season_ep_tag(text: str, default_season: str = "S01") -> str:
         return f"S{int(xm.group(1)):02d}E{int(xm.group(2)):02d}"
     sm = re.search(r"\b(?:S|Season\s*)0*(\d{1,2})\b", t, re.I)
     em = re.search(r"\b(?:E|EP\.?|Episode\s*)0*(\d{1,3})\b", t, re.I)
-    return f"{(f'S{int(sm.group(1)):02d}' if sm else default_season.upper())}E{int(em.group(1)):02d}" if em else "MOVIE"
+    if em:
+        return f"{(f'S{int(sm.group(1)):02d}' if sm else default_season.upper())}E{int(em.group(1)):02d}"
+    in_series_job = bool(ACTIVE_JOB and (ACTIVE_JOB.get("media_type") == "series" or ACTIVE_JOB.get("ep_tag", "").startswith("S")))
+    if in_series_job or re.search(r"(?:[\-–]\s*0*\d{2,4}\b|\b0\d{2}\b)", t):
+        lep = detect_loose_episode_num(t, allow_unpadded=in_series_job)
+        if lep is not None:
+            return f"{(f'S{int(sm.group(1)):02d}' if sm else default_season.upper())}E{lep:02d}"
+    return "MOVIE"
+
 
 def parse_smart_user_command(raw_text: str) -> dict:
     text = re.sub(r"^\.(?:search|get|ai|s|refill)\s+", "", (raw_text or "").strip(), flags=re.I).strip()
@@ -4449,7 +4457,13 @@ async def smart_click_button(btn, bot_entity: str = None) -> dict:
         if ru and "t.me/" not in ru.lower(): return {"ok": False, "switched_bot": None, "external_url": ru}
         return {"ok": True, "switched_bot": None, "external_url": None}
     except asyncio.TimeoutError: return {"ok": True, "switched_bot": None, "external_url": None}
-    except FloodWaitError as fw: await asyncio.sleep(min(fw.seconds + 2, 30)); return {"ok": False, "rate_limited": True}
+    except FloodWaitError as fw:
+        await asyncio.sleep(min(fw.seconds + 3, 95))
+        try:
+            await asyncio.wait_for(btn.click(), timeout=7.0)
+            return {"ok": True, "switched_bot": None, "external_url": None}
+        except Exception:
+            return {"ok": False, "rate_limited": True}
     except Exception as e:
         print(f"⚠️ smart_click_button error ({bot_entity}): {redact_secrets(e)}")
         return {"ok": False}
@@ -5185,7 +5199,7 @@ async def _walk_single_grid_pages(initial_msg, query: str, season_num: int, acti
     clean_title = (ACTIVE_JOB or {}).get("clean_title", query)
 
     seen_page_sigs = set()
-    while not SKIP_CURRENT_TITLE and cur and page <= 100:
+    while not SKIP_CURRENT_TITLE and cur and page <= 250:
         insp = inspect_bot_message(cur)
         if insp["state"] == "CAPTCHA_BLOCKED":
             await client.send_message("me", f"🛑 <b>CAPTCHA/Verification on @{bot_entity}</b> — paused.", parse_mode="HTML")
@@ -5253,7 +5267,7 @@ async def _walk_single_grid_pages(initial_msg, query: str, season_num: int, acti
         if send_all_btn:
             ts0 = time.time()
             await smart_click_button(send_all_btn, bot_entity)
-            verified += await wait_for_media_burst(ts0, initial_wait=24.0, quiet_gap=11.0, max_total=240.0)
+            verified += await wait_for_media_burst(ts0, initial_wait=30.0, quiet_gap=18.0, max_total=900.0)
         else:
             for ep, br, vk, en in missing_order:
                 if SKIP_CURRENT_TITLE:
@@ -5307,7 +5321,9 @@ async def _walk_single_grid_pages(initial_msg, query: str, season_num: int, acti
             break
 
         osig, advanced = cur_insp["sig"], False
-        for _retry in range(2):
+        for _retry in range(3):
+            if _retry > 0:
+                await asyncio.sleep(4.0)
             await smart_click_button(nxt_btn, bot_entity)
             for _w in range(14):
                 await asyncio.sleep(0.5)
@@ -5941,7 +5957,7 @@ async def process_queue():
                     else:
                         missing_eps = cmd.get("episodes")
 
-                    ACTIVE_JOB.update({"season_tag": f"S{sn:02d}", "ep_tag": "", "res_tag": ""})
+                    ACTIVE_JOB.update({"season_tag": f"S{sn:02d}", "ep_tag": "", "res_tag": "", "media_type": mtype})
                     remaining_for_session = [s for s in req_seasons if s not in done_seasons]
                     tctx = {
                         "title": q, "public_title": pop, "year": ty, "preferred_year": meta.get("year"),
@@ -5951,7 +5967,7 @@ async def process_queue():
                         "language_pref": cmd.get("language_pref"), "audio_pref": cmd.get("audio_pref"),
                         "show_qualities_only": bool(cmd.get("show_qualities_only")),
                         "all_qualities": not bool(cmd.get("quality_pref")),
-                        "max_transitions": 25
+                        "max_transitions": 60
                     }
                     excl, forced = set(cmd.get("exclude_bots") or []), (cmd.get("bot_entity") or "").lstrip("@").strip() or None
                     for att in range(max(1, len(get_configured_search_bots()) + (1 if forced else 0))):
@@ -5962,18 +5978,45 @@ async def process_queue():
                         PINNED_ENTITIES["last_bot"], PINNED_ENTITIES["tried_bots"] = bu, list(excl)
                         if cmd.get("manual"):
                             await client.send_message("me", f"🔎 <b>Searching @{bu}:</b> <code>{pop}{f' S{sn:02d}' if mtype=='series' else ''}{f' ({ty})' if ty else ''}</code>...", parse_mode="HTML")
-                        out = await run_autonomous_bot_session(bu, tctx, initial_msg=None, send_search=(send_init if (si == 0 and att == 0) else True))
-                        st = out.get("status")
-                        done_seasons.update(out.get("completed_seasons") or [])
-                        if st == "QUALITIES_SHOWN" or st in ("BLOCKED", "CANCELED"): break
-                        if out.get("verified", 0) > 0:
-                            total_v += out["verified"]; record_bot_outcome(bu, mtype, success=True)
-                            if mtype == "series" and (oe := set((cat.get("seasons") or {}).get(sn, []))):
-                                he = set(get_indexed_seasons_and_eps(clean_t).get(sn, []))
-                                if oe.issubset(he): break
-                                tctx["episodes"] = sorted(list(oe - he))
-                            else: break
-                        else: record_bot_outcome(bu, mtype, success=False)
+
+                        season_finished_here = False
+                        for _resume in range(4):
+                            if SKIP_CURRENT_TITLE: break
+                            prev_have = set(get_indexed_seasons_and_eps(clean_t).get(sn, [])) if mtype == "series" else set()
+                            out = await run_autonomous_bot_session(
+                                bu, tctx, initial_msg=None,
+                                send_search=(send_init if (si == 0 and att == 0 and _resume == 0) else True)
+                            )
+                            st = out.get("status")
+                            if st == "QUALITIES_SHOWN" or st in ("BLOCKED", "CANCELED"):
+                                season_finished_here = True
+                                break
+                            if out.get("verified", 0) > 0:
+                                total_v += out["verified"]; record_bot_outcome(bu, mtype, success=True)
+                                if mtype == "series":
+                                    oe = set((cat.get("seasons") or {}).get(sn, []))
+                                    he = set(get_indexed_seasons_and_eps(clean_t).get(sn, []))
+                                    if oe and oe.issubset(he):
+                                        done_seasons.update(out.get("completed_seasons") or [sn])
+                                        season_finished_here = True
+                                        break
+                                    if oe and len(he) > len(prev_have):
+                                        tctx["episodes"] = sorted(list(oe - he))
+                                        await asyncio.sleep(3.0)
+                                        continue
+                                    if not oe:
+                                        done_seasons.update(out.get("completed_seasons") or [sn])
+                                        season_finished_here = True
+                                    break
+                                else:
+                                    season_finished_here = True
+                                    break
+                            else:
+                                if _resume == 0:
+                                    record_bot_outcome(bu, mtype, success=False)
+                                break
+                        if season_finished_here:
+                            break
                         await asyncio.sleep(1.5)
 
 
