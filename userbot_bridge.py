@@ -3230,6 +3230,24 @@ def _chcrawl_save_state(
     conn.close()
 
 
+def _chcrawl_btn_url(btn) -> str:
+    """Extracts URL across both Telethon <1.45 (btn.url) and Telethon 1.45+ / Layer 229 (btn.type.url)."""
+    url = getattr(btn, "url", None)
+    if url:
+        return str(url)
+    btype = getattr(btn, "type", None)
+    if btype:
+        url = getattr(btype, "url", None)
+        if url:
+            return str(url)
+    inner = getattr(btn, "button", None)
+    if inner:
+        url = getattr(inner, "url", None) or getattr(getattr(inner, "type", None), "url", None)
+        if url:
+            return str(url)
+    return ""
+
+
 def _chcrawl_parse_tg_url(raw_url: str):
     if not raw_url:
         return None
@@ -3276,22 +3294,17 @@ def _chcrawl_parse_tg_url(raw_url: str):
     return None
 
 
-def _chcrawl_debug_msg(m) -> str:
-    if not m:
-        return "msg=None"
-    rm = getattr(m, "reply_markup", None)
-    rm_name = type(rm).__name__ if rm else "None"
-    samples, total_b = [], 0
-    if rm and getattr(rm, "rows", None):
-        for r in rm.rows:
-            for b in getattr(r, "buttons", []):
-                total_b += 1
-                if len(samples) < 2:
-                    samples.append(
-                        f"{type(b).__name__}({(getattr(b, 'text', '') or '')[:14]}->{str(getattr(b, 'url', None))[:38]})"
-                    )
-    ents = len(getattr(m, "entities", None) or [])
-    return f"id={m.id},rm={rm_name},btns={total_b},ents={ents},s={';'.join(samples)}"
+def _chcrawl_title_matches(entry_title: str, filt: str) -> bool:
+    if not filt or filt == "unknown":
+        return True
+    nt = normalize_title_key(entry_title)
+    if not nt or nt == "unknown":
+        return False
+    if nt == filt:
+        return True
+    if len(filt) <= 3:
+        return filt in nt.split()
+    return filt in nt or nt in filt
 
 
 def _chcrawl_extract_buttons(msg) -> list:
@@ -3321,13 +3334,13 @@ def _chcrawl_extract_buttons(msg) -> list:
     if rm and getattr(rm, "rows", None):
         for row in rm.rows:
             for btn in getattr(row, "buttons", []):
-                url = getattr(btn, "url", None)
+                url = _chcrawl_btn_url(btn)
                 if url:
                     _add_candidate(getattr(btn, "text", "") or "", url)
     elif getattr(msg, "buttons", None):
         for row in msg.buttons:
             for btn in row:
-                url = getattr(btn, "url", None)
+                url = _chcrawl_btn_url(btn)
                 if url:
                     _add_candidate(getattr(btn, "text", "") or "", url)
 
@@ -3383,9 +3396,8 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
     items = []
     filt = normalize_title_key(title_filter) if title_filter else ""
     errors = []
-    stats = []
 
-    # 1. Fast A-Z jump via actual pinned post in TV_Series_Index
+    # 1. Fast A-Z jump via pinned post in TV_Series_Index
     if filt and filt != "unknown" and source_kind in ("all", "series"):
         first_ch = filt[0].upper()
         letter = first_ch if first_ch.isalpha() else "0-9"
@@ -3415,7 +3427,6 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
                         cand_msgs.append(m)
                         seen_mids.add(m.id)
 
-                jumped = False
                 for pm in cand_msgs:
                     rm = getattr(pm, "reply_markup", None)
                     if not rm or not getattr(rm, "rows", None):
@@ -3424,35 +3435,27 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
                         for btn in getattr(row, "buttons", []):
                             btxt = unicodedata.normalize("NFKC", getattr(btn, "text", "") or "")
                             btxt = re.sub(r"[^A-Za-z0-9-]+", "", btxt).strip().upper()
-                            burl = getattr(btn, "url", None) or ""
+                            burl = _chcrawl_btn_url(btn)
                             if btxt == letter and burl:
                                 p = _chcrawl_parse_tg_url(burl)
                                 if p and p["kind"] == "public" and p["msg_id"]:
-                                    jumped = True
                                     home_ent = await _chcrawl_resolve_source(p["username"])
                                     if not home_ent:
                                         errors.append(f"{p['username']}: jump target not found")
                                         continue
-                                    id_list = list(range(max(1, p["msg_id"] - 2), p["msg_id"] + 15))
+                                    id_list = list(range(max(1, p["msg_id"] - 2), p["msg_id"] + 25))
                                     msgs = await client.get_messages(home_ent, ids=id_list)
-                                    found_btns = 0
                                     for m in (msgs or []):
                                         if not m:
                                             continue
-                                        entries = _chcrawl_extract_buttons(m)
-                                        found_btns += len(entries)
-                                        for entry in entries:
-                                            nt = normalize_title_key(entry["title"])
-                                            if entry["url"] not in seen_urls and (filt in nt or nt in filt):
+                                        for entry in _chcrawl_extract_buttons(m):
+                                            if entry["url"] not in seen_urls and _chcrawl_title_matches(entry["title"], filt):
                                                 seen_urls.add(entry["url"])
                                                 entry["source_kind"] = "series"
                                                 items.append(entry)
-                                    stats.append(f"Jump {letter}->{p['username']}/{p['msg_id']}: {found_btns} links")
                 if items:
+                    items.sort(key=lambda e: (normalize_title_key(e["title"]) != filt, len(e["title"])))
                     return items
-                if not jumped:
-                    p_dbg = _chcrawl_debug_msg(cand_msgs[0]) if cand_msgs else "no_msgs"
-                    stats.append(f"{idx_ch}: no '{letter}' ({p_dbg})")
             except Exception as e:
                 errors.append(f"{idx_ch}: {e}")
 
@@ -3463,40 +3466,30 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
             if not ch_ent:
                 errors.append(f"{ch_uname}: channel not found/joined")
                 continue
-            msg_cnt, btn_cnt, sample_dbg = 0, 0, ""
             async for msg in client.iter_messages(ch_ent, reverse=True):
                 if CHCRAWL_STOP:
                     return items
-                msg_cnt += 1
-                if msg.id == 74 or (not sample_dbg and getattr(msg, "reply_markup", None)):
-                    sample_dbg = _chcrawl_debug_msg(msg)
-                entries = _chcrawl_extract_buttons(msg)
-                btn_cnt += len(entries)
-                for entry in entries:
+                for entry in _chcrawl_extract_buttons(msg):
                     if entry["url"] in seen_urls:
                         continue
                     seen_urls.add(entry["url"])
-                    if filt and filt != "unknown":
-                        nt = normalize_title_key(entry["title"])
-                        if filt not in nt and nt not in filt:
-                            continue
+                    if filt and filt != "unknown" and not _chcrawl_title_matches(entry["title"], filt):
+                        continue
                     entry["source_kind"] = skind
                     items.append(entry)
-            if not sample_dbg:
-                m74 = await client.get_messages(ch_ent, ids=74)
-                sample_dbg = _chcrawl_debug_msg(m74)
-            stats.append(f"{ch_uname}: {msg_cnt}m/{btn_cnt}l [{sample_dbg}]")
         except Exception as e:
             errors.append(f"{ch_uname}: {e}")
 
-    if not items:
-        diag = "\n".join(stats + errors) or "no sources scanned"
+    if items and filt:
+        items.sort(key=lambda e: (normalize_title_key(e["title"]) != filt, len(e["title"])))
+    if not items and errors:
         await client.send_message(
             "me",
-            f"🔎 <b>ChCrawl Debug (v3):</b>\n<code>{redact_secrets(diag)[:700]}</code>",
+            f"⚠️ <b>Channel Read Error:</b>\n<code>{redact_secrets(' | '.join(errors))[:400]}</code>",
             parse_mode="HTML",
         )
     return items
+
 
 
 
