@@ -131,7 +131,8 @@ GREEN_BRAND_ROW = [
     {"text": "Anime", "url": "https://t.me/thebackroomanime", "style": "success"},
     {"text": "Movies", "url": "https://t.me/thebackroommovies", "style": "success"}
 ]
-GREEN_BOT_API_MARKUP = {"inline_keyboard": [GREEN_BRAND_ROW]}
+WEBSITE_BRAND_ROW = [{"text": "🌐 WEBSITE 🌐", "url": (WEB_API_URL or "https://thebackroom.lol"), "style": "success"}]
+GREEN_BOT_API_MARKUP = {"inline_keyboard": [GREEN_BRAND_ROW, WEBSITE_BRAND_ROW]}
 RESOLUTION_RANK = {"144P": 1, "240P": 2, "360P": 3, "480P": 4, "540P": 5, "576P": 6, "720P": 7, "1080P": 8, "1440P": 9, "2160P": 10, "4K": 10, "8K": 11}
 INDIAN_LANG_CODES = {"hi", "te", "ta", "ml", "kn", "bn", "mr", "pa", "gu", "ur"}
 AD_PROMO_WORDS = ["adult channel", "click here for our", "18+", "🔞", "sponsor", "promo", "casino", "betting", "1xbet", "earn money", "free bonus", "vip group"]
@@ -457,22 +458,26 @@ def detect_loose_episode_num(text: str, allow_unpadded: bool = False):
 def extract_season_ep_tag(text: str, default_season: str = "S01") -> str:
     t = text or ""
     if re.search(r"\bS\d{1,2}M\d{1,2}\b", t, re.I): return "MOVIE"
-    se = re.search(r"\bS(?:eason)?\s*0*(\d{1,2})\s*[\.\-_ ]*\s*(?:E|EP\.?|Episode)\s*0*(\d{1,3})\b", t, re.I)
+    se = re.search(r"\bS(?:eason)?\s*0*(\d{1,2})\s*[\.\-_ ]*\s*(?:E|EP\.?|Episode)\s*0*(\d{1,4})\b", t, re.I)
     if se:
         return f"S{int(se.group(1)):02d}E{int(se.group(2)):02d}"
-    xm = re.search(r"\b0*(\d{1,2})x0*(\d{1,3})\b", t, re.I)
+    xm = re.search(r"\b0*(\d{1,2})x0*(\d{1,4})\b", t, re.I)
     if xm:
         return f"S{int(xm.group(1)):02d}E{int(xm.group(2)):02d}"
     sm = re.search(r"\b(?:S|Season\s*)0*(\d{1,2})\b", t, re.I)
-    em = re.search(r"\b(?:E|EP\.?|Episode\s*)0*(\d{1,3})\b", t, re.I)
+    em = re.search(r"\b(?:E|EP\.?|Episode\s*)0*(\d{1,4})\b", t, re.I)
     if em:
         return f"{(f'S{int(sm.group(1)):02d}' if sm else default_season.upper())}E{int(em.group(1)):02d}"
+    lead_m = re.match(r"^\s*0*(\d{1,4})\.\s+[A-Za-z]", t)
+    if lead_m and 1 <= int(lead_m.group(1)) <= 2500:
+        return f"{default_season.upper()}E{int(lead_m.group(1)):02d}"
     in_series_job = bool(ACTIVE_JOB and (ACTIVE_JOB.get("media_type") == "series" or ACTIVE_JOB.get("ep_tag", "").startswith("S")))
     if in_series_job or re.search(r"(?:[\-–]\s*0*\d{2,4}\b|\b0\d{2}\b)", t):
         lep = detect_loose_episode_num(t, allow_unpadded=in_series_job)
         if lep is not None:
             return f"{(f'S{int(sm.group(1)):02d}' if sm else default_season.upper())}E{lep:02d}"
     return "MOVIE"
+
 
 
 def parse_smart_user_command(raw_text: str) -> dict:
@@ -555,6 +560,27 @@ def init_storage_db():
     conn.execute("CREATE TABLE IF NOT EXISTS audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, user_request TEXT, action_type TEXT, risk_level TEXT, status TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
     conn.execute("CREATE TABLE IF NOT EXISTS scheduled_jobs (job_id TEXT PRIMARY KEY, task_prompt TEXT NOT NULL, interval_minutes INTEGER NOT NULL, last_run REAL DEFAULT 0, active INTEGER DEFAULT 1)")
     conn.execute("CREATE TABLE IF NOT EXISTS bot_banner_cache (bot_username TEXT PRIMARY KEY, file_id TEXT NOT NULL)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS series_episode_arcs (
+            slug_key TEXT NOT NULL,
+            season_code TEXT NOT NULL,
+            arc_idx INTEGER NOT NULL,
+            label TEXT NOT NULL,
+            start_ep INTEGER NOT NULL,
+            end_ep INTEGER NOT NULL,
+            is_filler INTEGER DEFAULT 0,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (slug_key, season_code, arc_idx)
+        )
+    """)
+    for col_sql in (
+        "ALTER TABLE delivery_cb_tokens ADD COLUMN start_ep INTEGER DEFAULT 0",
+        "ALTER TABLE delivery_cb_tokens ADD COLUMN end_ep INTEGER DEFAULT 0",
+    ):
+        try:
+            conn.execute(col_sql)
+        except Exception:
+            pass
 
     conn.execute("INSERT OR IGNORE INTO crawler_state (id, current_year, current_page, media_kind) VALUES (1, ?, 1, 'movie')", (now_yr,))
     for k, cid in DEFAULT_CHANNELS.items():
@@ -704,16 +730,25 @@ def assign_bot_for_series(slug_key: str) -> dict:
     conn.commit(); conn.close()
     return chosen
 
-def register_delivery_cb_token(slug_key: str, season_code: str, variant_key: str, display_label: str) -> str:
-    tok = hashlib.sha1(f"{slug_key}|{season_code.upper()}|{variant_key.upper()}".encode()).hexdigest()[:12]
+def register_delivery_cb_token(slug_key: str, season_code: str, variant_key: str, display_label: str, start_ep: int = 0, end_ep: int = 0) -> str:
+    tok = hashlib.sha1(f"{slug_key}|{season_code.upper()}|{variant_key.upper()}|{start_ep}|{end_ep}".encode()).hexdigest()[:12]
     conn = sqlite3.connect("storage_index.db")
-    conn.execute("INSERT OR REPLACE INTO delivery_cb_tokens VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)", (tok, slug_key, season_code.upper(), variant_key.upper(), display_label))
+    conn.execute(
+        "INSERT OR REPLACE INTO delivery_cb_tokens (token, slug_key, season_code, variant_key, display_label, start_ep, end_ep, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+        (tok, slug_key, season_code.upper(), variant_key.upper(), display_label, int(start_ep or 0), int(end_ep or 0))
+    )
     conn.commit(); conn.close(); return tok
 
 def lookup_delivery_cb_token(token: str):
     conn = sqlite3.connect("storage_index.db")
-    row = conn.execute("SELECT slug_key, season_code, variant_key, display_label FROM delivery_cb_tokens WHERE token=?", (token,)).fetchone()
+    row = conn.execute(
+        "SELECT slug_key, season_code, variant_key, display_label, COALESCE(start_ep,0), COALESCE(end_ep,0) "
+        "FROM delivery_cb_tokens WHERE token=?",
+        (token,)
+    ).fetchone()
     conn.close(); return row
+
 
 def schedule_bot_auto_delete(bot_username: str, chat_id: int, message_id: int, delay_seconds: int = None):
     if not bot_username or not chat_id or not message_id: return
@@ -943,7 +978,7 @@ def get_indexed_seasons_and_eps(clean_title: str) -> dict:
     conn.close()
     out = {}
     for (tag,) in rows:
-        m = re.match(r"^S(\d{2})E(\d{2,3})$", (tag or "").upper())
+        m = re.match(r"^S(\d{2})E(\d{2,4})$", (tag or "").upper())
         if m: out.setdefault(int(m.group(1)), set()).add(int(m.group(2)))
     return {k: sorted(list(v)) for k, v in sorted(out.items())}
 
@@ -961,27 +996,174 @@ def canonical_quality_bucket(variant_key: str, res_tag: str = "") -> tuple:
     return "STANDARD", "Standard", 999
 
 
-def get_season_messages_for_slug(slug_key: str, season_prefix: str, variant_filter: str = None) -> list:
+LONG_SEASON_EP_THRESHOLD = 35
+MAX_EPS_PER_ARC = 40
+ARCS_PER_PAGE = 8
+
+def episode_num_from_tag(ep_tag: str) -> int:
+    m = re.match(r"^S\d{2}E(\d{1,4})$", (ep_tag or "").upper().strip())
+    return int(m.group(1)) if m else 0
+
+def get_season_episode_numbers(slug_key: str, season_prefix: str) -> list:
+    conn = sqlite3.connect("storage_index.db")
+    rows = conn.execute(
+        "SELECT DISTINCT ep_tag FROM indexed_files_v4 "
+        "WHERE slug_key=? AND ep_tag LIKE ? AND message_id > 0",
+        (slug_key, f"{season_prefix.upper()}%")
+    ).fetchall()
+    conn.close()
+    return sorted({episode_num_from_tag(r[0]) for r in rows if episode_num_from_tag(r[0]) > 0})
+
+def _split_oversized_arcs(arcs: list, max_span: int = MAX_EPS_PER_ARC) -> list:
+    out = []
+    for a in arcs:
+        s, e = int(a["start_ep"]), int(a["end_ep"])
+        lbl = str(a["label"]).strip()
+        is_f = bool(a.get("is_filler"))
+        if is_f and not lbl.upper().startswith("FILLER:"):
+            lbl = f"FILLER: {lbl}"
+        if (e - s + 1) <= max_span:
+            out.append({"label": lbl, "start_ep": s, "end_ep": e, "is_filler": is_f})
+        else:
+            part, cur = 1, s
+            while cur <= e:
+                nxt = min(e, cur + max_span - 1)
+                out.append({"label": f"{lbl} (Pt {part})", "start_ep": cur, "end_ep": nxt, "is_filler": is_f})
+                cur = nxt + 1
+                part += 1
+    return out
+
+def _chunk_fallback_arcs(min_ep: int, max_ep: int, step: int = 25) -> list:
+    arcs, cur = [], min_ep
+    while cur <= max_ep:
+        end = min(max_ep, cur + step - 1)
+        arcs.append({"label": "Episodes", "start_ep": cur, "end_ep": end, "is_filler": False})
+        cur = end + 1
+    return arcs
+
+async def _fetch_jikan_filler_eps(title: str, max_pages: int = 12) -> set:
+    fillers = set()
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                f"https://api.jikan.moe/v4/anime?q={quote_plus(title)}&limit=1", timeout=8
+            ) as r:
+                if r.status != 200:
+                    return fillers
+                data = (await r.json()).get("data") or []
+                mal_id = data[0].get("mal_id") if data else None
+            if not mal_id:
+                return fillers
+            for page in range(1, max_pages + 1):
+                async with session.get(
+                    f"https://api.jikan.moe/v4/anime/{mal_id}/episodes?page={page}", timeout=8
+                ) as er:
+                    if er.status != 200:
+                        break
+                    jd = await er.json()
+                    for ep in (jd.get("data") or []):
+                        if (ep.get("filler") or ep.get("recap")) and str(ep.get("mal_id") or "").isdigit():
+                            fillers.add(int(ep["mal_id"]))
+                    if not (jd.get("pagination") or {}).get("has_next_page"):
+                        break
+                await asyncio.sleep(0.4)
+    except Exception:
+        pass
+    return fillers
+
+async def get_or_build_season_arcs(slug_key: str, season_code: str, title: str, available_eps: list, force_rebuild: bool = False) -> list:
+    sc = season_code.upper()
+    if not available_eps:
+        return []
+    min_ep, max_ep = available_eps[0], available_eps[-1]
+    avail_set = set(available_eps)
+
+    conn = sqlite3.connect("storage_index.db")
+    cached = [] if force_rebuild else conn.execute(
+        "SELECT arc_idx, label, start_ep, end_ep, is_filler FROM series_episode_arcs "
+        "WHERE slug_key=? AND season_code=? ORDER BY arc_idx ASC",
+        (slug_key, sc)
+    ).fetchall()
+    conn.close()
+
+    if cached and cached[-1][3] >= max_ep:
+        arcs = [
+            {"arc_idx": r[0], "label": r[1], "start_ep": r[2], "end_ep": r[3], "is_filler": bool(r[4])}
+            for r in cached
+        ]
+    else:
+        meta = await fetch_meta(title, force_type="series")
+        is_anime = detect_category(title, "", meta) == "anime"
+        raw_arcs = []
+
+        if is_anime and GEMINI_KEYS:
+            filler_eps = await _fetch_jikan_filler_eps(meta.get("public_title") or title)
+            filler_hint = sorted(list(filler_eps))[:180]
+            prompt = (
+                f'Break the anime "{meta.get("public_title") or title}" ({sc}, episodes {min_ep} to {max_ep}) '
+                f'into chronological story arcs and filler arcs with NO gaps and NO overlaps. '
+                f'Prefix pure filler arcs with "FILLER: ". Keep labels concise (max 28 chars). '
+                f'Known filler episode numbers: {filler_hint}. '
+                f'Return JSON array: [{{"label":"Arc Name","start_ep":1,"end_ep":20,"is_filler":false}}]'
+            )
+            ai_arcs = await ask_gemini_json(prompt, cache_key=None if force_rebuild else f"arcs:{slug_key}:{sc}:{max_ep}")
+            if isinstance(ai_arcs, list):
+                valid = [
+                    a for a in ai_arcs
+                    if isinstance(a, dict) and a.get("label")
+                    and str(a.get("start_ep", "")).isdigit()
+                    and str(a.get("end_ep", "")).isdigit()
+                    and int(a["start_ep"]) <= int(a["end_ep"])
+                ]
+                if valid:
+                    valid.sort(key=lambda x: int(x["start_ep"]))
+                    raw_arcs = _split_oversized_arcs(valid)
+                    if raw_arcs and raw_arcs[-1]["end_ep"] < max_ep:
+                        raw_arcs.extend(_chunk_fallback_arcs(raw_arcs[-1]["end_ep"] + 1, max_ep, step=25))
+
+        if not raw_arcs:
+            raw_arcs = _chunk_fallback_arcs(min_ep, max_ep, step=25)
+
+        conn = sqlite3.connect("storage_index.db")
+        conn.execute("DELETE FROM series_episode_arcs WHERE slug_key=? AND season_code=?", (slug_key, sc))
+        arcs = []
+        for idx, a in enumerate(raw_arcs, 1):
+            conn.execute(
+                "INSERT INTO series_episode_arcs (slug_key, season_code, arc_idx, label, start_ep, end_ep, is_filler) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (slug_key, sc, idx, a["label"], a["start_ep"], a["end_ep"], int(a["is_filler"]))
+            )
+            arcs.append({"arc_idx": idx, **a})
+        conn.commit()
+        conn.close()
+
+    return [a for a in arcs if any(ep in avail_set for ep in range(a["start_ep"], a["end_ep"] + 1))]
+
+def get_season_messages_for_slug(slug_key: str, season_prefix: str, variant_filter: str = None, start_ep: int = 0, end_ep: int = 0) -> list:
     conn = sqlite3.connect("storage_index.db")
     rows = conn.execute(
         "SELECT channel_id, message_id, ep_tag, upper(variant_key), upper(res_tag), audio_tier "
         "FROM indexed_files_v4 WHERE slug_key=? AND ep_tag LIKE ? AND message_id > 0 "
-        "ORDER BY ep_tag ASC, audio_tier DESC, id DESC",
+        "ORDER BY audio_tier DESC, id DESC",
         (slug_key, f"{season_prefix.upper()}%")
     ).fetchall()
     conn.close()
     vf = (variant_filter or "ALL").upper().strip()
     picked = {}
     for cid, mid, ep, vk, rt, _ in rows:
+        ep_n = episode_num_from_tag(ep)
+        if start_ep and end_ep and not (start_ep <= ep_n <= end_ep):
+            continue
         b_key, _, _ = canonical_quality_bucket(vk, rt)
         if vf != "ALL" and b_key != vf and vk != vf and rt != vf:
             continue
         dedup_k = ep if vf != "ALL" else f"{ep}:{b_key}"
         if dedup_k not in picked:
-            picked[dedup_k] = (cid, mid, ep, b_key, rt)
-    return list(picked.values())
+            picked[dedup_k] = (ep_n, cid, mid, ep, b_key, rt)
+    ordered = sorted(picked.values(), key=lambda x: (x[0], x[4]))
+    return [(x[1], x[2], x[3], x[4], x[5]) for x in ordered]
 
-def get_available_season_variants(slug_key: str, season_prefix: str) -> list:
+def get_available_season_variants(slug_key: str, season_prefix: str, start_ep: int = 0, end_ep: int = 0) -> list:
     conn = sqlite3.connect("storage_index.db")
     rows = conn.execute(
         "SELECT ep_tag, upper(variant_key), upper(res_tag) FROM indexed_files_v4 "
@@ -991,6 +1173,9 @@ def get_available_season_variants(slug_key: str, season_prefix: str) -> list:
     conn.close()
     buckets = {}
     for ep_tag, vk, rt in rows:
+        ep_n = episode_num_from_tag(ep_tag)
+        if start_ep and end_ep and not (start_ep <= ep_n <= end_ep):
+            continue
         b_key, b_lbl, rank = canonical_quality_bucket(vk, rt)
         entry = buckets.setdefault(b_key, {"variant_key": b_key, "label": b_lbl, "rank": rank, "eps": set()})
         entry["eps"].add(ep_tag)
@@ -998,7 +1183,6 @@ def get_available_season_variants(slug_key: str, season_prefix: str) -> list:
         real_eps = set().union(*(v["eps"] for k, v in buckets.items() if k != "STANDARD"))
         if buckets["STANDARD"]["eps"].issubset(real_eps):
             buckets.pop("STANDARD", None)
-    # Suppress untagged resolution bucket (e.g. "720P") when codec-tagged buckets (e.g. "720P_X265"/"720P_X264") already cover those episodes
     for k in list(buckets.keys()):
         if "_" not in k and k != "STANDARD":
             tagged_eps = set().union(*(v["eps"] for tk, v in buckets.items() if tk.startswith(f"{k}_"))) if any(tk.startswith(f"{k}_") for tk in buckets) else set()
@@ -1007,6 +1191,7 @@ def get_available_season_variants(slug_key: str, season_prefix: str) -> list:
     out = [{"variant_key": k, "label": v["label"], "ep_count": len(v["eps"]), "rank": v["rank"]} for k, v in buckets.items()]
     out.sort(key=lambda x: (x["rank"], x["label"]))
     return out
+
 
 def get_available_movie_variants(slug_key: str) -> list:
     """Returns exact clean quality buckets (480p x264, 720p x265, 720p x264, 1080p x265, 1080p x264...) for a movie."""
@@ -1666,7 +1851,7 @@ async def fetch_official_catalog(title: str) -> dict:
                     data = await r.json()
                     if score_title_match(data.get("name", ""), clean) >= 65.0:
                         for ep in data.get("_embedded", {}).get("episodes", []):
-                            if ep.get("season") and ep.get("number"): seasons_map.setdefault(int(ep["season"]), []).append(int(ep["number"]))
+                            if ep.get("season") and ep.get("number") and int(ep["season"]) < 100: seasons_map.setdefault(int(ep["season"]), []).append(int(ep["number"]))
         except Exception: pass
         if TMDB_API_KEY and not seasons_map:
             async with TMDB_SEMAPHORE:
@@ -1755,15 +1940,57 @@ def _get_live_caption_template() -> str:
         pass
     return ""
 
+def build_clean_episode_caption(pub_title: str, ep_tag: str, res_tag: str = "", codec: str = "", audio_tier: int = 1, raw_fn: str = "", is_anime: bool = False) -> str:
+    """Reference-style ultra-clean 1-line caption for Series & Anime episodes."""
+    m = re.match(r"^S(\d{1,4})E(\d{1,4})$", (ep_tag or "").upper().strip())
+    s_num, e_num = (int(m.group(1)), int(m.group(2))) if m else (1, 0)
+    if s_num >= 1900:
+        s_num = 1
+    ext_m = re.search(r"\.(mkv|mp4|avi|webm|m4v)$", (raw_fn or "").strip(), re.I)
+    ext = f".{ext_m.group(1).lower()}" if ext_m else ".mkv"
+
+    res_low = ("4K" if (res_tag or "").upper() == "2160P" else (res_tag or "").lower())
+    codec_tag = "x265" if "265" in (codec or "").lower() or "hevc" in (codec or "").lower() else (
+        "x264" if "264" in (codec or "").lower() else ""
+    )
+    aud_tag = "Multi" if audio_tier == 3 else ("Dual" if audio_tier == 2 else "")
+
+    tags = []
+    if res_low and res_low not in ("std", "hd"):
+        tags.append(f"[{res_low}]")
+    if aud_tag:
+        tags.append(f"[{aud_tag}]")
+    elif codec_tag:
+        tags.append(f"[{codec_tag}]")
+    tag_str = (" " + " ".join(tags)) if tags else ""
+
+    if is_anime and s_num == 1 and e_num > 0:
+        ep_pad = f"{e_num:03d}" if e_num < 1000 else str(e_num)
+        return f"<code>{ep_pad}. {pub_title}{tag_str}{ext}</code>"
+    ep_code = f"S{s_num:02d}E{e_num:02d}" if e_num > 0 else (ep_tag or "S01E01")
+    return f"<code>{ep_code} · {pub_title}{tag_str}{ext}</code>"
+
 def build_final_caption(filename, caption, meta=None, file_size_bytes=0, ep_tag="MOVIE", amharic_dubbed: bool = False):
-    """Uses live owner_preferences['caption_template'] if set, otherwise your exact clean format (with Amharic Dubbed audio-only parity)."""
+    """1-line clean reference format for Series/Anime episodes; full detailed card for Movies."""
     meta = meta or {}
     sp = extract_tech_specs(filename, caption, file_size_bytes, meta, amharic_dubbed=amharic_dubbed)
-    dur = sp["duration"] or meta.get("runtime", "")
     pub_title = meta.get("public_title") or normalize_title_key(filename).title()
+
+    # Clean 1-line caption for all Series & Anime episodes
+    if ep_tag and ep_tag != "MOVIE":
+        is_anime = detect_category(filename, caption, meta, amharic_dubbed=amharic_dubbed) == "anime"
+        return build_clean_episode_caption(
+            pub_title, ep_tag,
+            res_tag=sp["raw_quality"] or sp["quality"],
+            codec=sp["codec"],
+            audio_tier=sp["audio_tier"],
+            raw_fn=filename or sp["real_filename"],
+            is_anime=is_anime
+        )
+
+    dur = sp["duration"] or meta.get("runtime", "")
     pub_year = meta.get("year") or extract_year_from_text(filename)
     year_str = f" ({pub_year})" if pub_year and str(pub_year) not in pub_title else ""
-    ep_str = f" - {ep_tag}" if ep_tag and ep_tag != "MOVIE" else ""
     orig_lang = ORIG_LANG_MAP.get((meta.get("language") or "").lower(), "")
     specs_str = " • ".join(p for p in [sp["raw_quality"] or sp["quality"], sp["source"], sp["codec"], sp["size_str"]] if p)
     audio_list_str = "\n".join(sp["audio_lines"][:8]) if sp["audio_lines"] else ""
@@ -1774,8 +2001,8 @@ def build_final_caption(filename, caption, meta=None, file_size_bytes=0, ep_tag=
             "title": pub_title,
             "year": str(pub_year or ""),
             "file_name": f"{pub_title}{year_str}",
-            "title_line": f"{pub_title}{year_str}{ep_str}",
-            "ep": ep_tag if ep_tag != "MOVIE" else "",
+            "title_line": f"{pub_title}{year_str}",
+            "ep": "",
             "genres": meta.get("genres") or "",
             "rating": meta.get("rating") or "",
             "language": orig_lang,
@@ -1798,7 +2025,7 @@ def build_final_caption(filename, caption, meta=None, file_size_bytes=0, ep_tag=
     if meta.get("genres"): lines.append(f"🎭 <b>Genre:</b> {meta['genres']}")
     if meta.get("rating"): lines.append(f"⭐ <b>Rating:</b> {meta['rating']}")
     if orig_lang: lines.append(f"🗣 <b>Language:</b> {orig_lang}")
-    lines.extend(["", f"🎬 <b>{pub_title}{year_str}{ep_str}</b>", ""])
+    lines.extend(["", f"🎬 <b>{pub_title}{year_str}</b>", ""])
     if dur: lines.append(f"<b>Duration:</b> {dur}")
     lines.append(f"<b>Specs:</b> {specs_str}")
     if sp["audio_mode"]: lines.append(f"<b>Audio Track:</b> {sp['audio_mode']}")
@@ -1806,6 +2033,7 @@ def build_final_caption(filename, caption, meta=None, file_size_bytes=0, ep_tag=
     if audio_list_str:
         lines.extend(["", "<b>Audio List:</b>", audio_list_str])
     return "\n".join(lines)
+
 
 def detect_category(filename, caption, meta, amharic_dubbed: bool = False):
     if amharic_dubbed: return "amharic_dubbed"
@@ -2055,7 +2283,7 @@ async def is_verified_series_for_index(clean_t: str, eps: set, meta: dict = None
     """
     if not clean_t or clean_t == "unknown":
         return False, meta or {}
-    valid_eps = {e.upper() for e in (eps or set()) if re.match(r"^S\d{2}E\d{2,3}$", (e or "").upper())}
+    valid_eps = {e.upper() for e in (eps or set()) if re.match(r"^S\d{2}E\d{2,4}$", (e or "").upper())}
     if not valid_eps:
         return False, meta or {}
     if re.search(r"\b(?:the\s+movie|full\s+movie)\b", clean_t, re.I) and len(valid_eps) < 2:
@@ -2124,7 +2352,7 @@ async def update_series_index_card(meta: dict, ep_tag: str = "S01E01", force_res
     """Poster + Clean Inline Buttons Series Card (1 balanced bot/series, strictly series-only, includes linked franchise movies)."""
     if not BOT_POOL:
         return "skipped"
-    if not ep_tag or not re.match(r"^S\d{2}E\d{2,3}$", ep_tag.upper()):
+    if not ep_tag or not re.match(r"^S\d{2}E\d{2,4}$", ep_tag.upper()):
         return "not_series"
     index_ch = SERIES_INDEX_CHANNEL or load_all_channels_from_db().get("series_index", 0)
     if not index_ch or index_ch == DEFAULT_CHANNELS["other"]:
@@ -2275,7 +2503,7 @@ async def _consolidate_existing_series_files(clean_t: str, pub_title: str, meta:
         if not is_strict_title_and_year_match(comb, clean_t):
             continue
         true_ep = extract_season_ep_tag(comb, ep[:3] if (ep and ep.startswith("S")) else "S01")
-        if not re.match(r"^S(\d{2})E(\d{2,3})$", true_ep):
+        if not re.match(r"^S(\d{2})E(\d{2,4})$", true_ep):
             continue
         s_num = int(true_ep[1:3])
         if season_filter is not None and s_num not in season_filter:
@@ -2363,7 +2591,7 @@ async def refill_series_advanced(target_title: str = None, target_season: int = 
             conn.close()
             smap = {}
             for ct, ep in rows:
-                if ct and ct != "unknown" and re.match(r"^S\d{2}E\d{2,3}$", (ep or "").upper()):
+                if ct and ct != "unknown" and re.match(r"^S\d{2}E\d{2,4}$", (ep or "").upper()):
                     smap.setdefault(ct, set()).add(ep.upper())
             for ct, eps in sorted(smap.items()):
                 ok_s, meta = await is_verified_series_for_index(ct, eps)
@@ -2503,7 +2731,7 @@ async def rebuild_series_index_channel(refill_missing: bool = False, force_recre
 
     smap = {}
     for ct, ep in rows:
-        if ct and ct != "unknown" and re.match(r"^S\d{2}E\d{2,3}$", (ep or "").upper()):
+        if ct and ct != "unknown" and re.match(r"^S\d{2}E\d{2,4}$", (ep or "").upper()):
             slug = make_slug_key(ct)
             smap.setdefault(slug, (ct, set()))[1].add(ep.upper())
 
@@ -2669,17 +2897,141 @@ async def _send_banner_options_menu(session: aiohttp.ClientSession, tok: str, bo
         "reply_markup": markup_json
     })
 
+def _build_arc_menu_markup(slug: str, sc: str, arcs: list, page: int = 1, canon_only: bool = False) -> dict:
+    filtered = [a for a in arcs if not (canon_only and a["is_filler"])] or arcs
+    total_pages = max(1, (len(filtered) + ARCS_PER_PAGE - 1) // ARCS_PER_PAGE)
+    page = max(1, min(page, total_pages))
+    slice_arcs = filtered[(page - 1) * ARCS_PER_PAGE : page * ARCS_PER_PAGE]
+
+    rows = []
+    for a in slice_arcs:
+        btn_lbl = f"{a['label']} [{a['start_ep']}–{a['end_ep']}]"
+        rows.append([{
+            "text": btn_lbl[:60],
+            "callback_data": f"arco:{slug}:{sc}:{a['arc_idx']}:{page}:{int(canon_only)}",
+            "style": "primary"
+        }])
+
+    nav = []
+    if page > 1:
+        nav.append({"text": "⬅️ Prev", "callback_data": f"arcp:{slug}:{sc}:{page-1}:{int(canon_only)}"})
+    if total_pages > 1:
+        nav.append({"text": f"📄 {page}/{total_pages}", "callback_data": f"arcp:{slug}:{sc}:{page}:{int(canon_only)}"})
+    if page < total_pages:
+        nav.append({"text": "Next ➡️", "callback_data": f"arcp:{slug}:{sc}:{page+1}:{int(canon_only)}"})
+    if nav:
+        rows.append(nav)
+
+    if any(a["is_filler"] for a in arcs):
+        toggle_lbl = "🎯 Showing: Canon Only (Show All)" if canon_only else "⚡ Hide Fillers (Canon Only)"
+        rows.append([{"text": toggle_lbl, "callback_data": f"arcp:{slug}:{sc}:1:{int(not canon_only)}"}])
+
+    return {"inline_keyboard": rows}
+
+async def _send_season_or_arc_menu(session: aiohttp.ClientSession, tok: str, buname: str, cid: int, umid: int, slug: str, sc: str):
+    snum = int(sc[1:]) if sc[1:].isdigit() else 1
+    avail_eps = get_season_episode_numbers(slug, sc)
+    if not avail_eps:
+        em = await _bot_api_post(session, tok, "sendMessage", {
+            "chat_id": cid, "reply_to_message_id": umid,
+            "text": f"⚠️ <b>Season {snum:02d}</b> has no verified files uploaded yet.", "parse_mode": "HTML"
+        })
+        if em.get("ok"):
+            schedule_bot_auto_delete(buname, cid, em["result"]["message_id"])
+        return
+
+    title_disp = lookup_title_for_slug(slug)
+    if len(avail_eps) > LONG_SEASON_EP_THRESHOLD:
+        arcs = await get_or_build_season_arcs(slug, sc, title_disp, avail_eps)
+        markup = _build_arc_menu_markup(slug, sc, arcs, page=1, canon_only=False)
+        mm = await _send_banner_options_menu(
+            session, tok, buname, cid, umid, markup,
+            title=title_disp, scope_label=f"Season {snum:02d} • {len(avail_eps)} Eps", is_series=True
+        )
+        if mm.get("ok"):
+            schedule_bot_auto_delete(buname, cid, mm["result"]["message_id"])
+        return
+
+    vs = get_available_season_variants(slug, sc)
+    if not vs:
+        em = await _bot_api_post(session, tok, "sendMessage", {
+            "chat_id": cid, "reply_to_message_id": umid,
+            "text": f"⚠️ <b>Season {snum:02d}</b> has no verified files uploaded yet.", "parse_mode": "HTML"
+        })
+        if em.get("ok"):
+            schedule_bot_auto_delete(buname, cid, em["result"]["message_id"])
+        return
+
+    qbtns = [[{
+        "text": v["label"],
+        "callback_data": f"dlq_{register_delivery_cb_token(slug, sc, v['variant_key'], v['label'])}",
+        "style": "primary"
+    }] for v in vs]
+    mm = await _send_banner_options_menu(
+        session, tok, buname, cid, umid, {"inline_keyboard": qbtns},
+        title=title_disp, scope_label=f"Season {snum:02d}", is_series=True
+    )
+    if mm.get("ok"):
+        schedule_bot_auto_delete(buname, cid, mm["result"]["message_id"])
+
 async def _handle_delivery_callback(session: aiohttp.ClientSession, tok: str, buname: str, cb: dict, mins: int):
     cid = ((cb.get("message") or {}).get("chat") or {}).get("id")
     smid = (cb.get("message") or {}).get("message_id")
     cbd = (cb.get("data") or "").strip()
     if not cid:
         return
+
+    # 1. Arc pagination & Canon-Only toggle
+    m_page = re.fullmatch(r"arcp:([a-z0-9]+):(S\d{2}):(\d+):([01])", cbd, re.I)
+    if m_page:
+        slug, sc, page, canon_f = m_page.group(1).lower(), m_page.group(2).upper(), int(m_page.group(3)), bool(int(m_page.group(4)))
+        avail_eps = get_season_episode_numbers(slug, sc)
+        arcs = await get_or_build_season_arcs(slug, sc, lookup_title_for_slug(slug), avail_eps)
+        await _bot_api_post(session, tok, "answerCallbackQuery", {"callback_query_id": cb.get("id")})
+        if smid and arcs:
+            markup = _build_arc_menu_markup(slug, sc, arcs, page=page, canon_only=canon_f)
+            await _bot_api_post(session, tok, "editMessageReplyMarkup", {
+                "chat_id": cid, "message_id": smid, "reply_markup": json.dumps(markup)
+            })
+        return
+
+    # 2. Open an Arc -> show verified qualities for that arc only
+    m_open = re.fullmatch(r"arco:([a-z0-9]+):(S\d{2}):(\d+):(\d+):([01])", cbd, re.I)
+    if m_open:
+        slug, sc = m_open.group(1).lower(), m_open.group(2).upper()
+        arc_idx, page, canon_i = int(m_open.group(3)), int(m_open.group(4)), int(m_open.group(5))
+        avail_eps = get_season_episode_numbers(slug, sc)
+        arcs = await get_or_build_season_arcs(slug, sc, lookup_title_for_slug(slug), avail_eps)
+        arc = next((a for a in arcs if a["arc_idx"] == arc_idx), None)
+        if not arc:
+            await _bot_api_post(session, tok, "answerCallbackQuery", {"callback_query_id": cb.get("id"), "text": "⚠️ Arc not found. Open the link again.", "show_alert": True})
+            return
+        vs = get_available_season_variants(slug, sc, start_ep=arc["start_ep"], end_ep=arc["end_ep"])
+        if not vs:
+            await _bot_api_post(session, tok, "answerCallbackQuery", {"callback_query_id": cb.get("id"), "text": "⚠️ No verified files in this arc yet.", "show_alert": True})
+            return
+        qbtns = [[{
+            "text": f"{v['label']} ({v['ep_count']} eps)",
+            "callback_data": f"dlq_{register_delivery_cb_token(slug, sc, v['variant_key'], v['label'], arc['start_ep'], arc['end_ep'])}",
+            "style": "primary"
+        }] for v in vs]
+        qbtns.append([{"text": f"⬅️ Back to Arcs", "callback_data": f"arcp:{slug}:{sc}:{page}:{canon_i}"}])
+        await _bot_api_post(session, tok, "answerCallbackQuery", {"callback_query_id": cb.get("id"), "text": f"📂 {arc['label']} [{arc['start_ep']}–{arc['end_ep']}]"})
+        if smid:
+            await _bot_api_post(session, tok, "editMessageReplyMarkup", {
+                "chat_id": cid, "message_id": smid, "reply_markup": json.dumps({"inline_keyboard": qbtns})
+            })
+        return
+
+    # 3. Deliver chosen quality (Movie, Full Season, or Single Arc)
     slug = sc = vf = lbl = None
+    start_ep = end_ep = 0
     m1 = re.fullmatch(r"dlq_([a-f0-9]{12})", cbd)
     m3 = re.fullmatch(r"dlq_([a-z0-9]+)_(S\d{2}|MOVIE)_([A-Z0-9_]+)", cbd, re.I)
     if m1 and (rec := lookup_delivery_cb_token(m1.group(1))):
-        slug, sc, vf, lbl = rec
+        slug, sc, vf, lbl = rec[0], rec[1], rec[2], rec[3]
+        if len(rec) >= 6:
+            start_ep, end_ep = int(rec[4] or 0), int(rec[5] or 0)
     elif m3:
         slug, sc, vf, lbl = m3.group(1).lower(), m3.group(2).upper(), m3.group(3).upper(), format_variant_key_human(m3.group(3))
     if not slug or not sc:
@@ -2690,9 +3042,9 @@ async def _handle_delivery_callback(session: aiohttp.ClientSession, tok: str, bu
         rows = get_movie_messages_for_slug(slug, variant_filter=vf)
         scope_label = "Full Movie"
     else:
-        rows = get_season_messages_for_slug(slug, sc, variant_filter=vf)
+        rows = get_season_messages_for_slug(slug, sc, variant_filter=vf, start_ep=start_ep, end_ep=end_ep)
         snum = int(sc[1:]) if sc[1:].isdigit() else 1
-        scope_label = f"Season {snum:02d}"
+        scope_label = f"Season {snum:02d} • Eps {start_ep}–{end_ep}" if (start_ep and end_ep) else f"Season {snum:02d}"
 
     if not rows:
         await _bot_api_post(session, tok, "answerCallbackQuery", {"callback_query_id": cb.get("id"), "text": "⚠️ No verified files for this quality.", "show_alert": True})
@@ -2701,23 +3053,57 @@ async def _handle_delivery_callback(session: aiohttp.ClientSession, tok: str, bu
     if smid:
         schedule_bot_auto_delete(buname, cid, smid)
     sent_ids = []
-    for sch, sm, _, _, _ in rows:
-        cp = await _bot_api_post(session, tok, "copyMessage", {"chat_id": cid, "from_chat_id": sch, "message_id": sm, "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)})
+    title_display = lookup_title_for_slug(slug)
+    is_anime_dl = False
+    if sc != "MOVIE":
+        dl_meta = await fetch_meta(title_display, force_type="series")
+        is_anime_dl = detect_category(title_display, "", dl_meta) == "anime"
+
+    for sch, sm, ep_c, b_key_c, rt_c in rows:
+        copy_payload = {
+            "chat_id": cid, "from_chat_id": sch, "message_id": sm,
+            "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)
+        }
+        if sc != "MOVIE":
+            copy_payload["caption"] = build_clean_episode_caption(
+                title_display, ep_c, res_tag=rt_c, codec=b_key_c,
+                audio_tier=2 if "DUAL" in (b_key_c or "") else (3 if "MULTI" in (b_key_c or "") else 1),
+                is_anime=is_anime_dl
+            )
+            copy_payload["parse_mode"] = "HTML"
+        cp = await _bot_api_post(session, tok, "copyMessage", copy_payload)
+        if not cp.get("ok") and (cp.get("parameters") or {}).get("retry_after"):
+            await asyncio.sleep(min(int(cp["parameters"]["retry_after"]) + 1, 20))
+            cp = await _bot_api_post(session, tok, "copyMessage", copy_payload)
         if cp.get("ok") and (cp.get("result") or {}).get("message_id"):
             mid = cp["result"]["message_id"]
             sent_ids.append(mid)
             schedule_bot_auto_delete(buname, cid, mid)
         await asyncio.sleep(0.45)
+
     if sent_ids:
         title_display = lookup_title_for_slug(slug)
+        done_rows = []
+        if sc != "MOVIE" and start_ep and end_ep:
+            avail_eps = get_season_episode_numbers(slug, sc)
+            arcs = await get_or_build_season_arcs(slug, sc, title_display, avail_eps)
+            nxt_arc = next((a for a in arcs if a["start_ep"] > end_ep), None)
+            if nxt_arc:
+                done_rows.append([{
+                    "text": f"➡️ Next Arc: {nxt_arc['label']} [{nxt_arc['start_ep']}–{nxt_arc['end_ep']}]"[:60],
+                    "callback_data": f"arco:{slug}:{sc}:{nxt_arc['arc_idx']}:1:0",
+                    "style": "primary"
+                }])
+        done_rows.append(GREEN_BRAND_ROW)
         wn = await _bot_api_post(session, tok, "sendMessage", {
             "chat_id": cid,
             "text": _build_delivery_complete_message(title_display, scope_label, lbl, len(sent_ids), mins),
             "parse_mode": "HTML",
-            "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)
+            "reply_markup": json.dumps({"inline_keyboard": done_rows})
         })
         if wn.get("ok"):
             schedule_bot_auto_delete(buname, cid, wn["result"]["message_id"])
+
 
 async def poll_single_delivery_bot(bot_obj: dict):
     tok, buname, off = bot_obj["token"], bot_obj.get("username", ""), 0
@@ -2766,26 +3152,8 @@ async def poll_single_delivery_bot(bot_obj: dict):
                             if im.get("ok"): schedule_bot_auto_delete(buname, cid, im["result"]["message_id"])
                             continue
 
-                        slug, sc = m.group(1).lower(), m.group(2).upper()
-                        snum = int(sc[1:]) if sc[1:].isdigit() else 1
-                        vs = get_available_season_variants(slug, sc)
-                        if not vs:
-                            em = await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "reply_to_message_id": umid, "text": f"⚠️ <b>Season {snum:02d}</b> has no verified files uploaded yet.", "parse_mode": "HTML"})
-                            if em.get("ok"): schedule_bot_auto_delete(buname, cid, em["result"]["message_id"])
-                            continue
-
-                        qbtns = [[{
-                            "text": v["label"],
-                            "callback_data": f"dlq_{register_delivery_cb_token(slug, sc, v['variant_key'], v['label'])}",
-                            "style": "primary"
-                        }] for v in vs]
-
-                        mm = await _send_banner_options_menu(
-                            session, tok, buname, cid, umid, {"inline_keyboard": qbtns},
-                            title=lookup_title_for_slug(slug), scope_label=f"Season {snum:02d}", is_series=True
-                        )
-                        if mm.get("ok"):
-                            schedule_bot_auto_delete(buname, cid, mm["result"]["message_id"])
+                        slug, sc = m.group(1).lower(), m.group(2).upper()                        slug, sc = m.group(1).lower(), m.group(2).upper()
+                        await _send_season_or_arc_menu(session, tok, buname, cid, umid, slug, sc)
             except Exception:
                 await asyncio.sleep(4)
 
@@ -2857,7 +3225,7 @@ def _assign_draft_episodes(draft: dict):
         s_i, e_i = None, None
         ep_strict = extract_season_ep_tag(it["comb"], f"S{season_num:02d}")
         if ep_strict != "MOVIE":
-            sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep_strict)
+            sm = re.match(r"^S(\d{2})E(\d{2,4})$", ep_strict)
             if sm:
                 s_i, e_i = int(sm.group(1)), int(sm.group(2))
         if e_i is None:
@@ -3265,7 +3633,7 @@ async def poll_store_bot():
                             if not cid: continue
 
                             # A. Regular user quality button click (series & movies)
-                            if data.startswith("dlq_"):
+                            if data.startswith(("dlq_", "arcp:", "arco:")):
                                 await _handle_delivery_callback(session, tok, buname, cb, mins)
                                 continue
 
@@ -3473,15 +3841,7 @@ async def poll_store_bot():
                             m_s = re.match(r"^/start\s+season_([a-z0-9]+)_(S\d{2})", txt, re.I)
                             if m_s:
                                 slug, sc = m_s.group(1).lower(), m_s.group(2).upper()
-                                vs = get_available_season_variants(slug, sc)
-                                if not vs:
-                                    em = await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "reply_to_message_id": umid, "text": f"⚠️ <b>Season {sc[1:]}</b> has no verified files yet.", "parse_mode": "HTML"})
-                                    if em.get("ok"): schedule_bot_auto_delete(buname, cid, em["result"]["message_id"])
-                                else:
-                                    qbtns = [[{"text": v["label"], "callback_data": f"dlq_{register_delivery_cb_token(slug, sc, v['variant_key'], v['label'])}", "style": "primary"}] for v in vs]
-                                    snum = int(sc[1:]) if sc[1:].isdigit() else 1
-                                    mm = await _send_banner_options_menu(session, tok, buname, cid, umid, {"inline_keyboard": qbtns}, title=lookup_title_for_slug(slug), scope_label=f"Season {snum:02d}", is_series=True)
-                                    if mm.get("ok"): schedule_bot_auto_delete(buname, cid, mm["result"]["message_id"])
+                                await _send_season_or_arc_menu(session, tok, buname, cid, umid, slug, sc)
                                 continue
                             if _is_store_owner(uid):
                                 await _bot_api_post(session, tok, "sendMessage", {
@@ -3532,7 +3892,7 @@ async def poll_store_bot():
                                     if f == "title": rec["meta"]["public_title"] = val; rec["meta"]["title"] = normalize_title_key(val)
                                     elif f == "year" and val.isdigit(): rec["meta"]["year"] = int(val)
                                     elif f == "season" and val.isdigit():
-                                        em = re.search(r"E(\d{2,3})", rec["ep_tag"])
+                                        em = re.search(r"E(\d{2,4})", rec["ep_tag"])
                                         rec["ep_tag"] = f"S{int(val):02d}E{em.group(1)}" if em else f"S{int(val):02d}E01"
                                     await _apply_live_channel_edit(session, tok, rec); await asyncio.sleep(0.35)
                                 await _bot_api_post(session, tok, "sendMessage", {"chat_id": cid, "text": f"✅ Updated <code>{f}</code> across <code>{len(rids)}</code> files live!", "parse_mode": "HTML", "reply_markup": json.dumps(_build_batch_edit_markup(st["rec_id"], rids))})
@@ -3675,11 +4035,11 @@ async def count_matching_media_for_delete(title: str, season: int = None, episod
             if not is_strict_title_and_year_match(f"{rfn}\n{cap}", cq):
                 continue
             if season is not None:
-                sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep or "")
+                sm = re.match(r"^S(\d{2})E(\d{2,4})$", ep or "")
                 if not sm or int(sm.group(1)) != int(season) or (ep_set is not None and int(sm.group(2)) not in ep_set):
                     continue
             elif ep_set is not None:
-                sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep or "")
+                sm = re.match(r"^S(\d{2})E(\d{2,4})$", ep or "")
                 if not sm or int(sm.group(2)) not in ep_set:
                     continue
             targets_map.setdefault(cid, []).append((mid, sz or 0))
@@ -3693,11 +4053,11 @@ async def count_matching_media_for_delete(title: str, season: int = None, episod
                         continue
                     ep = extract_season_ep_tag(txt, "S01")
                     if season is not None:
-                        sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep)
+                        sm = re.match(r"^S(\d{2})E(\d{2,4})$", ep)
                         if not sm or int(sm.group(1)) != int(season) or (ep_set is not None and int(sm.group(2)) not in ep_set):
                             continue
                     elif ep_set is not None:
-                        sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep)
+                        sm = re.match(r"^S(\d{2})E(\d{2,4})$", ep)
                         if not sm or int(sm.group(2)) not in ep_set:
                             continue
                     targets_map.setdefault(cid, []).append((m.id, (m.file.size if m.file else 0) or 0))
@@ -3812,11 +4172,11 @@ async def collect_files_for_advanced_delete(channels: list = None, titles: list 
                 continue
             ep = extract_season_ep_tag(txt, "S01")
             if season_set:
-                sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep)
+                sm = re.match(r"^S(\d{2})E(\d{2,4})$", ep)
                 if not sm or int(sm.group(1)) not in season_set:
                     continue
             if ep_set:
-                sm = re.match(r"^S(\d{2})E(\d{2,3})$", ep)
+                sm = re.match(r"^S(\d{2})E(\d{2,4})$", ep)
                 if not sm or int(sm.group(2)) not in ep_set:
                     continue
             if qual_list:
@@ -5179,7 +5539,7 @@ async def on_media_arrival(event):
             conn = sqlite3.connect("storage_index.db")
             _flush_mirror_and_index(conn, [(dest, sid, f_uid or str(sid), sz, "video" if event.video else "document", rfn, (cap or "")[:1500], pk, ep, rt, vk, sp["audio_tier"], int(time.time()))])
             conn.close()
-        if ep != "MOVIE" and re.match(r"^S\d{2}E\d{2,3}$", ep):
+        if ep != "MOVIE" and re.match(r"^S\d{2}E\d{2,4}$", ep):
             await update_series_index_card({**meta, "is_series": True}, ep)
         LAST_DELIVERED_MEDIA = {"verified": True, "title": meta["public_title"], "ep_tag": ep, "variant": vk, "ts": time.time()}
         await client.send_message("me", f"✅ <b>Published:</b> <code>{meta['public_title']}</code> [{ep} • {format_variant_key_human(vk, rt)}] ➔ {CATEGORY_EMOJIS.get(cat, '📁')} <code>{cat.upper()}</code>", parse_mode="HTML")
@@ -6270,7 +6630,7 @@ async def ai_live_edit_post(
     conn.commit()
     conn.close()
 
-    if ep_tag != "MOVIE" and re.match(r"^S\d{2}E\d{2,3}$", ep_tag):
+    if ep_tag != "MOVIE" and re.match(r"^S\d{2}E\d{2,4}$", ep_tag):
         await update_series_index_card({**meta, "is_series": True}, ep_tag)
 
     return json.dumps({
