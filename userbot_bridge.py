@@ -163,6 +163,16 @@ REBUILD_RUNNING = False
 REFILL_RUNNING = False
 CHECKLATEST_RUNNING = False
 IN_FLIGHT_UPLOADS = set()
+CHCRAWL_RUNNING, CHCRAWL_STOP = False, False
+CHCRAWL_SOURCES = {
+    "series": ["TVSeries_Home"],
+    "anime": ["All_Anime_Home"],
+    "index": ["TV_Series_Index"],
+}
+CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY = 40
+CHCRAWL_JOIN_DELAY_RANGE = (25, 45)
+CHCRAWL_FILE_DELAY_RANGE = (2.5, 4.5)
+
 ME_USER_ID = None
 ACTIVE_QUALITY_OFFER = None
 PENDING_CONFIRMATION = None
@@ -573,6 +583,12 @@ def init_storage_db():
             PRIMARY KEY (slug_key, season_code, arc_idx)
         )
     """)
+    conn.execute("""CREATE TABLE IF NOT EXISTS channel_crawl_state (
+        url TEXT PRIMARY KEY, source_kind TEXT, title TEXT, status TEXT DEFAULT 'pending',
+        last_msg_id INTEGER DEFAULT 0, copied_count INTEGER DEFAULT 0, updated_at REAL DEFAULT 0
+    )""")
+    conn.execute("CREATE TABLE IF NOT EXISTS channel_crawl_daily (day_utc TEXT PRIMARY KEY, private_joins INTEGER DEFAULT 0)")
+
     for col_sql in (
         "ALTER TABLE delivery_cb_tokens ADD COLUMN start_ep INTEGER DEFAULT 0",
         "ALTER TABLE delivery_cb_tokens ADD COLUMN end_ep INTEGER DEFAULT 0",
@@ -3157,7 +3173,462 @@ async def poll_single_delivery_bot(bot_obj: dict):
             except Exception:
                 await asyncio.sleep(4)
 
+def _chcrawl_get_daily_joins() -> int:
+    conn = sqlite3.connect("storage_index.db")
+    row = conn.execute(
+        "SELECT private_joins FROM channel_crawl_daily WHERE day_utc=?",
+        (current_utc_date_str(),),
+    ).fetchone()
+    conn.close()
+    return int(row[0]) if row else 0
 
+
+def _chcrawl_inc_daily_joins() -> int:
+    day = current_utc_date_str()
+    conn = sqlite3.connect("storage_index.db")
+    conn.execute(
+        "INSERT INTO channel_crawl_daily (day_utc, private_joins) VALUES (?, 1) "
+        "ON CONFLICT(day_utc) DO UPDATE SET private_joins = private_joins + 1",
+        (day,),
+    )
+    row = conn.execute(
+        "SELECT private_joins FROM channel_crawl_daily WHERE day_utc=?", (day,)
+    ).fetchone()
+    conn.commit()
+    conn.close()
+    return int(row[0]) if row else 1
+
+
+def _chcrawl_get_state(url: str) -> dict:
+    conn = sqlite3.connect("storage_index.db")
+    row = conn.execute(
+        "SELECT status, last_msg_id, copied_count FROM channel_crawl_state WHERE url=?",
+        (url,),
+    ).fetchone()
+    conn.close()
+    if not row:
+        return {"status": "pending", "last_msg_id": 0, "copied_count": 0}
+    return {"status": row[0], "last_msg_id": int(row[1] or 0), "copied_count": int(row[2] or 0)}
+
+
+def _chcrawl_save_state(
+    url: str,
+    source_kind: str,
+    title: str,
+    status: str,
+    last_msg_id: int = 0,
+    copied_count: int = 0,
+):
+    conn = sqlite3.connect("storage_index.db")
+    conn.execute(
+        "INSERT OR REPLACE INTO channel_crawl_state "
+        "(url, source_kind, title, status, last_msg_id, copied_count, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (url, source_kind, title, status, int(last_msg_id or 0), int(copied_count or 0), time.time()),
+    )
+    conn.commit()
+    conn.close()
+
+
+def _chcrawl_parse_tg_url(raw_url: str):
+    if not raw_url:
+        return None
+    u = raw_url.strip().split("?")[0].rstrip("/")
+    m_inv = re.match(r"^https?://(?:t\.me|telegram\.me)/(?:\+|joinchat/)([A-Za-z0-9_-]+)$", u, re.I)
+    if m_inv:
+        return {"kind": "invite", "hash": m_inv.group(1), "url": u}
+    m_pub = re.match(r"^https?://(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,})(?:/(\d+))?$", u, re.I)
+    if m_pub:
+        uname = m_pub.group(1)
+        if uname.lower() in {"addstickers", "proxy", "socks", "share", "iv", "c", "s", "addlist"}:
+            return None
+        if uname.lower().endswith("bot"):
+            return None
+        mid = int(m_pub.group(2)) if m_pub.group(2) else 0
+        return {"kind": "post" if mid else "public", "username": uname, "msg_id": mid, "url": u}
+    return None
+
+
+def _chcrawl_extract_buttons(msg) -> list:
+    out = []
+    rm = getattr(msg, "reply_markup", None)
+    if not rm or not getattr(rm, "rows", None):
+        return out
+    skip_words = ("ads", "backup", "request", "how to", "main channel", "join our", "contact")
+    for row in rm.rows:
+        for btn in getattr(row, "buttons", []):
+            url = getattr(btn, "url", None)
+            if not url:
+                continue
+            parsed = _chcrawl_parse_tg_url(url)
+            if not parsed or parsed["kind"] == "post":
+                continue
+            raw_txt = getattr(btn, "text", "") or ""
+            clean_txt = re.sub(r"^[^\w]+", "", raw_txt).strip()
+            if not clean_txt or len(clean_txt) < 2:
+                continue
+            low = clean_txt.lower()
+            if any(w in low for w in skip_words) or low.startswith("@"):
+                continue
+            out.append({"title": clean_txt, "url": parsed["url"], "parsed": parsed})
+    return out
+
+
+async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: str = "") -> list:
+    targets = []
+    if source_kind in ("all", "series"):
+        targets += [("series", ch) for ch in CHCRAWL_SOURCES.get("series", [])]
+    if source_kind in ("all", "anime"):
+        targets += [("anime", ch) for ch in CHCRAWL_SOURCES.get("anime", [])]
+    seen_urls = set()
+    items = []
+    filt = normalize_title_key(title_filter) if title_filter else ""
+    for skind, ch_uname in targets:
+        try:
+            async for msg in client.iter_messages(ch_uname, reverse=True):
+                if CHCRAWL_STOP:
+                    return items
+                for entry in _chcrawl_extract_buttons(msg):
+                    if entry["url"] in seen_urls:
+                        continue
+                    seen_urls.add(entry["url"])
+                    if filt and filt != "unknown":
+                        nt = normalize_title_key(entry["title"])
+                        if filt not in nt and nt not in filt:
+                            continue
+                    entry["source_kind"] = skind
+                    items.append(entry)
+        except Exception as e:
+            print(f"⚠️ chcrawl catalog error ({ch_uname}): {e}")
+    return items
+
+
+async def _chcrawl_open_channel_safe(parsed: dict):
+    import random
+    from telethon.errors import (
+        ChannelPrivateError,
+        FloodWaitError,
+        InviteHashExpiredError,
+        InviteHashInvalidError,
+        UserAlreadyParticipantError,
+    )
+    from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
+    from telethon.tl.types import ChatInviteAlready
+
+    if parsed["kind"] == "public":
+        try:
+            ent = await client.get_entity(parsed["username"])
+            return ent, False, ""
+        except FloodWaitError as e:
+            if e.seconds <= 1800:
+                await asyncio.sleep(e.seconds + 15)
+                try:
+                    return await client.get_entity(parsed["username"]), False, ""
+                except Exception as e2:
+                    return None, False, str(e2)
+            return None, False, f"FLOOD_LONG:{e.seconds}"
+        except Exception as e:
+            return None, False, str(e)
+
+    if parsed["kind"] == "invite":
+        inv_hash = parsed["hash"]
+        try:
+            chk = await client(CheckChatInviteRequest(inv_hash))
+            if isinstance(chk, ChatInviteAlready):
+                return chk.chat, False, ""
+        except (InviteHashExpiredError, InviteHashInvalidError):
+            return None, False, "INVITE_EXPIRED"
+        except FloodWaitError as e:
+            if e.seconds <= 1800:
+                await asyncio.sleep(e.seconds + 15)
+            else:
+                return None, False, f"FLOOD_LONG:{e.seconds}"
+        except Exception:
+            pass
+
+        if _chcrawl_get_daily_joins() >= CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY:
+            return None, False, "DAILY_JOIN_LIMIT"
+
+        await asyncio.sleep(random.uniform(*CHCRAWL_JOIN_DELAY_RANGE))
+        if CHCRAWL_STOP:
+            return None, False, "STOPPED"
+
+        try:
+            upd = await client(ImportChatInviteRequest(inv_hash))
+            _chcrawl_inc_daily_joins()
+            ent = upd.chats[0] if getattr(upd, "chats", None) else None
+            return ent, True, "" if ent else "EMPTY_JOIN"
+        except UserAlreadyParticipantError:
+            try:
+                chk2 = await client(CheckChatInviteRequest(inv_hash))
+                return getattr(chk2, "chat", None), False, ""
+            except Exception as e2:
+                return None, False, str(e2)
+        except (InviteHashExpiredError, InviteHashInvalidError, ChannelPrivateError):
+            return None, False, "INVITE_EXPIRED"
+        except FloodWaitError as e:
+            if e.seconds <= 1800:
+                await asyncio.sleep(e.seconds + 15)
+                return None, False, "RETRY_LATER"
+            return None, False, f"FLOOD_LONG:{e.seconds}"
+        except Exception as e:
+            return None, False, str(e)
+
+    return None, False, "UNSUPPORTED_URL"
+
+
+async def _chcrawl_leave_channel_safe(entity):
+    from telethon.tl.functions.channels import LeaveChannelRequest
+
+    if not entity:
+        return
+    try:
+        await asyncio.sleep(2.5)
+        await client(LeaveChannelRequest(entity))
+    except Exception:
+        pass
+
+async def _chcrawl_crawl_single_show(entry: dict, force_recheck: bool = False) -> dict:
+    url = entry["url"]
+    title = entry["title"]
+    skind = entry.get("source_kind", "series")
+    st = _chcrawl_get_state(url)
+    if not force_recheck and st["status"] in ("done", "expired", "protected"):
+        return {"status": "skipped_done", "title": title, "copied": 0, "skipped": 0}
+
+    last_msg_id = 0 if force_recheck else st["last_msg_id"]
+    total_copied = st["copied_count"]
+
+    entity, joined_now, err = await _chcrawl_open_channel_safe(entry["parsed"])
+    if err or not entity:
+        if err == "INVITE_EXPIRED":
+            _chcrawl_save_state(url, skind, title, "expired", last_msg_id, total_copied)
+        return {"status": err or "OPEN_FAILED", "title": title, "copied": 0, "skipped": 0}
+
+    meta = await fetch_meta(title, extract_year_from_text(title), force_type="series")
+    pub_title = meta.get("public_title") or title
+    if score_title_match(pub_title, title, expected_media_type="series") < 60.0:
+        meta = dict(meta)
+        meta["public_title"] = title
+        meta["title"] = normalize_title_key(title)
+        pub_title = title
+    meta["is_series"] = True
+
+    cat = "anime" if skind == "anime" else detect_category(pub_title, "", meta)
+    if cat not in ("series", "anime"):
+        cat = "series"
+    dest_ch = await get_or_create_genre_channel(cat)
+
+    copied_now, skipped_now, last_ep_tag, stop_reason = 0, 0, "", ""
+    cur_season = "S01"
+
+    try:
+        async for m in client.iter_messages(entity, reverse=True, min_id=last_msg_id):
+            if CHCRAWL_STOP:
+                stop_reason = "STOPPED"
+                break
+
+            raw_txt = (m.text or "").strip()
+            if not (m.video or m.document):
+                if raw_txt and len(raw_txt) <= 45:
+                    sm_hdr = re.search(r"\bseason\s*0*(\d{1,2})\b", raw_txt, re.I)
+                    if sm_hdr:
+                        cur_season = f"S{int(sm_hdr.group(1)):02d}"
+                last_msg_id = max(last_msg_id, m.id)
+                continue
+
+            sz = (m.file.size if m.file else 0) or 0
+            raw_fn = (m.file.name if m.file else "") or ""
+            mime = (m.file.mime_type if m.file else "") or ""
+            if mime.startswith(("image/", "audio/")) or raw_fn.lower().endswith(
+                (".srt", ".sub", ".ass", ".txt", ".jpg", ".jpeg", ".png", ".webp", ".zip", ".rar", ".pdf")
+            ):
+                last_msg_id = max(last_msg_id, m.id)
+                continue
+            if not m.video and sz < MIN_VIDEO_SIZE_BYTES:
+                last_msg_id = max(last_msg_id, m.id)
+                continue
+
+            rfn = extract_real_filename(raw_fn, raw_txt)
+            comb = f"{rfn}\n{raw_txt}"
+            ep_tag = extract_season_ep_tag(comb, cur_season)
+            if ep_tag == "MOVIE":
+                lep = detect_loose_episode_num(comb, allow_unpadded=True)
+                if lep is not None:
+                    ep_tag = f"{cur_season}E{lep:02d}"
+
+            rt = extract_resolution_tag(comb, "") or "STD"
+            at = extract_audio_tier(comb)
+            b_key, _, _ = canonical_quality_bucket(extract_movie_variant_key(comb, rt, at), rt)
+            vk = b_key if b_key != "STANDARD" else rt
+            f_uid = str(getattr(getattr(m, "document", None), "id", "") or "")
+
+            if await exists_live_in_storage(pub_title, ep_tag, vk, file_unique_id=f_uid, file_size=sz):
+                skipped_now += 1
+                last_msg_id = max(last_msg_id, m.id)
+                continue
+
+            final_cap = build_final_caption(raw_fn or rfn, raw_txt, meta, sz, ep_tag)
+            sent = None
+            try:
+                sent = await publish_file_with_green_buttons(
+                    dest_ch, m.media, final_cap, is_series=(ep_tag != "MOVIE")
+                )
+            except ChatForwardsRestrictedError:
+                stop_reason = "PROTECTED"
+                break
+            except FloodWaitError as fw:
+                if fw.seconds <= 1800:
+                    await asyncio.sleep(fw.seconds + 15)
+                    try:
+                        sent = await publish_file_with_green_buttons(
+                            dest_ch, m.media, final_cap, is_series=(ep_tag != "MOVIE")
+                        )
+                    except Exception:
+                        stop_reason = "RETRY_LATER"
+                        break
+                else:
+                    stop_reason = f"FLOOD_LONG:{fw.seconds}"
+                    break
+            except Exception as e:
+                print(f"⚠️ chcrawl copy error ({pub_title} msg {m.id}): {redact_secrets(e)}")
+                last_msg_id = max(last_msg_id, m.id)
+                continue
+
+            if sent:
+                pk = normalize_title_key(pub_title)
+                record_indexed_file(dest_ch, sent.id, pk, ep_tag, rt, vk, at, rfn)
+                conn = sqlite3.connect("storage_index.db")
+                _flush_mirror_and_index(conn, [(
+                    dest_ch, sent.id, f_uid or str(sent.id), sz,
+                    "video" if m.video else "document", rfn, raw_txt[:1500],
+                    pk, ep_tag, rt, vk, at, int(time.time())
+                )])
+                conn.close()
+                copied_now += 1
+                total_copied += 1
+                if ep_tag != "MOVIE":
+                    last_ep_tag = ep_tag
+                last_msg_id = max(last_msg_id, m.id)
+                if copied_now % 5 == 0:
+                    _chcrawl_save_state(url, skind, pub_title, "in_progress", last_msg_id, total_copied)
+                if copied_now % 25 == 0:
+                    await asyncio.sleep(20.0)
+                else:
+                    await asyncio.sleep(random.uniform(*CHCRAWL_FILE_DELAY_RANGE))
+
+        if last_ep_tag and re.match(r"^S\d{2}E\d{2,4}$", last_ep_tag):
+            await update_series_index_card({**meta, "is_series": True}, last_ep_tag)
+
+        if stop_reason == "PROTECTED":
+            _chcrawl_save_state(url, skind, pub_title, "protected", last_msg_id, total_copied)
+        elif stop_reason:
+            _chcrawl_save_state(url, skind, pub_title, "in_progress", last_msg_id, total_copied)
+        else:
+            _chcrawl_save_state(url, skind, pub_title, "done", last_msg_id, total_copied)
+
+        return {"status": stop_reason or "done", "title": pub_title, "copied": copied_now, "skipped": skipped_now}
+    finally:
+        if joined_now:
+            await _chcrawl_leave_channel_safe(entity)
+
+
+async def run_channel_crawler(source_kind: str = "all", title_filter: str = "", force_recheck: bool = False):
+    global CHCRAWL_RUNNING, CHCRAWL_STOP
+    if CHCRAWL_RUNNING:
+        await client.send_message("me", "⏳ Channel crawler is already running. Send <code>.chstop</code> to pause.", parse_mode="HTML")
+        return
+    CHCRAWL_RUNNING, CHCRAWL_STOP = True, False
+    shows_done, shows_skipped, files_copied, files_skipped = 0, 0, 0, 0
+    stop_note = ""
+    try:
+        items = await _chcrawl_collect_catalog(source_kind=source_kind, title_filter=title_filter)
+        if not items:
+            await client.send_message(
+                "me",
+                f"⚠️ No matching show links found in <code>{source_kind}</code>"
+                + (f" for <code>{title_filter}</code>." if title_filter else "."),
+                parse_mode="HTML",
+            )
+            return
+
+        used_today = _chcrawl_get_daily_joins()
+        await client.send_message(
+            "me",
+            f"🚀 <b>Channel Crawler Started</b>\n"
+            f"• <b>Source:</b> <code>{source_kind.upper()}</code>"
+            + (f" | <b>Filter:</b> <code>{title_filter}</code>" if title_filter else "")
+            + f"\n• <b>Shows Found:</b> <code>{len(items)}</code>\n"
+            f"• <b>Private Joins Today:</b> <code>{used_today}/{CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY}</code>",
+            parse_mode="HTML",
+        )
+
+        for entry in items:
+            if CHCRAWL_STOP:
+                stop_note = "🛑 Paused by <code>.chstop</code>."
+                break
+            res = await _chcrawl_crawl_single_show(entry, force_recheck=force_recheck)
+            st = res["status"]
+            files_copied += res["copied"]
+            files_skipped += res["skipped"]
+
+            if st == "skipped_done":
+                shows_skipped += 1
+                continue
+            if st == "DAILY_JOIN_LIMIT":
+                stop_note = f"🛡️ Reached safe daily cap (<code>{CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY}</code> private joins/day). Run <code>.chcrawl {source_kind}</code> tomorrow to auto-resume."
+                break
+            if st.startswith("FLOOD_LONG:"):
+                secs = st.split(":", 1)[1]
+                stop_note = f"⏳ Telegram FloodWait (<code>{secs}s</code>). Paused safely with progress saved."
+                break
+            if st == "STOPPED":
+                stop_note = "🛑 Paused by <code>.chstop</code>."
+                break
+            if st == "done":
+                shows_done += 1
+                if res["copied"] > 0:
+                    await client.send_message(
+                        "me",
+                        f"✅ <b>Crawled:</b> <code>{res['title']}</code> — <code>+{res['copied']}</code> copied, <code>{res['skipped']}</code> already stored",
+                        parse_mode="HTML",
+                    )
+            await asyncio.sleep(1.5)
+
+        await client.send_message(
+            "me",
+            f"🏁 <b>Channel Crawler Report ({source_kind.upper()})</b>\n"
+            f"• <b>Shows Completed:</b> <code>{shows_done}</code> | <b>Already Done Skipped:</b> <code>{shows_skipped}</code>\n"
+            f"• <b>Files Copied:</b> <code>{files_copied}</code> | <b>Duplicates Skipped:</b> <code>{files_skipped}</code>\n"
+            f"• <b>Private Joins Today:</b> <code>{_chcrawl_get_daily_joins()}/{CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY}</code>"
+            + (f"\n\n{stop_note}" if stop_note else ""),
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        await client.send_message("me", f"⚠️ <b>Channel Crawler Error:</b> <code>{redact_secrets(e)[:300]}</code>", parse_mode="HTML")
+    finally:
+        CHCRAWL_RUNNING = False
+
+
+def get_chcrawl_status_text() -> str:
+    conn = sqlite3.connect("storage_index.db")
+    rows = conn.execute(
+        "SELECT status, COUNT(*), COALESCE(SUM(copied_count), 0) FROM channel_crawl_state GROUP BY status"
+    ).fetchall()
+    conn.close()
+    counts = {r[0]: (r[1], r[2]) for r in rows}
+    total_files = sum(r[2] for r in rows)
+    return (
+        f"📊 <b>Channel Crawler Status</b>\n"
+        f"• <b>Running:</b> <code>{'YES' if CHCRAWL_RUNNING else 'NO'}</code>\n"
+        f"• <b>Done Shows:</b> <code>{counts.get('done', (0, 0))[0]}</code> | "
+        f"<b>In Progress:</b> <code>{counts.get('in_progress', (0, 0))[0]}</code>\n"
+        f"• <b>Expired / Protected:</b> <code>{counts.get('expired', (0, 0))[0]}</code> / <code>{counts.get('protected', (0, 0))[0]}</code>\n"
+        f"• <b>Total Files Copied:</b> <code>{total_files}</code>\n"
+        f"• <b>Private Joins Today:</b> <code>{_chcrawl_get_daily_joins()}/{CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY}</code>"
+    )
+
+  
 async def init_all_delivery_bots():
     global BOT_POOL
     roles = ["series", "movies", "backup"]
@@ -7130,6 +7601,33 @@ async def on_outgoing_trigger(event):
             asyncio.create_task(_run_ri())
             return
 
+        if low in (".chstop", ".chcrawl stop"):
+            global CHCRAWL_STOP
+            CHCRAWL_STOP = True
+            await event.reply("🛑 <b>Stopping channel crawler safely (progress saved)...</b>", parse_mode="HTML")
+            return
+
+        if low in (".chstatus", ".chcrawl status"):
+            await event.reply(get_chcrawl_status_text(), parse_mode="HTML")
+            return
+
+        if low == ".chget" or low.startswith(".chget "):
+            q = text.split(maxsplit=1)[1].strip() if " " in text else ""
+            if not q:
+                await event.reply("ℹ️ Usage: <code>.chget 13 Reasons Why</code>", parse_mode="HTML")
+                return
+            await event.reply(f"🔎 <b>Checking channels for:</b> <code>{q}</code>...", parse_mode="HTML")
+            asyncio.create_task(run_channel_crawler(source_kind="all", title_filter=q, force_recheck=True))
+            return
+
+        if low == ".chcrawl" or low.startswith(".chcrawl "):
+            arg = text.split(maxsplit=1)[1].strip().lower() if " " in text else "all"
+            src = arg if arg in ("series", "anime", "all") else "all"
+            await event.reply(f"🚀 <b>Starting channel crawler (<code>{src.upper()}</code>)...</b>", parse_mode="HTML")
+            asyncio.create_task(run_channel_crawler(source_kind=src, force_recheck=False))
+            return
+
+         
         if low.startswith(".syncbot"):
             arg = text.split(maxsplit=1)[1].strip() if len(text.split()) > 1 else "all"
             if arg.lower() == "stop": SYNCBOT_STOP = True; await event.reply("🛑 Stopping .syncbot...", parse_mode="HTML"); return
