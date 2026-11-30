@@ -282,13 +282,19 @@ def score_title_match(candidate_text: str, target_title: str, target_year: int =
     if target_year and target_year in cand_years: score += 8.0
     cis = detect_series_signal(candidate_text)
     has_movie_icon = "🎬" in (candidate_text or "")
+    looks_like_movie_file = bool(
+        has_movie_icon
+        or re.search(r"\b\d+(?:\.\d+)?\s*(?:GB|MB)\b", candidate_text or "", re.I)
+        or re.search(r"\b(?:the\s+movie|blu-?ray|web-?dl|webrip|hdrip|dvdrip|hevc|x264|x265|480p|720p|1080p|2160p|4k)\b", candidate_text or "", re.I)
+    )
     if expected_media_type == "series":
-        score += 18.0 if cis else (-32.0 if has_movie_icon else -28.0)
+        score += 18.0 if cis else (-45.0 if looks_like_movie_file else -22.0)
     elif expected_media_type == "movie":
-        score += (12.0 if has_movie_icon else 6.0) if not cis else -28.0
+        score += (12.0 if has_movie_icon else 6.0) if not cis else -45.0
     elif cand_years:
         score += min(4.0, max(0.0, (max(cand_years) - 1980) * 0.08))
     return max(0.0, min(110.0, score))
+
 
 
 def is_strict_title_and_year_match(candidate_text: str, target_title: str, target_year: int = None, expected_media_type: str = None) -> bool:
@@ -4167,7 +4173,10 @@ async def smart_click_button(btn, bot_entity: str = None) -> dict:
         return {"ok": True, "switched_bot": None, "external_url": None}
     except asyncio.TimeoutError: return {"ok": True, "switched_bot": None, "external_url": None}
     except FloodWaitError as fw: await asyncio.sleep(min(fw.seconds + 2, 30)); return {"ok": False, "rate_limited": True}
-    except Exception: return {"ok": False}
+    except Exception as e:
+        print(f"⚠️ smart_click_button error ({bot_entity}): {redact_secrets(e)}")
+        return {"ok": False}
+
 
 NEXT_PAGE_RE = re.compile(
     r"(?:\bnext\b|\bmore\b|\bload\s*more\b|\bshow\s*more\b|\bview\s*more\b|\bnext\s*page\b|⏩|⏭|➡️|➡|▶|»|›|->|>>)",
@@ -4527,10 +4536,11 @@ def classify_button(btn, msg_text: str = "") -> dict:
     cb_str = raw_cb.decode("utf-8", errors="ignore") if isinstance(raw_cb, (bytes, bytearray)) else str(raw_cb or "")
     has_ep_or_season_header = bool(re.search(r"\b(?:total\s+episodes?|season\s*0*\d+|select\s+season|select\s+quality|choose\s+options?)\b", msg_low))
     is_search_page = bool(
-        (re.search(r"\b(?:found\s+\d+\s+results?|\d+\s+titles?|search\s+results|choose\s+the\s+correct\s+title)\b", msg_low)
-         or msg_text.strip().startswith("🔍"))
+        (re.search(r"\b(?:found\s+[\d,]+\s+results?|[\d,]+\s+titles?|search\s+results|choose\s+the\s+correct\s+title|page\s+\d+\s+of\s+\d+)\b", msg_low)
+         or msg_text.strip().startswith(("🔍", "🔎")))
         and not has_ep_or_season_header
     )
+
     info = {"text": txt, "url": url, "cb_str": cb_str, "btn": btn, "kind": "unknown", "season_num": None, "ep_num": None, "quality": None, "size_mb": parse_size_mb(txt)}
     if any(w in low for w in AD_PROMO_WORDS): info["kind"] = "ad_promo"; return info
     if any(w in low for w in ["captcha", "verify", "i am not a robot", "human", "shortlink", "unlock token", "buy premium", "pay "]) or (url and "t.me/" not in url.lower() and any(w in low for w in ["verify", "token", "unlock"])):
@@ -4552,6 +4562,10 @@ def classify_button(btn, msg_text: str = "") -> dict:
     if re.fullmatch(r"all(?:\s+qualit\w*)?", low): info["kind"] = "quality_filter"; return info
     if re.search(r"\b(?:pdf|epub|cbz|cbr|chapter\s*\d+|manga|novel|zip|rar)\b", low):
         info["kind"] = "non_video"; return info
+    if re.search(r"\bwatch\s+show\b", plain_low):
+        info["kind"] = "close"; return info
+    if re.fullmatch(r"episodes?\s*[·•:\-]\s*\d+", plain_low):
+        info["kind"] = "all_episodes_btn"; return info
     if is_search_page: info["kind"] = "title"; info["quality"] = parse_quality_descriptor(txt); return info
     if not re.search(r"\bS\d{1,2}M\d{1,2}\b", txt, re.I):
         em = re.search(r"\b(?:S0*(\d{1,2})\s*)?(?:E|EP\.?|Episode\s*)0*(\d{1,3})\b", txt, re.I)
@@ -4646,7 +4660,7 @@ async def find_latest_bot_message(bot_entity: str, tracked_msg_id: int = None, m
                     continue
                 if m.buttons and not _is_file_footer_only(m):
                     return m
-                if not tracked_msg_id and m.text and len(m.text.strip()) > 3 and not re.match(r"^(?:checking|loading)\b", m.text.strip(), re.I):
+                if not tracked_msg_id and m.text and len(m.text.strip()) > 3 and not re.match(r"^(?:checking|loading|searching|fetching|please\s+wait|wait\b|processing)", strip_emojis_and_diacritics(m.text).strip(), re.I):
                     return m
         except Exception:
             pass
@@ -4663,14 +4677,21 @@ async def find_latest_bot_message(bot_entity: str, tracked_msg_id: int = None, m
 
 async def wait_for_bot_response(bot_entity: str, tracked_msg_id: int = None, old_sig: str = "", min_msg_id: int = 0, max_wait: float = 6.5):
     anchor_id = max(min_msg_id or 0, tracked_msg_id or 0)
+    fallback_text_msg = None
     for _ in range(max(1, int(max_wait / 0.5))):
         if SKIP_CURRENT_TITLE:
             return None
         await asyncio.sleep(0.5)
         m = await find_latest_bot_message(bot_entity, tracked_msg_id, min_msg_id, prefer_new_after=anchor_id, old_sig=old_sig)
-        if m and inspect_bot_message(m)["sig"] != old_sig:
-            return m
-    return await find_latest_bot_message(bot_entity, tracked_msg_id, min_msg_id, prefer_new_after=anchor_id, old_sig=old_sig)
+        if m:
+            mi = inspect_bot_message(m)
+            if mi["sig"] != old_sig:
+                if mi["state"] == "TEXT_ONLY" and not m.buttons:
+                    fallback_text_msg = m
+                    continue
+                return m
+    return await find_latest_bot_message(bot_entity, tracked_msg_id, min_msg_id, prefer_new_after=anchor_id, old_sig=old_sig) or fallback_text_msg
+
 
 
 def score_quality_for_preferences(qd: dict, btn_text: str, q_pref: str = None, l_pref: str = None, a_pref: str = None) -> float:
@@ -5203,7 +5224,8 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
     pick_best_only = bool(task_ctx.get("pick_best_only", True) or qp)
 
     active_bot, tid, min_id = bot_entity, (initial_msg.id if initial_msg else None), 0
-    vsigs, clicked, retried_ny, verified = set(), set(), False, 0
+    vsigs, clicked, retried_ny, verified, title_pages_walked = set(), set(), False, 0, 0
+
 
     if send_search and not initial_msg:
         try:
@@ -5253,7 +5275,11 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
                 if nxt and insp["sig"] not in vsigs:
                     vsigs.add(insp["sig"]); osig = insp["sig"]; await smart_click_button(nxt[0]["btn"], active_bot)
                     cur = await wait_for_bot_response(active_bot, tid, osig, max_wait=7.0); continue
-                chosen = await ai_choose_button_from_live_menu(insp, f"Select Season {ts} ONLY of {query}", clicked)
+                all_ep_b = insp["by_kind"].get("all_episodes_btn", [])
+                if all_ep_b and f"{cur.id}:{all_ep_b[0]['text']}" not in clicked:
+                    chosen = all_ep_b[0]
+                else:
+                    chosen = await ai_choose_button_from_live_menu(insp, f"Select Season {ts} ONLY of {query}", clicked)
                 if not chosen: return {"status": "NO_RESULT", "bot": active_bot, "verified": verified}
             ck = f"{cur.id}:{chosen['text']}"
             if ck in clicked:
@@ -5308,21 +5334,54 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
 
         if st == "TITLE_LIST":
             scored = []
-            pref_yr = task_ctx.get("preferred_year")
+            pref_yr = ty or task_ctx.get("preferred_year")
+            nxt = insp["by_kind"].get("next_page", [])
             for it in insp["by_kind"].get("title", []):
                 if f"{cur.id}:{it['text']}" in clicked: continue
                 sc = score_title_match(it["text"], query, ty, etype)
                 if sc < 60.0 and raw_q.lower() != query.lower(): sc = score_title_match(it["text"], raw_q, ty, etype)
                 if sc >= 60.0:
-                    yr_bonus = 6.0 if (pref_yr and str(pref_yr) in it["text"]) else 0.0
-                    scored.append((sc + yr_bonus + score_quality_for_preferences(it.get("quality"), it["text"], qp, lp, ap) * 0.02, it))
+                    cand_yrs = [int(y) for y in re.findall(r"\b(19[5-9]\d|20[0-3]\d)\b", it["text"] or "")]
+                    yr_adj, exact_yr = 0.0, False
+                    if pref_yr and cand_yrs:
+                        if pref_yr in cand_yrs:
+                            yr_adj, exact_yr = 18.0, True
+                        elif any(abs(y - pref_yr) <= 1 for y in cand_yrs):
+                            yr_adj, exact_yr = 6.0, True
+                        else:
+                            yr_adj = -35.0
+                    is_ser_btn = detect_series_signal(it["text"])
+                    if etype == "series" and is_ser_btn:
+                        sc += 25.0
+                    final_sc = sc + yr_adj + score_quality_for_preferences(it.get("quality"), it["text"], qp, lp, ap) * 0.02
+                    if final_sc >= 55.0:
+                        scored.append((final_sc, is_ser_btn, exact_yr, bool(cand_yrs), it))
+            need_next_for_series = (
+                etype == "series"
+                and nxt
+                and insp["sig"] not in vsigs
+                and title_pages_walked < 8
+                and not any(x[1] for x in scored)
+            )
+            need_next_for_year = (
+                bool(pref_yr)
+                and etype != "series"
+                and nxt
+                and insp["sig"] not in vsigs
+                and title_pages_walked < 6
+                and (not scored or (not any(x[2] for x in scored) and all(x[3] for x in scored)))
+            )
+            if need_next_for_series or need_next_for_year:
+                title_pages_walked += 1
+                vsigs.add(insp["sig"]); osig = insp["sig"]; await smart_click_button(nxt[0]["btn"], active_bot)
+                cur = await wait_for_bot_response(active_bot, tid, osig, max_wait=6.5); continue
             if scored:
-                chosen = sorted(scored, key=lambda x: x[0], reverse=True)[0][1]
+                chosen = sorted(scored, key=lambda x: x[0], reverse=True)[0][4]
             else:
-                nxt = insp["by_kind"].get("next_page", [])
-                if nxt and insp["sig"] not in vsigs:
+                if nxt and insp["sig"] not in vsigs and title_pages_walked < 8:
+                    title_pages_walked += 1
                     vsigs.add(insp["sig"]); osig = insp["sig"]; await smart_click_button(nxt[0]["btn"], active_bot)
-                    cur = await wait_for_bot_response(active_bot, tid, osig, max_wait=5.0); continue
+                    cur = await wait_for_bot_response(active_bot, tid, osig, max_wait=6.5); continue
                 chosen = await ai_choose_button_from_live_menu(insp, goal, clicked)
 
             if chosen and chosen["kind"] != "next_page":
