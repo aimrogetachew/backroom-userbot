@@ -311,6 +311,12 @@ def parse_quality_descriptor(text: str) -> dict:
     if not raw:
         return None
     stripped_plain = re.sub(r"[^\w\s.\-+]", " ", raw).strip().lower()
+    if stripped_plain == "standard":
+        return {
+            "resolution": "", "source": "", "hdr": "", "codec": "x264", "ten_bit": False,
+            "audio_tier": 1, "audio_tag": "", "languages": [], "is_dub": False, "is_sub": False,
+            "variant_key": "STD", "display_label": "Standard", "rank": 10
+        }
     if stripped_plain == "other":
         return {
             "resolution": "", "source": "Other", "hdr": "", "codec": "", "ten_bit": False,
@@ -4563,7 +4569,7 @@ def classify_button(btn, msg_text: str = "") -> dict:
         leftover = re.sub(
             r"\b(?:4k|uhd|144p|240p|360p|480p|540p|576p|720p|1080p|1440p|2160p|"
             r"blu-?ray|bdrip|brrip|remux|web-?dl|webrip|hdrip|dvdrip|hdts|ts|cam|camrip|hdcam|"
-            r"h\.?264|h\.?265|x264|x265|hevc|av1|vp9|10-?bit|hdr10\+?|hdr|dv|other)\b",
+            r"h\.?264|h\.?265|x264|x265|hevc|av1|vp9|10-?bit|hdr10\+?|hdr|dv|standard|other)\b",
             " ", strip_emojis_and_diacritics(txt), flags=re.I
         )
         leftover = re.sub(r"[^a-zA-Z0-9]+", "", leftover).strip()
@@ -4630,33 +4636,30 @@ def _is_file_footer_only(msg) -> bool:
     return bool(btexts) and all(any(k in t for k in FILE_FOOTER_BTNS) for t in btexts)
 
 async def find_latest_bot_message(bot_entity: str, tracked_msg_id: int = None, min_msg_id: int = 0, prefer_new_after: int = 0, old_sig: str = ""):
-    # 1. Check tracked message first if it was edited in-place
-    tracked_msg = None
-    if tracked_msg_id:
+    floor_id = max(min_msg_id or 0, prefer_new_after or 0)
+    if floor_id > 0 or not tracked_msg_id:
         try:
-            m = await client.get_messages(bot_entity, ids=tracked_msg_id)
-            if m and (m.buttons or m.video or m.document):
-                tracked_msg = m
-                if not old_sig or inspect_bot_message(m)["sig"] != old_sig:
+            for m in await client.get_messages(bot_entity, limit=8):
+                if not m or m.out or m.id <= floor_id:
+                    continue
+                if m.video or (m.document and (m.file.size or 0) >= MIN_VIDEO_SIZE_BYTES):
+                    continue
+                if m.buttons and not _is_file_footer_only(m):
+                    return m
+                if not tracked_msg_id and m.text and len(m.text.strip()) > 3 and not re.match(r"^(?:checking|loading)\b", m.text.strip(), re.I):
                     return m
         except Exception:
             pass
 
-    # 2. Otherwise check if the bot sent a brand-new menu message (e.g. clicking a title sends a new poster card)
-    floor_id = max(min_msg_id or 0, prefer_new_after or 0)
-    try:
-        for m in await client.get_messages(bot_entity, limit=8):
-            if not m or m.out or m.id <= floor_id:
-                continue
-            if m.video or (m.document and (m.file.size or 0) >= MIN_VIDEO_SIZE_BYTES):
-                continue
-            if m.buttons and not _is_file_footer_only(m):
+    if tracked_msg_id:
+        try:
+            m = await client.get_messages(bot_entity, ids=tracked_msg_id)
+            if m and (m.buttons or m.video or m.document):
                 return m
-            if not tracked_msg_id and m.text and len(m.text.strip()) > 3 and not re.match(r"^(?:checking|loading)\b", m.text.strip(), re.I):
-                return m
-    except Exception:
-        pass
-    return tracked_msg
+        except Exception:
+            pass
+    return None
+
 
 async def wait_for_bot_response(bot_entity: str, tracked_msg_id: int = None, old_sig: str = "", min_msg_id: int = 0, max_wait: float = 6.5):
     anchor_id = max(min_msg_id or 0, tracked_msg_id or 0)
@@ -4960,20 +4963,33 @@ async def _walk_single_grid_pages(initial_msg, query: str, season_num: int, acti
                 _, btn, bt = bmap[(ep, br, vk, en)]
                 if ACTIVE_JOB is not None:
                     ACTIVE_JOB["ep_tag"], ACTIVE_JOB["res_tag"] = ep, br
-                FILE_COMPLETED_EVENT.clear()
-                pts = LAST_DELIVERED_MEDIA.get("ts", 0)
-                cr = await smart_click_button(btn, bot_entity)
-                if cr.get("external_url"):
-                    return verified
-                try:
-                    await asyncio.wait_for(FILE_COMPLETED_EVENT.wait(), timeout=55)
-                    if LAST_DELIVERED_MEDIA.get("ts", 0) > pts and LAST_DELIVERED_MEDIA.get("verified"):
-                        verified += 1
-                        if rem is not None and en in rem:
-                            rem.discard(en)
-                except asyncio.TimeoutError:
-                    pass
+                for _attempt in range(2):
+                    FILE_COMPLETED_EVENT.clear()
+                    pts = LAST_DELIVERED_MEDIA.get("ts", 0)
+                    click_btn = btn
+                    if _attempt > 0:
+                        try:
+                            ref_m = await client.get_messages(bot_entity, ids=mid)
+                            if ref_m and ref_m.buttons:
+                                fresh_b = next((b for r in ref_m.buttons for b in r if (b.text or "").strip() == (btn.text or "").strip()), None)
+                                if fresh_b:
+                                    click_btn = fresh_b
+                        except Exception:
+                            pass
+                    cr = await smart_click_button(click_btn, bot_entity)
+                    if cr.get("external_url"):
+                        return verified
+                    try:
+                        await asyncio.wait_for(FILE_COMPLETED_EVENT.wait(), timeout=28 if _attempt == 0 else 35)
+                        if LAST_DELIVERED_MEDIA.get("ts", 0) > pts and LAST_DELIVERED_MEDIA.get("verified"):
+                            verified += 1
+                            if rem is not None and en in rem:
+                                rem.discard(en)
+                            break
+                    except asyncio.TimeoutError:
+                        await asyncio.sleep(1.5)
                 await asyncio.sleep(1.5)
+
 
         if (rem is not None and len(rem) == 0) or (pick_best_movie_only and is_movie_only_page and verified > 0):
 
@@ -5246,11 +5262,27 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
                     cur = late
                     continue
                 return {"status": "NO_RESULT", "bot": active_bot, "verified": verified}
-            clicked.add(ck); osig = insp["sig"]; rc = await smart_click_button(chosen["btn"], active_bot)
-            if rc.get("switched_bot") and rc["switched_bot"].lower() != active_bot.lower():
-                active_bot, tid = rc["switched_bot"], None; cur = await wait_for_bot_response(active_bot, max_wait=10.0)
-            else:
+            clicked.add(ck); osig = insp["sig"]
+            for _attempt in range(2):
+                click_btn = chosen["btn"]
+                if _attempt > 0 and tid:
+                    try:
+                        ref_m = await client.get_messages(active_bot, ids=tid)
+                        if ref_m and ref_m.buttons:
+                            fresh_b = next((b for r in ref_m.buttons for b in r if (b.text or "").strip() == (chosen["btn"].text or "").strip()), None)
+                            if fresh_b:
+                                click_btn = fresh_b
+                    except Exception:
+                        pass
+                rc = await smart_click_button(click_btn, active_bot)
+                if rc.get("switched_bot") and rc["switched_bot"].lower() != active_bot.lower():
+                    active_bot, tid = rc["switched_bot"], None
+                    cur = await wait_for_bot_response(active_bot, max_wait=10.0)
+                    break
                 cur = await wait_for_bot_response(active_bot, tid, osig, max_wait=10.0)
+                if cur and (cur.id != tid or inspect_bot_message(cur)["sig"] != osig):
+                    break
+                await asyncio.sleep(1.0)
             continue
 
         if st == "LANGUAGE_MENU":
@@ -5294,21 +5326,41 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
                 chosen = await ai_choose_button_from_live_menu(insp, goal, clicked)
 
             if chosen and chosen["kind"] != "next_page":
-                clicked.add(f"{cur.id}:{chosen['text']}"); osig = insp["sig"]; ts0 = time.time()
-                pre_latest = await client.get_messages(active_bot, limit=1)
-                pre_id = pre_latest[0].id if pre_latest else cur.id
-                rc = await smart_click_button(chosen["btn"], active_bot)
-                if rc.get("switched_bot") and rc["switched_bot"].lower() != active_bot.lower():
-                    active_bot, tid = rc["switched_bot"], None
-                    cur = await wait_for_bot_response(active_bot, max_wait=7.0)
-                else:
+                clicked.add(f"{cur.id}:{chosen['text']}"); osig = insp["sig"]
+                for _attempt in range(2):
+                    ts0 = time.time()
+                    pre_latest = await client.get_messages(active_bot, limit=1)
+                    pre_id = pre_latest[0].id if pre_latest else cur.id
+                    click_btn = chosen["btn"]
+                    if _attempt > 0 and tid:
+                        try:
+                            ref_m = await client.get_messages(active_bot, ids=tid)
+                            if ref_m and ref_m.buttons:
+                                fresh_b = next((b for r in ref_m.buttons for b in r if (b.text or "").strip() == (chosen["btn"].text or "").strip()), None)
+                                if fresh_b:
+                                    click_btn = fresh_b
+                        except Exception:
+                            pass
+                    rc = await smart_click_button(click_btn, active_bot)
+                    if rc.get("switched_bot") and rc["switched_bot"].lower() != active_bot.lower():
+                        active_bot, tid = rc["switched_bot"], None
+                        cur = await wait_for_bot_response(active_bot, max_wait=7.0)
+                        break
                     upd = await wait_for_bot_response(active_bot, tid, osig, min_msg_id=pre_id, max_wait=7.0)
-                    if upd and inspect_bot_message(upd)["sig"] != osig:
+                    if upd and (upd.id != tid or inspect_bot_message(upd)["sig"] != osig):
                         cur, tid = upd, upd.id
-                    else:
-                        got = await wait_for_media_burst(ts0, initial_wait=24.0, quiet_gap=8.0)
-                        if got > 0: return {"status": "VERIFIED", "bot": active_bot, "verified": verified + got}
-                        cur = await find_latest_bot_message(active_bot, tid, prefer_new_after=pre_id)
+                        break
+                    got = await wait_for_media_burst(ts0, initial_wait=14.0 if _attempt == 0 else 24.0, quiet_gap=8.0)
+                    if got > 0:
+                        return {"status": "VERIFIED", "bot": active_bot, "verified": verified + got}
+                    late = await find_latest_bot_message(active_bot, tid, prefer_new_after=pre_id)
+                    if late and (late.id != tid or inspect_bot_message(late)["sig"] != osig):
+                        cur, tid = late, late.id
+                        break
+                    cur = late
+                    if _attempt == 0:
+                        await asyncio.sleep(1.0)
+
                 continue
             nxt = insp["by_kind"].get("next_page", [])
             if nxt and insp["sig"] not in vsigs:
@@ -5412,6 +5464,11 @@ async def process_queue():
                     await client.send_message("me", f"⚠️ <b>Not Found:</b> <code>{pop}</code> (Checked: <code>{', '.join(dict.fromkeys(sources_used))}</code>)", parse_mode="HTML")
             except Exception as e:
                 print(f"⚠️ Queue error: {redact_secrets(e)}"); await asyncio.sleep(2.0)
+                try:
+                    await client.send_message("me", f"⚠️ Queue error: {redact_secrets(str(e))[:300]}")
+                except Exception:
+                    pass
+
     finally:
         CURRENT_PIPELINE_ACTIVE, ACTIVE_JOB = False, None
 
@@ -5767,8 +5824,7 @@ async def dispatch_native_tool(name: str, args: dict, raw_req: str) -> str:
     if name == "queue_media_download":
         seasons_val = args.get("seasons_mode") if args.get("seasons_mode") in ("remaining", "rest", "all") else args.get("seasons")
         cmd = {"raw": args["title"], "title": args["title"], "year": args.get("year"), "media_type": args.get("media_type"), "seasons": seasons_val, "season": seasons_val[0] if isinstance(seasons_val, list) and seasons_val else None, "episodes": args.get("episodes"), "bot_entity": (args.get("preferred_bot") or "").lstrip("@").strip() or None, "quality_pref": args.get("quality_pref"), "language_pref": args.get("language_pref"), "audio_pref": args.get("audio_pref"), "show_qualities_only": bool(args.get("show_qualities_only")), "all_qualities": True, "manual": True}
-        TITLE_QUEUE.appendleft((cmd, True))
-        if CURRENT_PIPELINE_ACTIVE: SKIP_CURRENT_TITLE = True; FILE_COMPLETED_EVENT.set(); await asyncio.sleep(1.0)
+        TITLE_QUEUE.append((cmd, True))
         asyncio.create_task(process_queue())
         return f"Queued '{args['title']}' (seasons={seasons_val or 'ALL_SEASONS'}, bot={cmd['bot_entity'] or 'TV Series Index + Bot Pool'})."
     if name == "harvest_channel_or_bot":
