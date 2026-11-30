@@ -3152,7 +3152,7 @@ async def poll_single_delivery_bot(bot_obj: dict):
                             if im.get("ok"): schedule_bot_auto_delete(buname, cid, im["result"]["message_id"])
                             continue
 
-                        slug, sc = m.group(1).lower(), m.group(2).upper()                        slug, sc = m.group(1).lower(), m.group(2).upper()
+                        slug, sc = m.group(1).lower(), m.group(2).upper()               
                         await _send_season_or_arc_menu(session, tok, buname, cid, umid, slug, sc)
             except Exception:
                 await asyncio.sleep(4)
