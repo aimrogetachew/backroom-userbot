@@ -194,7 +194,17 @@ def pick_bot_for_role(role: str = "any") -> dict:
 # 2. TITLE NORMALIZER, FUZZY MATCHER & DYNAMIC QUALITY PARSER
 # ============================================================================
 JUNK_PREFIX_RE = re.compile(r"^(?:\s*(?:\[(?:CF|MFA|CC|SO|AE|PSA|YTS|RARBG|PAHE|DFBC|TOONWORLD4ALL|[^\]]{1,16})\]|\b(?:DFBC|Toonworld4all|Toonworld|KatmovieHD|Vegamovies|MoviesMod|Filmyzilla|HDHub4u|18\+)\b|@[A-Za-z0-9_]+|S\d{1,2}E\d{1,3}\s*[\-–:]\s*))+", re.I)
-JUNK_TOKENS_RE = re.compile(r"\b(?:Linkz|Multi\s*Aud(?:io)?|Dual\s*Aud(?:io)?|ESub|MSub|UNCUT|EXTENDED|REMASTERED|BluRay|BDRip|BRRip|WEB-?DL|WEBRip|HDRip|DVDRip|CAMRip|HDTS|HDR10\+?|HDR|DV|Dolby\s*Vision|NF|AMZN|DSNP|Pahe|PSA|YTS|RARBG|BONE|GalaxyRG|DFBC|Toonworld4all|MKV|MP4|AVI|HEVC|x265|x264|h265|h264|AV1|VP9|10Bit|8Bit|6CH|8CH|AAC\d*(?:[\.\s]\d)?|DDP\d*(?:[\.\s]\d)?|AC3|Atmos|Dubbed|Dub|Series)\b.*$", re.I)
+PREFER_4K_OVER_1080P = False
+
+JUNK_TOKENS_RE = re.compile(
+    r"\b(?:Linkz|Multi\s*Aud(?:io)?|Dual\s*Aud(?:io)?|ESub|MSub|UNCUT|EXTENDED|REMASTERED|"
+    r"Blu-?Ray|BDRip|BRRip|WEB-?DL|WEBRip|HDRip|DVDRip|CAMRip|HDTS|TS|HDR10\+?|HDR|DV|Dolby\s*Vision|"
+    r"NF|AMZN|DSNP|Pahe|PSA|YTS|RARBG|BONE|GalaxyRG|DFBC|Toonworld4all|MKV|MP4|AVI|"
+    r"HEVC|x265|x264|h\.?265|h\.?264|AV1|VP9|10Bit|8Bit|6CH|8CH|AAC\d*(?:[\.\s]\d)?|"
+    r"DDP\d*(?:[\.\s]\d)?|AC3|Atmos|Dubbed|Dub|Series)\b.*$",
+    re.I
+)
+
 AMHARIC_JUNK_RE = re.compile(r"(?:በጥራት|በይሳቅ|በትርጉም|ትርጉም|ምርጥ\s*ፊልም|አዳዲስ|ፊልሞችን|ህንድ\s*ፊልም|አማርኛ\s*ፊልም|Share)", re.I)
 ROMAN_MAP = {" ii": " 2", " iii": " 3", " iv": " 4", " v": " 5", " vi": " 6"}
 
@@ -220,6 +230,7 @@ def clean_for_movie_lookup(raw_name: str) -> str:
 
 def normalize_title_key(title: str) -> str:
     s = AMHARIC_JUNK_RE.sub(" ", strip_emojis_and_diacritics(strip_uploader_and_junk(title)))
+        s = re.sub(r"\(\s*unknown\s*\)", " ", s, flags=re.I)
     s = re.sub(r"['’`]", "", s)
     s = re.sub(r"\s*&\s*", " and ", s)
     s = re.sub(r"[._\-·•|:]+", " ", s).strip()
@@ -270,9 +281,15 @@ def score_title_match(candidate_text: str, target_title: str, target_year: int =
         else: return 0.0
     if target_year and target_year in cand_years: score += 8.0
     cis = detect_series_signal(candidate_text)
-    if expected_media_type == "series": score += 18.0 if cis else -28.0
-    elif expected_media_type == "movie": score += 6.0 if not cis else -24.0
+    has_movie_icon = "🎬" in (candidate_text or "")
+    if expected_media_type == "series":
+        score += 18.0 if cis else (-32.0 if has_movie_icon else -28.0)
+    elif expected_media_type == "movie":
+        score += (12.0 if has_movie_icon else 6.0) if not cis else -28.0
+    elif cand_years:
+        score += min(4.0, max(0.0, (max(cand_years) - 1980) * 0.08))
     return max(0.0, min(110.0, score))
+
 
 def is_strict_title_and_year_match(candidate_text: str, target_title: str, target_year: int = None, expected_media_type: str = None) -> bool:
     return score_title_match(candidate_text, target_title, target_year, expected_media_type) >= 60.0
@@ -291,21 +308,99 @@ def extract_audio_tier(text: str, num_langs: int = 1) -> int:
 
 def parse_quality_descriptor(text: str) -> dict:
     raw = (text or "").strip()
-    if not raw: return None
+    if not raw:
+        return None
+    stripped_plain = re.sub(r"[^\w\s.\-+]", " ", raw).strip().lower()
+    if stripped_plain == "other":
+        return {
+            "resolution": "", "source": "Other", "hdr": "", "codec": "", "ten_bit": False,
+            "audio_tier": 1, "audio_tag": "", "languages": [], "is_dub": False, "is_sub": False,
+            "variant_key": "OTHER", "display_label": "Other", "rank": -500
+        }
+
     res = extract_resolution_tag(raw, "")
-    source = next((lbl for pat, lbl in [(r"\b(?:bluray|bdrip|brrip|remux)\b", "BluRay"), (r"\bweb-?dl\b", "WEB-DL"), (r"\bwebrip\b", "WEBRip"), (r"\bhdrip\b", "HDRip"), (r"\bdvdrip\b", "DVDRip"), (r"\b(?:camrip|hdcam|cam)\b", "CAM"), (r"\b(?:hdts|telesync)\b", "HDTS")] if re.search(pat, raw, re.I)), "")
-    hdr = next((lbl for pat, lbl in [(r"\bdolby\s*vision\b|\bdovi\b|\bdv\b", "DV"), (r"\bhdr10\+", "HDR10+"), (r"\bhdr10\b", "HDR10"), (r"\bhdr\b", "HDR")] if re.search(pat, raw, re.I)), "")
-    codec = "x265" if re.search(r"\b(x265|h\.?265|hevc)\b", raw, re.I) else ("x264" if re.search(r"\b(x264|h\.?264|avc)\b", raw, re.I) else ("AV1" if re.search(r"\bav1\b", raw, re.I) else ("VP9" if re.search(r"\bvp9\b", raw, re.I) else "")))
+    source = next((lbl for pat, lbl in [
+        (r"\b(?:blu-?ray|bdrip|brrip|remux)\b", "BluRay"),
+        (r"\bweb-?dl\b", "WEB-DL"),
+        (r"\bwebrip\b", "WEBRip"),
+        (r"\bhdrip\b", "HDRip"),
+        (r"\bdvdrip\b", "DVDRip"),
+        (r"\b(?:camrip|hdcam|cam)\b", "CAM"),
+        (r"\b(?:hdts|telesync|ts)\b", "HDTS"),
+    ] if re.search(pat, raw, re.I)), "")
+
+    hdr = next((lbl for pat, lbl in [
+        (r"\bdolby\s*vision\b|\bdovi\b|\bdv\b", "DV"),
+        (r"\bhdr10\+", "HDR10+"),
+        (r"\bhdr10\b", "HDR10"),
+        (r"\bhdr\b", "HDR"),
+    ] if re.search(pat, raw, re.I)), "")
+
+    codec = (
+        "x265" if re.search(r"\b(x265|h\.?265|hevc)\b", raw, re.I) else
+        ("x264" if re.search(r"\b(x264|h\.?264|avc)\b", raw, re.I) else
+        ("AV1" if re.search(r"\bav1\b", raw, re.I) else
+        ("VP9" if re.search(r"\bvp9\b", raw, re.I) else "")))
+    )
     ten_bit = bool(re.search(r"\b10\s*-?bit\b", raw, re.I))
-    langs = [n for pat, n in [(r"\b(?:english|eng)\b", "English"), (r"\b(?:hindi|hin)\b", "Hindi"), (r"\b(?:japanese|jap|jpn)\b", "Japanese"), (r"\b(?:korean|kor)\b", "Korean"), (r"\b(?:tamil|tam)\b", "Tamil"), (r"\b(?:telugu|tel)\b", "Telugu"), (r"\b(?:turkish|tur)\b", "Turkish"), (r"\b(?:amharic|amh|ትርጉም|በትርጉም)\b", "Amharic")] if re.search(pat, raw, re.I)]
+    langs = [n for pat, n in [
+        (r"\b(?:english|eng)\b", "English"), (r"\b(?:hindi|hin)\b", "Hindi"),
+        (r"\b(?:japanese|jap|jpn)\b", "Japanese"), (r"\b(?:korean|kor)\b", "Korean"),
+        (r"\b(?:tamil|tam)\b", "Tamil"), (r"\b(?:telugu|tel)\b", "Telugu"),
+        (r"\b(?:turkish|tur)\b", "Turkish"), (r"\b(?:amharic|amh|ትርጉም|በትርጉም)\b", "Amharic")
+    ] if re.search(pat, raw, re.I)]
     tier = extract_audio_tier(raw, len(langs))
-    is_dub, is_sub = bool(re.search(r"\bdub(?:bed)?\b|በትርጉም|ትርጉም", raw, re.I)), bool(re.search(r"\b(?:esub|msub|subbed|subtitles?)\b", raw, re.I))
-    atag = "Multi-Audio" if tier == 3 else ("Dual-Audio" if tier == 2 else (f"{langs[0]} Dub" if (is_dub and langs) else ("Dubbed" if is_dub else ("/".join(langs[:2]) if langs else ("Sub" if is_sub else "")))))
-    if not any([res, source, hdr, codec, atag]): return None
-    lbl = " ".join(p for p in [("4K 2160p" if res == "2160P" else res.lower()) if res else "", source, hdr, (f"{codec} 10bit" if ten_bit and codec else (codec or ("10bit" if ten_bit else ""))), atag] if p).strip()
-    vk = "_".join(p for p in [res or "STD", re.sub(r"[^A-Z0-9]+", "", source.upper()) if source else "", re.sub(r"[^A-Z0-9]+", "", hdr.upper()) if hdr else "", codec.upper() if codec else "", "10BIT" if ten_bit else "", "MULTI" if tier == 3 else ("DUAL" if tier == 2 else (re.sub(r"[^A-Z0-9]+", "", atag.upper())[:10] if atag else ""))] if p)
-    rank = RESOLUTION_RANK.get(res, 0) * 100 + (45 if source == "BluRay" else (35 if source == "WEB-DL" else (20 if source else 0))) + (25 if hdr else 0) + (12 if codec in ("x265", "AV1") else (10 if codec else 0)) + (30 if tier == 3 else (20 if tier == 2 else 0))
-    return {"resolution": res, "source": source, "hdr": hdr, "codec": codec, "ten_bit": ten_bit, "audio_tier": tier, "audio_tag": atag, "languages": langs, "is_dub": is_dub, "is_sub": is_sub, "variant_key": vk, "display_label": lbl, "rank": rank}
+    is_dub = bool(re.search(r"\bdub(?:bed)?\b|በትርጉም|ትርጉም", raw, re.I))
+    is_sub = bool(re.search(r"\b(?:esub|msub|subbed|subtitles?)\b", raw, re.I))
+    atag = (
+        "Multi-Audio" if tier == 3 else
+        ("Dual-Audio" if tier == 2 else
+        (f"{langs[0]} Dub" if (is_dub and langs) else
+        ("Dubbed" if is_dub else ("/".join(langs[:2]) if langs else ("Sub" if is_sub else "")))))
+    )
+    if not any([res, source, hdr, codec, atag]):
+        return None
+
+    lbl = " ".join(p for p in [
+        ("4K 2160p" if res == "2160P" else res.lower()) if res else "",
+        source, hdr,
+        (f"{codec} 10bit" if ten_bit and codec else (codec or ("10bit" if ten_bit else ""))),
+        atag
+    ] if p).strip()
+
+    vk = "_".join(p for p in [
+        res or "STD",
+        re.sub(r"[^A-Z0-9]+", "", source.upper()) if source else "",
+        re.sub(r"[^A-Z0-9]+", "", hdr.upper()) if hdr else "",
+        codec.upper() if codec else "",
+        "10BIT" if ten_bit else "",
+        "MULTI" if tier == 3 else ("DUAL" if tier == 2 else (re.sub(r"[^A-Z0-9]+", "", atag.upper())[:10] if atag else ""))
+    ] if p)
+
+    res_score_map = {
+        "2160P": 1050 if PREFER_4K_OVER_1080P else 850,
+        "1440P": 900,
+        "1080P": 950 if PREFER_4K_OVER_1080P else 1050,
+        "720P": 750, "576P": 550, "540P": 500, "480P": 450, "360P": 300, "240P": 200, "144P": 100
+    }
+    src_score_map = {
+        "BluRay": 180, "WEB-DL": 150, "WEBRip": 120, "HDRip": 80, "DVDRip": 50,
+        "HDTS": -450, "CAM": -600
+    }
+    codec_score_map = {"x265": 40, "x264": 30, "AV1": 25, "VP9": 15}
+    rank = (
+        res_score_map.get(res, 0)
+        + src_score_map.get(source, 0)
+        + (25 if hdr else 0)
+        + codec_score_map.get(codec, 0)
+        + (30 if tier == 3 else (20 if tier == 2 else 0))
+    )
+    return {
+        "resolution": res, "source": source, "hdr": hdr, "codec": codec, "ten_bit": ten_bit,
+        "audio_tier": tier, "audio_tag": atag, "languages": langs, "is_dub": is_dub, "is_sub": is_sub,
+        "variant_key": vk, "display_label": lbl, "rank": rank
+    }
+
 
 def extract_movie_variant_key(text: str, res_tag: str = "", audio_tier: int = 1) -> str:
     d = parse_quality_descriptor(text)
@@ -4398,13 +4493,38 @@ async def search_tv_series_index_as_user(title: str, target_seasons: list = None
 # ============================================================================
 # 9. BUTTON CLASSIFIER, INCOMING MEDIA HANDLER & CLOSED-LOOP SERIES DOWNLOADER
 # ============================================================================
+def extract_menu_breadcrumb(msg_text: str) -> dict:
+    """Reads lines like 'ℹ️ Season 1 > 1080p > Blu-ray > H.265' or 'ℹ️ 1080p > WEB-DL > H.264'."""
+    out = {"season_num": None, "resolution": "", "source": "", "codec": "", "raw": ""}
+    for line in reversed((msg_text or "").splitlines()):
+        ln = line.strip()
+        if not ln:
+            continue
+        if ln.startswith(("ℹ", "i ")) or " > " in ln or re.search(r"^(?:ℹ️?\s*)?(?:season\s*\d+|4k|1080p|720p|480p)\b", ln, re.I):
+            out["raw"] = ln
+            sm = re.search(r"\bseason\s*0*(\d{1,2})\b", ln, re.I)
+            if sm:
+                out["season_num"] = int(sm.group(1))
+            qd = parse_quality_descriptor(ln)
+            if qd:
+                out["resolution"] = qd.get("resolution") or ""
+                out["source"] = qd.get("source") or ""
+                out["codec"] = qd.get("codec") or ""
+            break
+    return out
+
 def classify_button(btn, msg_text: str = "") -> dict:
     txt, url = (getattr(btn, "text", None) or "").strip(), getattr(btn, "url", None) or ""
     low, msg_low = txt.lower(), (msg_text or "").lower()
+    plain_low = strip_emojis_and_diacritics(txt).strip().lower()
     raw_cb = getattr(btn, "data", None)
     cb_str = raw_cb.decode("utf-8", errors="ignore") if isinstance(raw_cb, (bytes, bytearray)) else str(raw_cb or "")
-    has_ep_or_season_header = bool(re.search(r"\b(?:total\s+episodes?|season\s*0*\d+|choose\s+options?)\b", msg_low))
-    is_search_page = bool((re.search(r"\b\d+\s+titles?\b|search\s+results|choose\s+the\s+correct\s+title", msg_low) or msg_text.strip().startswith("🔍")) and not has_ep_or_season_header)
+    has_ep_or_season_header = bool(re.search(r"\b(?:total\s+episodes?|season\s*0*\d+|select\s+season|select\s+quality|choose\s+options?)\b", msg_low))
+    is_search_page = bool(
+        (re.search(r"\b(?:found\s+\d+\s+results?|\d+\s+titles?|search\s+results|choose\s+the\s+correct\s+title)\b", msg_low)
+         or msg_text.strip().startswith("🔍"))
+        and not has_ep_or_season_header
+    )
     info = {"text": txt, "url": url, "cb_str": cb_str, "btn": btn, "kind": "unknown", "season_num": None, "ep_num": None, "quality": None, "size_mb": parse_size_mb(txt)}
     if any(w in low for w in AD_PROMO_WORDS): info["kind"] = "ad_promo"; return info
     if any(w in low for w in ["captcha", "verify", "i am not a robot", "human", "shortlink", "unlock token", "buy premium", "pay "]) or (url and "t.me/" not in url.lower() and any(w in low for w in ["verify", "token", "unlock"])):
@@ -4413,11 +4533,16 @@ def classify_button(btn, msg_text: str = "") -> dict:
         info["kind"] = "join_channel"; return info
     if any(w in low for w in ["try again", "i joined", "joined", "refresh", "check again"]): info["kind"] = "retry_join"; return info
     if re.search(r"\bback\b|🔙|go\s+back", low): info["kind"] = "back"; return info
-    if re.search(r"\b(?:prev|previous)\b|⏪|⬅|⏮|«", low): info["kind"] = "prev_page"; return info
+    if re.search(r"\b(?:prev|previous)\b|⏪|⬅|⏮|◀|«", low): info["kind"] = "prev_page"; return info
     if NEXT_PAGE_RE.search(txt): info["kind"] = "next_page"; return info
-    if any(k in low for k in ["close", "❌", "cancel", "auto-delete", "subtitles"]): info["kind"] = "close"; return info
+    if any(k in low for k in ["close", "❌", "cancel", "auto-delete", "subtitles", "about file", "report issue"]): info["kind"] = "close"; return info
     if SEND_ALL_RE.search(txt): info["kind"] = "download"; return info
-    if ACTIVE_PAGE_RE.match(txt) or re.fullmatch(r"(?:\d{1,3}|\.{2,3}|…)", txt): info["kind"] = "page_num"; return info
+    if (
+        ACTIVE_PAGE_RE.match(txt)
+        or re.fullmatch(r"(?:pages?\s*)?\d{1,3}\s*/\s*\d{1,3}", low)
+        or re.fullmatch(r"(?:\d{1,3}|\.{2,3}|…)", txt)
+    ):
+        info["kind"] = "page_num"; return info
     if re.fullmatch(r"all(?:\s+qualit\w*)?", low): info["kind"] = "quality_filter"; return info
     if re.search(r"\b(?:pdf|epub|cbz|cbr|chapter\s*\d+|manga|novel|zip|rar)\b", low):
         info["kind"] = "non_video"; return info
@@ -4425,26 +4550,40 @@ def classify_button(btn, msg_text: str = "") -> dict:
     if not re.search(r"\bS\d{1,2}M\d{1,2}\b", txt, re.I):
         em = re.search(r"\b(?:S0*(\d{1,2})\s*)?(?:E|EP\.?|Episode\s*)0*(\d{1,3})\b", txt, re.I)
         if em: info["kind"], info["season_num"], info["ep_num"], info["quality"] = "episode", (int(em.group(1)) if em.group(1) else None), int(em.group(2)), parse_quality_descriptor(txt); return info
+    if re.search(r"^(?:season\s*0*\d{1,2}|s0*\d{1,2}(?:\s*[·•\-]\s*\d+\s*eps?)?)\b", plain_low) or ("season" in plain_low and re.search(r"\b0*\d{1,2}\b", plain_low) and "seasons" not in plain_low and len(plain_low) <= 34):
+        nm = re.search(r"(?:season\s*|s)0*(\d{1,2})", plain_low)
+        info["kind"], info["season_num"] = "season", (int(nm.group(1)) if nm else None); return info
     if not is_search_page:
         lep = detect_loose_episode_num(txt, allow_unpadded=True)
         if lep is not None:
             info["kind"], info["ep_num"], info["quality"] = "episode", lep, parse_quality_descriptor(txt)
-            return info 
-    if re.search(r"^(?:📺\s*)?(?:season\s*0*\d{1,2}|s0*\d{1,2}(?:\s*[·•\-]\s*\d+\s*eps?)?)\b", low) or ("season" in low and re.search(r"\b0*\d{1,2}\b", low) and "seasons" not in low and len(txt) <= 34):
-        nm = re.search(r"(?:season\s*|s)0*(\d{1,2})", low)
-        info["kind"], info["season_num"] = "season", (int(nm.group(1)) if nm else None); return info
+            return info
     qd = parse_quality_descriptor(txt)
     if qd:
-        rem = normalize_title_key(txt)
-        if (rem == "unknown" or len(rem) <= 4 or any(w in msg_low for w in ["choose options", "quality", "resolution", "select format"])) and info["size_mb"] == 0:
-            info["kind"], info["quality"] = "quality", qd; return info
-        if info["size_mb"] > 0: info["kind"], info["quality"] = "download", qd; return info
+        leftover = re.sub(
+            r"\b(?:4k|uhd|144p|240p|360p|480p|540p|576p|720p|1080p|1440p|2160p|"
+            r"blu-?ray|bdrip|brrip|remux|web-?dl|webrip|hdrip|dvdrip|hdts|ts|cam|camrip|hdcam|"
+            r"h\.?264|h\.?265|x264|x265|hevc|av1|vp9|10-?bit|hdr10\+?|hdr|dv|other)\b",
+            " ", strip_emojis_and_diacritics(txt), flags=re.I
+        )
+        leftover = re.sub(r"[^a-zA-Z0-9]+", "", leftover).strip()
+        if info["size_mb"] == 0 and (
+            len(leftover) <= 3
+            or any(w in msg_low for w in ["select quality", "choose options", "quality", "resolution", "select format"])
+            or " > " in msg_text
+        ):
+            info["kind"], info["quality"] = "quality", qd
+            return info
+        if info["size_mb"] > 0:
+            info["kind"], info["quality"] = "download", qd
+            return info
         info["quality"] = qd
     if re.fullmatch(r"(?:🇬🇧|🇮🇳|🇯🇵|🇰🇷|🇪🇹|🇹🇷|🎧|🔊|\s)*(?:english|hindi|japanese|korean|amharic|turkish|dual\s*audio|multi\s*audio|dubbed|subbed)(?:\s*↗)?", low):
         info["kind"], info["quality"] = "language", qd; return info
     if info["size_mb"] > 0 or any(w in low for w in ["get file", "download", "send all", "watch now"]): info["kind"] = "download"; return info
     if len(txt) >= 2: info["kind"] = "title"
     return info
+
 
 def inspect_bot_message(msg) -> dict:
     if not msg: return {"msg": None, "text": "", "buttons": [], "by_kind": {}, "state": "EMPTY", "sig": ""}
@@ -4482,30 +4621,54 @@ async def ai_choose_button_from_live_menu(insp: dict, goal: str, clicked: set):
         return insp["buttons"][res["button_index"]]
     return None
 
-async def find_latest_bot_message(bot_entity: str, tracked_msg_id: int = None, min_msg_id: int = 0):
+FILE_FOOTER_BTNS = ("auto-delete", "close", "subtitles", "about file", "report issue")
+
+def _is_file_footer_only(msg) -> bool:
+    if not msg or not msg.buttons:
+        return False
+    btexts = [(b.text or "").strip().lower() for r in msg.buttons for b in r]
+    return bool(btexts) and all(any(k in t for k in FILE_FOOTER_BTNS) for t in btexts)
+
+async def find_latest_bot_message(bot_entity: str, tracked_msg_id: int = None, min_msg_id: int = 0, prefer_new_after: int = 0, old_sig: str = ""):
+    # 1. Check tracked message first if it was edited in-place
+    tracked_msg = None
     if tracked_msg_id:
         try:
             m = await client.get_messages(bot_entity, ids=tracked_msg_id)
-            if m and (m.buttons or m.video or m.document): return m
-        except Exception: pass
+            if m and (m.buttons or m.video or m.document):
+                tracked_msg = m
+                if not old_sig or inspect_bot_message(m)["sig"] != old_sig:
+                    return m
+        except Exception:
+            pass
+
+    # 2. Otherwise check if the bot sent a brand-new menu message (e.g. clicking a title sends a new poster card)
+    floor_id = max(min_msg_id or 0, prefer_new_after or 0)
     try:
         for m in await client.get_messages(bot_entity, limit=8):
-            if not m or m.out or m.id <= min_msg_id: continue
-            if m.buttons:
-                bt = [(b.text or "").lower() for r in m.buttons for b in r]
-                if len(bt) == 1 and any(x in bt[0] for x in ["auto-delete", "close", "subtitles"]): continue
+            if not m or m.out or m.id <= floor_id:
+                continue
+            if m.video or (m.document and (m.file.size or 0) >= MIN_VIDEO_SIZE_BYTES):
+                continue
+            if m.buttons and not _is_file_footer_only(m):
                 return m
-            if m.video or m.document or (m.text and len(m.text.strip()) > 3 and not re.match(r"^(?:checking|loading)\b", m.text.strip(), re.I)): return m
-    except Exception: pass
-    return None
+            if not tracked_msg_id and m.text and len(m.text.strip()) > 3 and not re.match(r"^(?:checking|loading)\b", m.text.strip(), re.I):
+                return m
+    except Exception:
+        pass
+    return tracked_msg
 
 async def wait_for_bot_response(bot_entity: str, tracked_msg_id: int = None, old_sig: str = "", min_msg_id: int = 0, max_wait: float = 6.5):
+    anchor_id = max(min_msg_id or 0, tracked_msg_id or 0)
     for _ in range(max(1, int(max_wait / 0.5))):
-        if SKIP_CURRENT_TITLE: return None
+        if SKIP_CURRENT_TITLE:
+            return None
         await asyncio.sleep(0.5)
-        m = await find_latest_bot_message(bot_entity, tracked_msg_id, min_msg_id)
-        if m and inspect_bot_message(m)["sig"] != old_sig: return m
-    return await find_latest_bot_message(bot_entity, tracked_msg_id, min_msg_id)
+        m = await find_latest_bot_message(bot_entity, tracked_msg_id, min_msg_id, prefer_new_after=anchor_id, old_sig=old_sig)
+        if m and inspect_bot_message(m)["sig"] != old_sig:
+            return m
+    return await find_latest_bot_message(bot_entity, tracked_msg_id, min_msg_id, prefer_new_after=anchor_id, old_sig=old_sig)
+
 
 def score_quality_for_preferences(qd: dict, btn_text: str, q_pref: str = None, l_pref: str = None, a_pref: str = None) -> float:
     qd, low = qd or parse_quality_descriptor(btn_text) or {}, (btn_text or "").lower()
@@ -4641,8 +4804,16 @@ async def on_media_arrival(event):
     job = ACTIVE_JOB or {}
     job_clean = job.get("clean_title", "")
     job_year = job.get("year")
-    if job_clean and not is_strict_title_and_year_match(rfn, job_clean, job_year):
+        sender_uname = (getattr(sender, "username", "") or "").lower()
+    is_active_bot_ep = bool(
+        job_clean
+        and job.get("ep_tag", "").startswith("S")
+        and sender_uname in {b.lower() for b in get_configured_search_bots()}
+        and extract_season_ep_tag(comb, job.get("season_tag", "S01")) != "MOVIE"
+    )
+    if job_clean and not is_active_bot_ep and not is_strict_title_and_year_match(rfn, job_clean, job_year):
         FILE_COMPLETED_EVENT.set(); return
+
     t_meta = job_clean or normalize_title_key(rfn)
     if not t_meta or t_meta == "unknown": FILE_COMPLETED_EVENT.set(); return
 
@@ -4705,7 +4876,7 @@ async def on_media_arrival(event):
         IN_FLIGHT_UPLOADS.discard(flight_key)
         FILE_COMPLETED_EVENT.set()
 
-async def _walk_single_grid_pages(initial_msg, query: str, season_num: int, active_res: str, target_eps: set = None, target_year: int = None, bot_entity: str = None, q_pref: str = None, l_pref: str = None, a_pref: str = None) -> int:
+async def _walk_single_grid_pages(initial_msg, query: str, season_num: int, active_res: str, target_eps: set = None, target_year: int = None, bot_entity: str = None, q_pref: str = None, l_pref: str = None, a_pref: str = None, pick_best_movie_only: bool = False) -> int:
     bot_entity = bot_entity or SOURCE_BOT
     if ACTIVE_JOB is not None:
         ACTIVE_JOB["season_tag"], ACTIVE_JOB["res_tag"] = f"S{season_num:02d}", (active_res or "")
@@ -4747,11 +4918,13 @@ async def _walk_single_grid_pages(initial_msg, query: str, season_num: int, acti
                 if rem is not None:
                     continue
                 ep = "MOVIE"
-            br = extract_resolution_tag(txt, active_res or "") or "STD"
-            bt = extract_audio_tier(txt)
-            b_key, _, _ = canonical_quality_bucket(extract_movie_variant_key(txt, br, bt), br)
+            bc_raw = extract_menu_breadcrumb(insp["text"])["raw"]
+            meta_txt = f"{txt} {bc_raw}".strip()
+            br = extract_resolution_tag(meta_txt, active_res or "") or "STD"
+            bt = extract_audio_tier(meta_txt)
+            b_key, _, _ = canonical_quality_bucket(extract_movie_variant_key(meta_txt, br, bt), br)
             vk = b_key if b_key != "STANDARD" else br
-            sc = score_quality_for_preferences(it.get("quality"), txt, q_pref, l_pref, a_pref) + it.get("size_mb", 0.0) * 0.05
+            sc = score_quality_for_preferences(it.get("quality"), meta_txt, q_pref, l_pref, a_pref) + it.get("size_mb", 0.0) * 0.05
             ik = (ep, br, vk, en)
             if ik not in bmap:
                 order.append(ik)
@@ -4759,10 +4932,12 @@ async def _walk_single_grid_pages(initial_msg, query: str, season_num: int, acti
             elif sc > bmap[ik][0]:
                 bmap[ik] = (sc, it["btn"], bt)
 
-        if q_pref and order:
+        is_movie_only_page = bool(order) and all(x[0] == "MOVIE" for x in order)
+        if (q_pref or pick_best_movie_only) and order:
             order.sort(key=lambda k: bmap[k][0], reverse=True)
-            if all(x[0] == "MOVIE" for x in order):
+            if is_movie_only_page:
                 order = order[:1]
+
 
         missing_order = []
         for ep, br, vk, en in order:
@@ -4800,7 +4975,8 @@ async def _walk_single_grid_pages(initial_msg, query: str, season_num: int, acti
                     pass
                 await asyncio.sleep(1.5)
 
-        if rem is not None and len(rem) == 0:
+        if (rem is not None and len(rem) == 0) or (pick_best_movie_only and is_movie_only_page and verified > 0):
+
             break
 
         try:
@@ -4847,7 +5023,7 @@ async def _walk_single_grid_pages(initial_msg, query: str, season_num: int, acti
     return verified
 
 
-async def download_from_grid(initial_msg, query: str, season_num: int, active_res: str, target_eps: set = None, target_year: int = None, bot_entity: str = None, q_pref: str = None, l_pref: str = None, a_pref: str = None) -> int:
+async def download_from_grid(initial_msg, query: str, season_num: int, active_res: str, target_eps: set = None, target_year: int = None, bot_entity: str = None, q_pref: str = None, l_pref: str = None, a_pref: str = None, pick_best_movie_only: bool = False) -> int:
     """Walks ALL resolution filter tabs (480p -> 540p -> 720p -> 1080p) AND all pages (1..100)."""
     bot_entity = bot_entity or SOURCE_BOT
     insp0 = inspect_bot_message(initial_msg)
@@ -4882,18 +5058,133 @@ async def download_from_grid(initial_msg, query: str, season_num: int, active_re
                             break
             except Exception:
                 pass
-            total_v += await _walk_single_grid_pages(cur_msg, query, season_num, tab_res or active_res, target_eps, target_year, bot_entity, q_pref, l_pref, a_pref)
+            total_v += await _walk_single_grid_pages(cur_msg, query, season_num, tab_res or active_res, target_eps, target_year, bot_entity, q_pref, l_pref, a_pref, pick_best_movie_only=pick_best_movie_only)
         return total_v
 
-    return await _walk_single_grid_pages(initial_msg, query, season_num, active_res, target_eps, target_year, bot_entity, q_pref, l_pref, a_pref)
+    return await _walk_single_grid_pages(initial_msg, query, season_num, active_res, target_eps, target_year, bot_entity, q_pref, l_pref, a_pref, pick_best_movie_only=pick_best_movie_only)
 
+
+
+async def drill_nested_quality_menu(
+    bot_entity: str,
+    cur_msg,
+    task_ctx: dict,
+    pick_best_only: bool = True,
+    depth: int = 0,
+    max_depth: int = 5
+) -> int:
+    """Recursively navigates multi-level menus (Quality -> Source -> Codec -> File/Episode Grid) with Go-Back fallback."""
+    if not cur_msg or SKIP_CURRENT_TITLE or depth > max_depth:
+        return 0
+
+    query = task_ctx["public_title"] or task_ctx["title"]
+    ty = task_ctx.get("year")
+    ts = task_ctx.get("season") or 1
+    teps = set(task_ctx["episodes"]) if task_ctx.get("episodes") else None
+    qp, lp, ap = task_ctx.get("quality_pref"), task_ctx.get("language_pref"), task_ctx.get("audio_pref")
+
+    insp = inspect_bot_message(cur_msg)
+    bc = extract_menu_breadcrumb(insp["text"])
+    if bc["season_num"]:
+        ts = bc["season_num"]
+    if ACTIVE_JOB is not None:
+        if bc["season_num"]:
+            ACTIVE_JOB["season_tag"] = f"S{bc['season_num']:02d}"
+        if bc["resolution"]:
+            ACTIVE_JOB["res_tag"] = bc["resolution"]
+
+    st = insp["state"]
+    if st == "FILE_DELIVERED":
+        return 1
+    if st == "JOIN_GATE":
+        for jb in insp["by_kind"].get("join_channel", []):
+            if jb.get("url"):
+                await auto_join_channel(jb["url"])
+                await asyncio.sleep(1.0)
+        if (rb := insp["by_kind"].get("retry_join", [])):
+            osig = insp["sig"]
+            await smart_click_button(rb[0]["btn"], bot_entity)
+            nxt = await wait_for_bot_response(bot_entity, cur_msg.id, osig, max_wait=7.0)
+            return await drill_nested_quality_menu(bot_entity, nxt, task_ctx, pick_best_only, depth + 1, max_depth)
+        return 0
+
+    if st == "EPISODE_OR_FILE_GRID":
+        active_res = bc["resolution"] or (ACTIVE_JOB or {}).get("res_tag", "")
+        return await download_from_grid(
+            cur_msg, query, ts, active_res, teps, ty, bot_entity,
+            qp or ("best" if pick_best_only else None), lp, ap,
+            pick_best_movie_only=pick_best_only
+        )
+
+    if st != "QUALITY_MENU":
+        return 0
+
+    q_items = insp["by_kind"].get("quality", [])
+    if not q_items:
+        return 0
+    ranked = sorted(
+        q_items,
+        key=lambda it: score_quality_for_preferences(it.get("quality"), it["text"], qp, lp, ap),
+        reverse=True
+    )
+
+    total_verified = 0
+    for opt in ranked:
+        if SKIP_CURRENT_TITLE:
+            break
+        fresh = await client.get_messages(bot_entity, ids=cur_msg.id) or cur_msg
+        live_btn = next(
+            (b for r in (fresh.buttons or []) for b in r if (b.text or "").strip() == opt["text"]),
+            opt["btn"]
+        )
+        qd = opt.get("quality") or {}
+        if ACTIVE_JOB is not None and qd.get("resolution"):
+            ACTIVE_JOB["res_tag"] = qd["resolution"]
+
+        osig = inspect_bot_message(fresh)["sig"]
+        ts0 = time.time()
+        rc = await smart_click_button(live_btn, bot_entity)
+        if rc.get("external_url"):
+            continue
+
+        target_bot = rc.get("switched_bot") or bot_entity
+        switched = target_bot.lower() != bot_entity.lower()
+        upd = await wait_for_bot_response(
+            target_bot, None if switched else fresh.id, "" if switched else osig, max_wait=6.5
+        )
+
+        got = 0
+        if upd and (switched or inspect_bot_message(upd)["sig"] != osig):
+            ust = inspect_bot_message(upd)["state"]
+            if ust in ("QUALITY_MENU", "EPISODE_OR_FILE_GRID", "JOIN_GATE", "FILE_DELIVERED"):
+                got = await drill_nested_quality_menu(target_bot, upd, task_ctx, pick_best_only, depth + 1, max_depth)
+            else:
+                got = await wait_for_media_burst(ts0, initial_wait=20.0, quiet_gap=10.0)
+        else:
+            got = await wait_for_media_burst(ts0, initial_wait=20.0, quiet_gap=10.0)
+
+        total_verified += got
+        if got > 0 and pick_best_only:
+            return total_verified
+
+        if not switched and upd:
+            back_fresh = await client.get_messages(bot_entity, ids=fresh.id) or upd
+            bk = inspect_bot_message(back_fresh)["by_kind"].get("back", [])
+            if bk:
+                bsig = inspect_bot_message(back_fresh)["sig"]
+                await smart_click_button(bk[0]["btn"], bot_entity)
+                await wait_for_bot_response(bot_entity, fresh.id, bsig, max_wait=5.0)
+        await asyncio.sleep(1.0)
+
+    return total_verified
 
 async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_msg=None, send_search: bool = True) -> dict:
     global ACTIVE_QUALITY_OFFER
     query, raw_q, ty = task_ctx["public_title"] or task_ctx["title"], task_ctx["title"], task_ctx.get("year")
     etype, ts, teps = task_ctx.get("media_type"), task_ctx.get("season") or 1, (set(task_ctx["episodes"]) if task_ctx.get("episodes") else None)
     qp, lp, ap = task_ctx.get("quality_pref"), task_ctx.get("language_pref"), task_ctx.get("audio_pref")
-    show_q, all_q = bool(task_ctx.get("show_qualities_only")), bool(task_ctx.get("all_qualities", True)) and not qp
+    show_q = bool(task_ctx.get("show_qualities_only"))
+    pick_best_only = bool(task_ctx.get("pick_best_only", True) or qp)
 
     active_bot, tid, min_id = bot_entity, (initial_msg.id if initial_msg else None), 0
     vsigs, clicked, retried_ny, verified = set(), set(), False, 0
@@ -4970,52 +5261,29 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
             continue
 
         if st == "QUALITY_MENU":
-            cqs = await collect_confirmed_qualities_across_pages(active_bot, cur, max_pages=5)
-            if not cqs: return {"status": "NO_RESULT", "bot": active_bot, "verified": verified}
             if show_q:
+                cqs = await collect_confirmed_qualities_across_pages(active_bot, cur, max_pages=5)
+                if not cqs: return {"status": "NO_RESULT", "bot": active_bot, "verified": verified}
                 ACTIVE_QUALITY_OFFER = {"title": query, "year": ty, "season": ts, "bot_entity": active_bot, "options": cqs, "task_ctx": task_ctx}
                 await client.send_message("me", "\n".join([f"🎞️ <b>Confirmed Qualities for <code>{query}</code></b> (@{active_bot}):"] + [f"  <b>{i}.</b> <code>{o['label']}</code>" for i, o in enumerate(cqs, 1)] + ["\n👇 <i>Reply with a number or quality name to download!</i>"]), parse_mode="HTML")
                 return {"status": "QUALITIES_SHOWN", "bot": active_bot, "verified": verified}
-            ranked = sorted(cqs, key=lambda o: score_quality_for_preferences(o["descriptor"], o["text"], qp, lp, ap), reverse=True)
-            opts_to_run = ranked if all_q else ranked[:1]
-            for opt in opts_to_run:
-                if SKIP_CURRENT_TITLE: break
-                if ACTIVE_JOB is not None: ACTIVE_JOB["res_tag"] = opt["descriptor"].get("resolution") or ""
-                if opt.get("url") and "start=" in opt["url"].lower():
-                    p = urlparse(opt["url"]); qb = p.path.strip("/").split("/")[0] or active_bot; qsp = parse_qs(p.query).get("start", [""])[0]
-                    ts0 = time.time(); await client.send_message(qb, f"/start {qsp}")
-                    verified += await wait_for_media_burst(ts0, initial_wait=22.0, quiet_gap=10.0)
-                else:
-                    fm = await client.get_messages(active_bot, ids=opt["msg_id"])
-                    bc = next((b for r in (fm.buttons or []) for b in r if (b.text or "").strip() == opt["text"]), None) if fm else None
-                    if not bc: continue
-                    osig = inspect_bot_message(fm)["sig"]; ts0 = time.time()
-                    rc = await smart_click_button(bc, active_bot)
-                    if rc.get("external_url"): return {"status": "BLOCKED", "bot": active_bot, "verified": verified}
-                    upd = await wait_for_bot_response(rc.get("switched_bot") or active_bot, None if rc.get("switched_bot") else tid, "" if rc.get("switched_bot") else osig, max_wait=5.0)
-                    if upd and inspect_bot_message(upd)["state"] == "EPISODE_OR_FILE_GRID":
-                        grid_bot = rc.get("switched_bot") or active_bot
-                        verified += await download_from_grid(upd, query, ts, opt["descriptor"].get("resolution") or "", teps, ty, grid_bot, qp, lp, ap)
-                        if len(opts_to_run) > 1:
-                            fresh_upd = await client.get_messages(grid_bot, ids=upd.id) or upd
-                            if (bk := inspect_bot_message(fresh_upd)["by_kind"].get("back", [])):
-                                await smart_click_button(bk[0]["btn"], grid_bot); await asyncio.sleep(1.5)
-                    else:
-                        verified += await wait_for_media_burst(ts0, initial_wait=24.0, quiet_gap=10.0)
-                await asyncio.sleep(1.5)
+            verified += await drill_nested_quality_menu(active_bot, cur, task_ctx, pick_best_only=pick_best_only)
             return {"status": "VERIFIED" if verified > 0 else "NO_RESULT", "bot": active_bot, "verified": verified}
 
         if st == "EPISODE_OR_FILE_GRID":
-            verified += await download_from_grid(cur, query, ts, (ACTIVE_JOB or {}).get("res_tag", ""), teps, ty, active_bot, qp, lp, ap)
+            verified += await download_from_grid(cur, query, ts, (ACTIVE_JOB or {}).get("res_tag", ""), teps, ty, active_bot, qp, lp, ap, pick_best_movie_only=pick_best_only)
             return {"status": "VERIFIED" if verified > 0 else "NO_RESULT", "bot": active_bot, "verified": verified}
 
         if st == "TITLE_LIST":
             scored = []
+            pref_yr = task_ctx.get("preferred_year")
             for it in insp["by_kind"].get("title", []):
                 if f"{cur.id}:{it['text']}" in clicked: continue
                 sc = score_title_match(it["text"], query, ty, etype)
                 if sc < 60.0 and raw_q.lower() != query.lower(): sc = score_title_match(it["text"], raw_q, ty, etype)
-                if sc >= 60.0: scored.append((sc + score_quality_for_preferences(it.get("quality"), it["text"], qp, lp, ap) * 0.02, it))
+                if sc >= 60.0:
+                    yr_bonus = 6.0 if (pref_yr and str(pref_yr) in it["text"]) else 0.0
+                    scored.append((sc + yr_bonus + score_quality_for_preferences(it.get("quality"), it["text"], qp, lp, ap) * 0.02, it))
             if scored:
                 chosen = sorted(scored, key=lambda x: x[0], reverse=True)[0][1]
             else:
@@ -5027,15 +5295,20 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
 
             if chosen and chosen["kind"] != "next_page":
                 clicked.add(f"{cur.id}:{chosen['text']}"); osig = insp["sig"]; ts0 = time.time()
+                pre_latest = await client.get_messages(active_bot, limit=1)
+                pre_id = pre_latest[0].id if pre_latest else cur.id
                 rc = await smart_click_button(chosen["btn"], active_bot)
-                if rc.get("switched_bot") and rc["switched_bot"].lower() != active_bot.lower(): active_bot, tid = rc["switched_bot"], None; cur = await wait_for_bot_response(active_bot, max_wait=6.5)
+                if rc.get("switched_bot") and rc["switched_bot"].lower() != active_bot.lower():
+                    active_bot, tid = rc["switched_bot"], None
+                    cur = await wait_for_bot_response(active_bot, max_wait=7.0)
                 else:
-                    upd = await wait_for_bot_response(active_bot, tid, osig, max_wait=5.5)
-                    if upd and inspect_bot_message(upd)["sig"] != osig: cur = upd
+                    upd = await wait_for_bot_response(active_bot, tid, osig, min_msg_id=pre_id, max_wait=7.0)
+                    if upd and inspect_bot_message(upd)["sig"] != osig:
+                        cur, tid = upd, upd.id
                     else:
                         got = await wait_for_media_burst(ts0, initial_wait=24.0, quiet_gap=8.0)
                         if got > 0: return {"status": "VERIFIED", "bot": active_bot, "verified": verified + got}
-                        cur = await find_latest_bot_message(active_bot, tid)
+                        cur = await find_latest_bot_message(active_bot, tid, prefer_new_after=pre_id)
                 continue
             nxt = insp["by_kind"].get("next_page", [])
             if nxt and insp["sig"] not in vsigs:
@@ -5052,6 +5325,7 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
                 continue
         return {"status": "NO_RESULT", "bot": active_bot, "verified": verified}
     return {"status": "VERIFIED" if verified > 0 else "TIMEOUT", "bot": active_bot, "verified": verified}
+
 
 # ============================================================================
 # 10. CLOSED-LOOP SERIES & MOVIE QUEUE WORKER + CRAWLER + SCHEDULED JOBS
@@ -5107,7 +5381,7 @@ async def process_queue():
                         missing_eps = cmd.get("episodes")
 
                     ACTIVE_JOB.update({"season_tag": f"S{sn:02d}", "ep_tag": "", "res_tag": ""})
-                    tctx = {"title": q, "public_title": pop, "year": ty, "media_type": mtype, "season": sn, "episodes": missing_eps, "quality_pref": cmd.get("quality_pref"), "language_pref": cmd.get("language_pref"), "audio_pref": cmd.get("audio_pref"), "show_qualities_only": bool(cmd.get("show_qualities_only")), "all_qualities": True}
+                    tctx = {"title": q, "public_title": pop, "year": ty, "preferred_year": meta.get("year"), "pick_best_only": True, "media_type": mtype, "season": sn, "episodes": missing_eps, "quality_pref": cmd.get("quality_pref"), "language_pref": cmd.get("language_pref"), "audio_pref": cmd.get("audio_pref"), "show_qualities_only": bool(cmd.get("show_qualities_only")), "all_qualities": True}
                     excl, forced = set(cmd.get("exclude_bots") or []), (cmd.get("bot_entity") or "").lstrip("@").strip() or None
                     for att in range(max(1, len(get_configured_search_bots()) + (1 if forced else 0))):
                         if SKIP_CURRENT_TITLE: break
