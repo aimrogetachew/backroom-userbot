@@ -3237,6 +3237,11 @@ def _chcrawl_parse_tg_url(raw_url: str):
     m_inv = re.match(r"^https?://(?:t\.me|telegram\.me)/(?:\+|joinchat/)([A-Za-z0-9_-]+)$", u, re.I)
     if m_inv:
         return {"kind": "invite", "hash": m_inv.group(1), "url": u}
+    m_priv = re.match(r"^https?://(?:t\.me|telegram\.me)/c/(\d+)(?:/(\d+))?$", u, re.I)
+    if m_priv:
+        cid = int(f"-100{m_priv.group(1)}")
+        mid = int(m_priv.group(2)) if m_priv.group(2) else 0
+        return {"kind": "private_id", "channel_id": cid, "msg_id": mid, "url": f"https://t.me/c/{m_priv.group(1)}"}
     m_pub = re.match(r"^https?://(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,})(?:/(\d+))?$", u, re.I)
     if m_pub:
         uname = m_pub.group(1)
@@ -3245,7 +3250,7 @@ def _chcrawl_parse_tg_url(raw_url: str):
         if uname.lower().endswith("bot"):
             return None
         mid = int(m_pub.group(2)) if m_pub.group(2) else 0
-        return {"kind": "post" if mid else "public", "username": uname, "msg_id": mid, "url": u}
+        return {"kind": "public", "username": uname, "msg_id": mid, "url": f"https://t.me/{uname}"}
     return None
 
 
@@ -3255,13 +3260,16 @@ def _chcrawl_extract_buttons(msg) -> list:
     if not rm or not getattr(rm, "rows", None):
         return out
     skip_words = ("ads", "backup", "request", "how to", "main channel", "join our", "contact")
+    index_chans = {c.lower() for v in CHCRAWL_SOURCES.values() for c in v}
     for row in rm.rows:
         for btn in getattr(row, "buttons", []):
             url = getattr(btn, "url", None)
             if not url:
                 continue
             parsed = _chcrawl_parse_tg_url(url)
-            if not parsed or parsed["kind"] == "post":
+            if not parsed:
+                continue
+            if parsed["kind"] == "public" and parsed["username"].lower() in index_chans:
                 continue
             raw_txt = getattr(btn, "text", "") or ""
             clean_txt = re.sub(r"^[^\w]+", "", raw_txt).strip()
@@ -3275,6 +3283,8 @@ def _chcrawl_extract_buttons(msg) -> list:
 
 
 async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: str = "") -> list:
+    from telethon.tl.types import InputMessagesFilterPinned
+
     targets = []
     if source_kind in ("all", "series"):
         targets += [("series", ch) for ch in CHCRAWL_SOURCES.get("series", [])]
@@ -3283,6 +3293,44 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
     seen_urls = set()
     items = []
     filt = normalize_title_key(title_filter) if title_filter else ""
+    errors = []
+
+    # Fast A-Z jump via pinned/recent TV_Series_Index post when looking up a single title
+    if filt and filt != "unknown" and source_kind in ("all", "series"):
+        first_ch = filt[0].upper()
+        letter = first_ch if first_ch.isalpha() else "0-9"
+        for idx_ch in CHCRAWL_SOURCES.get("index", []):
+            try:
+                pinned = [m async for m in client.iter_messages(idx_ch, filter=InputMessagesFilterPinned(), limit=5)]
+                recent = [m async for m in client.iter_messages(idx_ch, limit=15)]
+                for pm in pinned + recent:
+                    rm = getattr(pm, "reply_markup", None)
+                    if not rm or not getattr(rm, "rows", None):
+                        continue
+                    for row in rm.rows:
+                        for btn in getattr(row, "buttons", []):
+                            btxt = re.sub(r"^[^\w]+", "", getattr(btn, "text", "") or "").strip().upper()
+                            burl = getattr(btn, "url", None) or ""
+                            if btxt == letter and burl:
+                                p = _chcrawl_parse_tg_url(burl)
+                                if p and p["kind"] == "public" and p["msg_id"]:
+                                    msgs = await client.get_messages(
+                                        p["username"], ids=list(range(p["msg_id"], p["msg_id"] + 15))
+                                    )
+                                    for m in (msgs or []):
+                                        if not m:
+                                            continue
+                                        for entry in _chcrawl_extract_buttons(m):
+                                            nt = normalize_title_key(entry["title"])
+                                            if entry["url"] not in seen_urls and (filt in nt or nt in filt):
+                                                seen_urls.add(entry["url"])
+                                                entry["source_kind"] = "series"
+                                                items.append(entry)
+                if items:
+                    return items
+            except Exception as e:
+                errors.append(f"{idx_ch}: {e}")
+
     for skind, ch_uname in targets:
         try:
             async for msg in client.iter_messages(ch_uname, reverse=True):
@@ -3299,8 +3347,16 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
                     entry["source_kind"] = skind
                     items.append(entry)
         except Exception as e:
-            print(f"⚠️ chcrawl catalog error ({ch_uname}): {e}")
+            errors.append(f"{ch_uname}: {e}")
+
+    if not items and errors:
+        await client.send_message(
+            "me",
+            f"⚠️ <b>Channel Read Error:</b>\n<code>{redact_secrets(' | '.join(errors))[:300]}</code>",
+            parse_mode="HTML",
+        )
     return items
+
 
 
 async def _chcrawl_open_channel_safe(parsed: dict):
