@@ -3234,15 +3234,15 @@ def _chcrawl_parse_tg_url(raw_url: str):
     if not raw_url:
         return None
     u = raw_url.strip().split("?")[0].rstrip("/")
-    m_inv = re.match(r"^https?://(?:t\.me|telegram\.me)/(?:\+|joinchat/)([A-Za-z0-9_-]+)$", u, re.I)
+    m_inv = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/(?:\+|joinchat/)([A-Za-z0-9_-]+)", u, re.I)
     if m_inv:
-        return {"kind": "invite", "hash": m_inv.group(1), "url": u}
-    m_priv = re.match(r"^https?://(?:t\.me|telegram\.me)/c/(\d+)(?:/(\d+))?$", u, re.I)
+        return {"kind": "invite", "hash": m_inv.group(1), "url": f"https://t.me/+{m_inv.group(1)}"}
+    m_priv = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/c/(\d+)(?:/(\d+))?$", u, re.I)
     if m_priv:
         cid = int(f"-100{m_priv.group(1)}")
         mid = int(m_priv.group(2)) if m_priv.group(2) else 0
         return {"kind": "private_id", "channel_id": cid, "msg_id": mid, "url": f"https://t.me/c/{m_priv.group(1)}"}
-    m_pub = re.match(r"^https?://(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,})(?:/(\d+))?$", u, re.I)
+    m_pub = re.match(r"^(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,})(?:/(\d+))?$", u, re.I)
     if m_pub:
         uname = m_pub.group(1)
         if uname.lower() in {"addstickers", "proxy", "socks", "share", "iv", "c", "s", "addlist"}:
@@ -3256,30 +3256,70 @@ def _chcrawl_parse_tg_url(raw_url: str):
 
 def _chcrawl_extract_buttons(msg) -> list:
     out = []
-    rm = getattr(msg, "reply_markup", None)
-    if not rm or not getattr(rm, "rows", None):
-        return out
     skip_words = ("ads", "backup", "request", "how to", "main channel", "join our", "contact")
     index_chans = {c.lower() for v in CHCRAWL_SOURCES.values() for c in v}
-    for row in rm.rows:
-        for btn in getattr(row, "buttons", []):
-            url = getattr(btn, "url", None)
-            if not url:
-                continue
-            parsed = _chcrawl_parse_tg_url(url)
-            if not parsed:
-                continue
-            if parsed["kind"] == "public" and parsed["username"].lower() in index_chans:
-                continue
-            raw_txt = getattr(btn, "text", "") or ""
-            clean_txt = re.sub(r"^[^\w]+", "", raw_txt).strip()
-            if not clean_txt or len(clean_txt) < 2:
-                continue
-            low = clean_txt.lower()
-            if any(w in low for w in skip_words) or low.startswith("@"):
-                continue
+    seen_local = set()
+
+    def _add_candidate(raw_txt: str, url: str):
+        parsed = _chcrawl_parse_tg_url(url)
+        if not parsed:
+            return
+        if parsed["kind"] == "public" and parsed["username"].lower() in index_chans:
+            return
+        clean_txt = re.sub(r"^[^\w]+", "", raw_txt or "").strip()
+        if not clean_txt or len(clean_txt) < 2:
+            return
+        low = clean_txt.lower()
+        if any(w in low for w in skip_words) or low.startswith("@"):
+            return
+        if parsed["url"] not in seen_local:
+            seen_local.add(parsed["url"])
             out.append({"title": clean_txt, "url": parsed["url"], "parsed": parsed})
+
+    rm = getattr(msg, "reply_markup", None)
+    if rm and getattr(rm, "rows", None):
+        for row in rm.rows:
+            for btn in getattr(row, "buttons", []):
+                url = getattr(btn, "url", None)
+                if url:
+                    _add_candidate(getattr(btn, "text", "") or "", url)
+
+    for lk in extract_message_hyperlinks(msg):
+        _add_candidate(lk.get("label", ""), lk.get("url", ""))
+
     return out
+
+
+async def _chcrawl_resolve_source(ch_ref: str):
+    """Resolves a source channel by username or dialog title and auto-joins if needed."""
+    ent = None
+    try:
+        ent = await client.get_entity(ch_ref)
+    except Exception:
+        try:
+            await client(JoinChannelRequest(ch_ref))
+            ent = await client.get_entity(ch_ref)
+        except Exception:
+            pass
+
+    if ent is None:
+        want = re.sub(r"[^a-z0-9]+", " ", ch_ref.lower()).strip()
+        async for dlg in client.iter_dialogs(limit=None):
+            if not dlg.is_channel:
+                continue
+            dname = re.sub(r"[^a-z0-9]+", " ", (dlg.name or "").lower()).strip()
+            duser = (getattr(dlg.entity, "username", "") or "").lower()
+            if duser == ch_ref.lower() or want in dname:
+                ent = dlg.entity
+                break
+
+    if ent is not None and getattr(ent, "left", False):
+        try:
+            await client(JoinChannelRequest(ent))
+            await asyncio.sleep(1.0)
+        except Exception:
+            pass
+    return ent
 
 
 async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: str = "") -> list:
@@ -3290,19 +3330,26 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
         targets += [("series", ch) for ch in CHCRAWL_SOURCES.get("series", [])]
     if source_kind in ("all", "anime"):
         targets += [("anime", ch) for ch in CHCRAWL_SOURCES.get("anime", [])]
+
     seen_urls = set()
     items = []
     filt = normalize_title_key(title_filter) if title_filter else ""
     errors = []
+    stats = []
 
-    # Fast A-Z jump via pinned/recent TV_Series_Index post when looking up a single title
+    # 1. Fast A-Z jump via TV_Series_Index when looking up a single title
     if filt and filt != "unknown" and source_kind in ("all", "series"):
         first_ch = filt[0].upper()
         letter = first_ch if first_ch.isalpha() else "0-9"
         for idx_ch in CHCRAWL_SOURCES.get("index", []):
             try:
-                pinned = [m async for m in client.iter_messages(idx_ch, filter=InputMessagesFilterPinned(), limit=5)]
-                recent = [m async for m in client.iter_messages(idx_ch, limit=15)]
+                idx_ent = await _chcrawl_resolve_source(idx_ch)
+                if not idx_ent:
+                    errors.append(f"{idx_ch}: channel not found/joined")
+                    continue
+                pinned = [m async for m in client.iter_messages(idx_ent, filter=InputMessagesFilterPinned(), limit=5)]
+                recent = [m async for m in client.iter_messages(idx_ent, limit=15)]
+                jumped = False
                 for pm in pinned + recent:
                     rm = getattr(pm, "reply_markup", None)
                     if not rm or not getattr(rm, "rows", None):
@@ -3314,29 +3361,48 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
                             if btxt == letter and burl:
                                 p = _chcrawl_parse_tg_url(burl)
                                 if p and p["kind"] == "public" and p["msg_id"]:
-                                    msgs = await client.get_messages(
-                                        p["username"], ids=list(range(p["msg_id"], p["msg_id"] + 15))
-                                    )
+                                    jumped = True
+                                    home_ent = await _chcrawl_resolve_source(p["username"])
+                                    if not home_ent:
+                                        errors.append(f"{p['username']}: jump target not found")
+                                        continue
+                                    id_list = list(range(max(1, p["msg_id"] - 2), p["msg_id"] + 15))
+                                    msgs = await client.get_messages(home_ent, ids=id_list)
+                                    found_btns = 0
                                     for m in (msgs or []):
                                         if not m:
                                             continue
-                                        for entry in _chcrawl_extract_buttons(m):
+                                        entries = _chcrawl_extract_buttons(m)
+                                        found_btns += len(entries)
+                                        for entry in entries:
                                             nt = normalize_title_key(entry["title"])
                                             if entry["url"] not in seen_urls and (filt in nt or nt in filt):
                                                 seen_urls.add(entry["url"])
                                                 entry["source_kind"] = "series"
                                                 items.append(entry)
+                                    stats.append(f"Jump {letter}->{p['username']}/{p['msg_id']}: {found_btns} links")
                 if items:
                     return items
+                if not jumped:
+                    stats.append(f"{idx_ch}: letter '{letter}' button not found")
             except Exception as e:
                 errors.append(f"{idx_ch}: {e}")
 
+    # 2. Fallback full scan of configured channels
     for skind, ch_uname in targets:
         try:
-            async for msg in client.iter_messages(ch_uname, reverse=True):
+            ch_ent = await _chcrawl_resolve_source(ch_uname)
+            if not ch_ent:
+                errors.append(f"{ch_uname}: channel not found/joined")
+                continue
+            msg_cnt, btn_cnt = 0, 0
+            async for msg in client.iter_messages(ch_ent, reverse=True):
                 if CHCRAWL_STOP:
                     return items
-                for entry in _chcrawl_extract_buttons(msg):
+                msg_cnt += 1
+                entries = _chcrawl_extract_buttons(msg)
+                btn_cnt += len(entries)
+                for entry in entries:
                     if entry["url"] in seen_urls:
                         continue
                     seen_urls.add(entry["url"])
@@ -3346,17 +3412,18 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
                             continue
                     entry["source_kind"] = skind
                     items.append(entry)
+            stats.append(f"{ch_uname}: {msg_cnt} msgs, {btn_cnt} links")
         except Exception as e:
             errors.append(f"{ch_uname}: {e}")
 
-    if not items and errors:
+    if not items:
+        diag = " | ".join(stats + errors) or "no sources scanned"
         await client.send_message(
             "me",
-            f"⚠️ <b>Channel Read Error:</b>\n<code>{redact_secrets(' | '.join(errors))[:300]}</code>",
+            f"🔎 <b>ChCrawl Debug (v2):</b>\n<code>{redact_secrets(diag)[:380]}</code>",
             parse_mode="HTML",
         )
     return items
-
 
 
 async def _chcrawl_open_channel_safe(parsed: dict):
@@ -3374,15 +3441,30 @@ async def _chcrawl_open_channel_safe(parsed: dict):
     if parsed["kind"] == "public":
         try:
             ent = await client.get_entity(parsed["username"])
-            return ent, False, ""
+            joined = False
+            if getattr(ent, "left", False):
+                try:
+                    await client(JoinChannelRequest(ent))
+                    joined = True
+                except Exception:
+                    pass
+            return ent, joined, ""
         except FloodWaitError as e:
             if e.seconds <= 1800:
                 await asyncio.sleep(e.seconds + 15)
                 try:
-                    return await client.get_entity(parsed["username"]), False, ""
+                    ent = await client.get_entity(parsed["username"])
+                    return ent, False, ""
                 except Exception as e2:
                     return None, False, str(e2)
             return None, False, f"FLOOD_LONG:{e.seconds}"
+        except Exception as e:
+            return None, False, str(e)
+
+    if parsed["kind"] == "private_id":
+        try:
+            ent = await client.get_entity(parsed["channel_id"])
+            return ent, False, ""
         except Exception as e:
             return None, False, str(e)
 
@@ -3431,6 +3513,7 @@ async def _chcrawl_open_channel_safe(parsed: dict):
             return None, False, str(e)
 
     return None, False, "UNSUPPORTED_URL"
+
 
 
 async def _chcrawl_leave_channel_safe(entity):
