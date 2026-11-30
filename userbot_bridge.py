@@ -5102,16 +5102,85 @@ async def download_from_grid(initial_msg, query: str, season_num: int, active_re
 
 
 
+def _menu_branch_sig(insp: dict) -> str:
+    st = insp.get("state", "")
+    bc_raw = extract_menu_breadcrumb(insp.get("text", ""))["raw"]
+    items = [
+        b["text"] for b in insp.get("buttons", [])
+        if b.get("kind") not in ("back", "next_page", "prev_page", "close", "page_num")
+    ]
+    return f"{st}:{bc_raw}:{','.join(items[:6])}"
+
+
+def _new_nav_state(max_transitions: int = 25) -> dict:
+    return {
+        "visited_branches": set(),
+        "completed_branches": set(),
+        "transitions": 0,
+        "max_transitions": max(5, int(max_transitions or 25)),
+    }
+
+
+async def _click_go_back(bot_entity: str, cur_msg, nav_state: dict):
+    """Marks current branch done, presses Go back (kind == 'back'), and returns the parent menu."""
+    if not cur_msg or SKIP_CURRENT_TITLE or nav_state["transitions"] >= nav_state["max_transitions"]:
+        return None
+    try:
+        live = await client.get_messages(bot_entity, ids=cur_msg.id) or cur_msg
+    except Exception:
+        live = cur_msg
+    insp = inspect_bot_message(live)
+    cur_branch = _menu_branch_sig(insp)
+    nav_state["visited_branches"].add(cur_branch)
+    nav_state["completed_branches"].add(cur_branch)
+
+    bk = insp["by_kind"].get("back", [])
+    if not bk:
+        return None
+
+    osig = insp["sig"]
+    nav_state["transitions"] += 1
+    await smart_click_button(bk[0]["btn"], bot_entity)
+    upd = await wait_for_bot_response(bot_entity, live.id, osig, max_wait=5.5)
+    if upd and inspect_bot_message(upd)["sig"] != osig:
+        return upd
+    return None
+
+
+async def _step_back_to_season_menu(bot_entity: str, cur_msg, nav_state: dict, max_hops: int = 6):
+    """Steps Go back upward until reaching SEASON_MENU or hitting the transition cap."""
+    cur = cur_msg
+    for _ in range(max_hops):
+        if not cur or SKIP_CURRENT_TITLE or nav_state["transitions"] >= nav_state["max_transitions"]:
+            return None
+        try:
+            cur = await client.get_messages(bot_entity, ids=cur.id) or cur
+        except Exception:
+            pass
+        if inspect_bot_message(cur)["state"] == "SEASON_MENU":
+            return cur
+        nxt = await _click_go_back(bot_entity, cur, nav_state)
+        if not nxt:
+            return None
+        cur = nxt
+        if inspect_bot_message(cur)["state"] == "SEASON_MENU":
+            return cur
+    return cur if (cur and inspect_bot_message(cur)["state"] == "SEASON_MENU") else None
+
+
 async def drill_nested_quality_menu(
     bot_entity: str,
     cur_msg,
     task_ctx: dict,
-    pick_best_only: bool = True,
+    pick_best_only: bool = False,
     depth: int = 0,
-    max_depth: int = 5
+    max_depth: int = 5,
+    nav_state: dict = None
 ) -> int:
-    """Recursively navigates multi-level menus (Quality -> Source -> Codec -> File/Episode Grid) with Go-Back fallback."""
-    if not cur_msg or SKIP_CURRENT_TITLE or depth > max_depth:
+    """Recursively walks Quality -> Source -> Codec -> Episode Grid, then steps Go back to sibling branches."""
+    if nav_state is None:
+        nav_state = _new_nav_state(task_ctx.get("max_transitions", 25))
+    if not cur_msg or SKIP_CURRENT_TITLE or depth > max_depth or nav_state["transitions"] >= nav_state["max_transitions"]:
         return 0
 
     query = task_ctx["public_title"] or task_ctx["title"]
@@ -5130,9 +5199,16 @@ async def drill_nested_quality_menu(
         if bc["resolution"]:
             ACTIVE_JOB["res_tag"] = bc["resolution"]
 
+    node_sig = _menu_branch_sig(insp)
+    if node_sig in nav_state["completed_branches"]:
+        return 0
+    nav_state["visited_branches"].add(node_sig)
+
     st = insp["state"]
     if st == "FILE_DELIVERED":
+        nav_state["completed_branches"].add(node_sig)
         return 1
+
     if st == "JOIN_GATE":
         for jb in insp["by_kind"].get("join_channel", []):
             if jb.get("url"):
@@ -5140,36 +5216,67 @@ async def drill_nested_quality_menu(
                 await asyncio.sleep(1.0)
         if (rb := insp["by_kind"].get("retry_join", [])):
             osig = insp["sig"]
+            nav_state["transitions"] += 1
             await smart_click_button(rb[0]["btn"], bot_entity)
             nxt = await wait_for_bot_response(bot_entity, cur_msg.id, osig, max_wait=7.0)
-            return await drill_nested_quality_menu(bot_entity, nxt, task_ctx, pick_best_only, depth + 1, max_depth)
+            return await drill_nested_quality_menu(bot_entity, nxt, task_ctx, pick_best_only, depth + 1, max_depth, nav_state)
         return 0
 
     if st == "EPISODE_OR_FILE_GRID":
         active_res = bc["resolution"] or (ACTIVE_JOB or {}).get("res_tag", "")
-        return await download_from_grid(
+        got = await download_from_grid(
             cur_msg, query, ts, active_res, teps, ty, bot_entity,
             qp or ("best" if pick_best_only else None), lp, ap,
             pick_best_movie_only=pick_best_only
         )
+        nav_state["completed_branches"].add(node_sig)
+        return got
 
     if st != "QUALITY_MENU":
         return 0
 
-    q_items = insp["by_kind"].get("quality", [])
-    if not q_items:
-        return 0
-    ranked = sorted(
-        q_items,
-        key=lambda it: score_quality_for_preferences(it.get("quality"), it["text"], qp, lp, ap),
-        reverse=True
-    )
-
     total_verified = 0
-    for opt in ranked:
-        if SKIP_CURRENT_TITLE:
+    menu_msg = cur_msg
+    while not SKIP_CURRENT_TITLE and nav_state["transitions"] < nav_state["max_transitions"]:
+        try:
+            fresh = await client.get_messages(bot_entity, ids=menu_msg.id) or menu_msg
+        except Exception:
+            fresh = menu_msg
+        fresh_insp = inspect_bot_message(fresh)
+        if fresh_insp["state"] != "QUALITY_MENU":
             break
-        fresh = await client.get_messages(bot_entity, ids=cur_msg.id) or cur_msg
+
+        cur_sig = _menu_branch_sig(fresh_insp)
+        nav_state["visited_branches"].add(cur_sig)
+
+        q_items = [
+            it for it in fresh_insp["by_kind"].get("quality", [])
+            if f"{cur_sig}->{it['text']}" not in nav_state["completed_branches"]
+            and f"{cur_sig}->{it['text']}" not in nav_state["visited_branches"]
+        ]
+        if not q_items:
+            nxt_btns = fresh_insp["by_kind"].get("next_page", [])
+            if nxt_btns and f"{cur_sig}->NEXT" not in nav_state["visited_branches"]:
+                nav_state["visited_branches"].add(f"{cur_sig}->NEXT")
+                osig = fresh_insp["sig"]
+                nav_state["transitions"] += 1
+                await smart_click_button(nxt_btns[0]["btn"], bot_entity)
+                paged = await wait_for_bot_response(bot_entity, fresh.id, osig, max_wait=5.5)
+                if paged and inspect_bot_message(paged)["sig"] != osig:
+                    menu_msg = paged
+                    continue
+            nav_state["completed_branches"].add(cur_sig)
+            break
+
+        ranked = sorted(
+            q_items,
+            key=lambda it: score_quality_for_preferences(it.get("quality"), it["text"], qp, lp, ap),
+            reverse=True
+        )
+        opt = ranked[0]
+        edge_sig = f"{cur_sig}->{opt['text']}"
+        nav_state["visited_branches"].add(edge_sig)
+
         live_btn = next(
             (b for r in (fresh.buttons or []) for b in r if (b.text or "").strip() == opt["text"]),
             opt["btn"]
@@ -5178,10 +5285,12 @@ async def drill_nested_quality_menu(
         if ACTIVE_JOB is not None and qd.get("resolution"):
             ACTIVE_JOB["res_tag"] = qd["resolution"]
 
-        osig = inspect_bot_message(fresh)["sig"]
+        osig = fresh_insp["sig"]
         ts0 = time.time()
+        nav_state["transitions"] += 1
         rc = await smart_click_button(live_btn, bot_entity)
         if rc.get("external_url"):
+            nav_state["completed_branches"].add(edge_sig)
             continue
 
         target_bot = rc.get("switched_bot") or bot_entity
@@ -5194,26 +5303,32 @@ async def drill_nested_quality_menu(
         if upd and (switched or inspect_bot_message(upd)["sig"] != osig):
             ust = inspect_bot_message(upd)["state"]
             if ust in ("QUALITY_MENU", "EPISODE_OR_FILE_GRID", "JOIN_GATE", "FILE_DELIVERED"):
-                got = await drill_nested_quality_menu(target_bot, upd, task_ctx, pick_best_only, depth + 1, max_depth)
+                got = await drill_nested_quality_menu(target_bot, upd, task_ctx, pick_best_only, depth + 1, max_depth, nav_state)
             else:
                 got = await wait_for_media_burst(ts0, initial_wait=20.0, quiet_gap=10.0)
         else:
             got = await wait_for_media_burst(ts0, initial_wait=20.0, quiet_gap=10.0)
 
+        nav_state["completed_branches"].add(edge_sig)
         total_verified += got
         if got > 0 and pick_best_only:
             return total_verified
 
-        if not switched and upd:
-            back_fresh = await client.get_messages(bot_entity, ids=fresh.id) or upd
-            bk = inspect_bot_message(back_fresh)["by_kind"].get("back", [])
-            if bk:
-                bsig = inspect_bot_message(back_fresh)["sig"]
-                await smart_click_button(bk[0]["btn"], bot_entity)
-                await wait_for_bot_response(bot_entity, fresh.id, bsig, max_wait=5.0)
-        await asyncio.sleep(1.0)
+        # Step Go back to parent menu so the loop can enter the next unvisited sibling (e.g. 720p or H.264)
+        if not switched and upd and nav_state["transitions"] < nav_state["max_transitions"] and not SKIP_CURRENT_TITLE:
+            try:
+                cur_live = await client.get_messages(bot_entity, ids=upd.id) or upd
+            except Exception:
+                cur_live = upd
+            if inspect_bot_message(cur_live)["sig"] != osig:
+                back_msg = await _click_go_back(bot_entity, cur_live, nav_state)
+                if back_msg:
+                    menu_msg = back_msg
+        await asyncio.sleep(0.8)
 
+    nav_state["completed_branches"].add(node_sig)
     return total_verified
+
 
 async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_msg=None, send_search: bool = True) -> dict:
     global ACTIVE_QUALITY_OFFER
@@ -5221,11 +5336,14 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
     etype, ts, teps = task_ctx.get("media_type"), task_ctx.get("season") or 1, (set(task_ctx["episodes"]) if task_ctx.get("episodes") else None)
     qp, lp, ap = task_ctx.get("quality_pref"), task_ctx.get("language_pref"), task_ctx.get("audio_pref")
     show_q = bool(task_ctx.get("show_qualities_only"))
-    pick_best_only = bool(task_ctx.get("pick_best_only", True) or qp)
+    pick_best_only = bool(task_ctx.get("pick_best_only", False) or qp)
+    req_seasons = [int(s) for s in (task_ctx.get("req_seasons") or [ts]) if str(s).isdigit()] or [ts]
+    completed_seasons = set()
+    active_season = req_seasons[0]
+    nav_state = _new_nav_state(task_ctx.get("max_transitions", 25))
 
     active_bot, tid, min_id = bot_entity, (initial_msg.id if initial_msg else None), 0
     vsigs, clicked, retried_ny, verified, title_pages_walked = set(), set(), False, 0, 0
-
 
     if send_search and not initial_msg:
         try:
@@ -5239,10 +5357,14 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
     else:
         cur = await wait_for_bot_response(active_bot, min_msg_id=0, max_wait=9.0)
 
-    goal = f"Find {'series' if etype == 'series' else 'movie'} '{query}'{f' Season {ts}' if etype == 'series' else ''}{f' Quality: {qp}' if qp else ''}"
+    goal = f"Find {'series' if etype == 'series' else 'movie'} '{query}'{f' Season {active_season}' if etype == 'series' else ''}{f' Quality: {qp}' if qp else ''}"
 
-    for _ in range(28):
-        if SKIP_CURRENT_TITLE: return {"status": "CANCELED", "bot": active_bot, "verified": verified}
+    for _ in range(36):
+        if SKIP_CURRENT_TITLE:
+            return {"status": "CANCELED", "bot": active_bot, "verified": verified, "completed_seasons": sorted(list(completed_seasons))}
+        if nav_state["transitions"] >= nav_state["max_transitions"]:
+            return {"status": "VERIFIED" if verified > 0 else "NO_RESULT", "bot": active_bot, "verified": verified, "completed_seasons": sorted(list(completed_seasons))}
+
         if not cur:
             if ty and not retried_ny:
                 retried_ny = True; await client.send_message(active_bot, raw_q)
@@ -5268,27 +5390,35 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
             return {"status": "BLOCKED", "bot": active_bot, "verified": verified}
 
         if st == "SEASON_MENU":
+            remaining_seasons = [s for s in req_seasons if s not in completed_seasons]
+            if not remaining_seasons:
+                return {"status": "VERIFIED" if verified > 0 else "NO_RESULT", "bot": active_bot, "verified": verified, "completed_seasons": sorted(list(completed_seasons))}
+
+            active_season = remaining_seasons[0]
+            if ACTIVE_JOB is not None:
+                ACTIVE_JOB["season_tag"] = f"S{active_season:02d}"
             s_btns = insp["by_kind"].get("season", [])
-            chosen = next((b for b in s_btns if b.get("season_num") == ts), None)
+            chosen = next((b for b in s_btns if b.get("season_num") == active_season), None)
             if not chosen:
                 nxt = insp["by_kind"].get("next_page", [])
                 if nxt and insp["sig"] not in vsigs:
-                    vsigs.add(insp["sig"]); osig = insp["sig"]; await smart_click_button(nxt[0]["btn"], active_bot)
+                    vsigs.add(insp["sig"]); osig = insp["sig"]; nav_state["transitions"] += 1
+                    await smart_click_button(nxt[0]["btn"], active_bot)
                     cur = await wait_for_bot_response(active_bot, tid, osig, max_wait=7.0); continue
                 all_ep_b = insp["by_kind"].get("all_episodes_btn", [])
                 if all_ep_b and f"{cur.id}:{all_ep_b[0]['text']}" not in clicked:
                     chosen = all_ep_b[0]
                 else:
-                    chosen = await ai_choose_button_from_live_menu(insp, f"Select Season {ts} ONLY of {query}", clicked)
-                if not chosen: return {"status": "NO_RESULT", "bot": active_bot, "verified": verified}
-            ck = f"{cur.id}:{chosen['text']}"
-            if ck in clicked:
-                late = await find_latest_bot_message(active_bot, tid)
-                if late and inspect_bot_message(late)["sig"] != insp["sig"]:
-                    cur = late
+                    chosen = await ai_choose_button_from_live_menu(insp, f"Select Season {active_season} ONLY of {query}", clicked)
+                if not chosen:
+                    completed_seasons.add(active_season)
                     continue
-                return {"status": "NO_RESULT", "bot": active_bot, "verified": verified}
-            clicked.add(ck); osig = insp["sig"]
+
+            ck = f"{cur.id}:S{active_season}:{chosen['text']}"
+            if ck in clicked:
+                completed_seasons.add(active_season)
+                continue
+            clicked.add(ck); osig = insp["sig"]; nav_state["transitions"] += 1
             for _attempt in range(2):
                 click_btn = chosen["btn"]
                 if _attempt > 0 and tid:
@@ -5313,7 +5443,8 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
 
         if st == "LANGUAGE_MENU":
             lb = sorted(insp["by_kind"].get("language", []), key=lambda b: score_quality_for_preferences(b.get("quality"), b["text"], qp, lp, ap), reverse=True)
-            osig = insp["sig"]; rc = await smart_click_button(lb[0]["btn"], active_bot)
+            osig = insp["sig"]; nav_state["transitions"] += 1
+            rc = await smart_click_button(lb[0]["btn"], active_bot)
             if rc.get("switched_bot") and rc["switched_bot"].lower() != active_bot.lower(): active_bot, tid = rc["switched_bot"], None; cur = await wait_for_bot_response(active_bot, max_wait=6.5)
             else: cur = await wait_for_bot_response(active_bot, tid, osig, max_wait=6.0)
             continue
@@ -5321,16 +5452,56 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
         if st == "QUALITY_MENU":
             if show_q:
                 cqs = await collect_confirmed_qualities_across_pages(active_bot, cur, max_pages=5)
-                if not cqs: return {"status": "NO_RESULT", "bot": active_bot, "verified": verified}
-                ACTIVE_QUALITY_OFFER = {"title": query, "year": ty, "season": ts, "bot_entity": active_bot, "options": cqs, "task_ctx": task_ctx}
+                if not cqs: return {"status": "NO_RESULT", "bot": active_bot, "verified": verified, "completed_seasons": sorted(list(completed_seasons))}
+                ACTIVE_QUALITY_OFFER = {"title": query, "year": ty, "season": active_season, "bot_entity": active_bot, "options": cqs, "task_ctx": task_ctx}
                 await client.send_message("me", "\n".join([f"🎞️ <b>Confirmed Qualities for <code>{query}</code></b> (@{active_bot}):"] + [f"  <b>{i}.</b> <code>{o['label']}</code>" for i, o in enumerate(cqs, 1)] + ["\n👇 <i>Reply with a number or quality name to download!</i>"]), parse_mode="HTML")
-                return {"status": "QUALITIES_SHOWN", "bot": active_bot, "verified": verified}
-            verified += await drill_nested_quality_menu(active_bot, cur, task_ctx, pick_best_only=pick_best_only)
-            return {"status": "VERIFIED" if verified > 0 else "NO_RESULT", "bot": active_bot, "verified": verified}
+                return {"status": "QUALITIES_SHOWN", "bot": active_bot, "verified": verified, "completed_seasons": sorted(list(completed_seasons))}
+
+            season_ctx = {**task_ctx, "season": active_season, "episodes": teps if active_season == ts else None}
+            verified += await drill_nested_quality_menu(active_bot, cur, season_ctx, pick_best_only=pick_best_only, nav_state=nav_state)
+            if etype == "series":
+                completed_seasons.add(active_season)
+                remaining_seasons = [s for s in req_seasons if s not in completed_seasons]
+                if remaining_seasons and nav_state["transitions"] < nav_state["max_transitions"] and not SKIP_CURRENT_TITLE:
+                    back_to_seasons = await _step_back_to_season_menu(active_bot, cur, nav_state)
+                    if back_to_seasons:
+                        cur = back_to_seasons
+                        continue
+            return {"status": "VERIFIED" if verified > 0 else "NO_RESULT", "bot": active_bot, "verified": verified, "completed_seasons": sorted(list(completed_seasons))}
 
         if st == "EPISODE_OR_FILE_GRID":
-            verified += await download_from_grid(cur, query, ts, (ACTIVE_JOB or {}).get("res_tag", ""), teps, ty, active_bot, qp, lp, ap, pick_best_movie_only=pick_best_only)
-            return {"status": "VERIFIED" if verified > 0 else "NO_RESULT", "bot": active_bot, "verified": verified}
+            bc = extract_menu_breadcrumb(insp["text"])
+            cur_season = bc["season_num"] or active_season
+            active_res = bc["resolution"] or (ACTIVE_JOB or {}).get("res_tag", "")
+            verified += await download_from_grid(
+                cur, query, cur_season, active_res,
+                teps if cur_season == ts else None, ty, active_bot,
+                qp, lp, ap, pick_best_movie_only=pick_best_only
+            )
+            nav_state["completed_branches"].add(_menu_branch_sig(insp))
+
+            if not pick_best_only and nav_state["transitions"] < nav_state["max_transitions"] and not SKIP_CURRENT_TITLE:
+                parent_msg = await _click_go_back(active_bot, cur, nav_state)
+                if parent_msg:
+                    parent_insp = inspect_bot_message(parent_msg)
+                    pst = parent_insp["state"]
+                    if pst == "QUALITY_MENU" and _menu_branch_sig(parent_insp) not in nav_state["completed_branches"]:
+                        cur = parent_msg
+                        continue
+                    if etype == "series":
+                        completed_seasons.add(cur_season)
+                        if any(s not in completed_seasons for s in req_seasons):
+                            if pst == "SEASON_MENU":
+                                cur = parent_msg
+                                continue
+                            back_to_seasons = await _step_back_to_season_menu(active_bot, parent_msg, nav_state)
+                            if back_to_seasons:
+                                cur = back_to_seasons
+                                continue
+            if etype == "series":
+                completed_seasons.add(cur_season)
+            return {"status": "VERIFIED" if verified > 0 else "NO_RESULT", "bot": active_bot, "verified": verified, "completed_seasons": sorted(list(completed_seasons))}
+
 
         if st == "TITLE_LIST":
             scored = []
@@ -5481,8 +5652,10 @@ async def process_queue():
                         sources_used.append(tv_res.get("source", "TV Series Index"))
                         total_v += tv_res.get("verified", 0)
 
+                done_seasons = set()
                 for si, sn in enumerate(req_seasons):
                     if SKIP_CURRENT_TITLE: break
+                    if sn in done_seasons: continue
                     if mtype == "series" and not cmd.get("show_qualities_only"):
                         have_eps = set(get_indexed_seasons_and_eps(clean_t).get(sn, []))
                         off_eps = set((cat.get("seasons") or {}).get(sn, []))
@@ -5492,7 +5665,17 @@ async def process_queue():
                         missing_eps = cmd.get("episodes")
 
                     ACTIVE_JOB.update({"season_tag": f"S{sn:02d}", "ep_tag": "", "res_tag": ""})
-                    tctx = {"title": q, "public_title": pop, "year": ty, "preferred_year": meta.get("year"), "pick_best_only": True, "media_type": mtype, "season": sn, "episodes": missing_eps, "quality_pref": cmd.get("quality_pref"), "language_pref": cmd.get("language_pref"), "audio_pref": cmd.get("audio_pref"), "show_qualities_only": bool(cmd.get("show_qualities_only")), "all_qualities": True}
+                    remaining_for_session = [s for s in req_seasons if s not in done_seasons]
+                    tctx = {
+                        "title": q, "public_title": pop, "year": ty, "preferred_year": meta.get("year"),
+                        "pick_best_only": bool(cmd.get("quality_pref")),
+                        "media_type": mtype, "season": sn, "req_seasons": remaining_for_session,
+                        "episodes": missing_eps, "quality_pref": cmd.get("quality_pref"),
+                        "language_pref": cmd.get("language_pref"), "audio_pref": cmd.get("audio_pref"),
+                        "show_qualities_only": bool(cmd.get("show_qualities_only")),
+                        "all_qualities": not bool(cmd.get("quality_pref")),
+                        "max_transitions": 25
+                    }
                     excl, forced = set(cmd.get("exclude_bots") or []), (cmd.get("bot_entity") or "").lstrip("@").strip() or None
                     for att in range(max(1, len(get_configured_search_bots()) + (1 if forced else 0))):
                         if SKIP_CURRENT_TITLE: break
@@ -5504,6 +5687,7 @@ async def process_queue():
                             await client.send_message("me", f"🔎 <b>Searching @{bu}:</b> <code>{pop}{f' S{sn:02d}' if mtype=='series' else ''}{f' ({ty})' if ty else ''}</code>...", parse_mode="HTML")
                         out = await run_autonomous_bot_session(bu, tctx, initial_msg=None, send_search=(send_init if (si == 0 and att == 0) else True))
                         st = out.get("status")
+                        done_seasons.update(out.get("completed_seasons") or [])
                         if st == "QUALITIES_SHOWN" or st in ("BLOCKED", "CANCELED"): break
                         if out.get("verified", 0) > 0:
                             total_v += out["verified"]; record_bot_outcome(bu, mtype, success=True)
@@ -5514,6 +5698,7 @@ async def process_queue():
                             else: break
                         else: record_bot_outcome(bu, mtype, success=False)
                         await asyncio.sleep(1.5)
+
 
                 outcome_note = f"Finished {pop} ({mtype}, seasons={req_seasons}): {total_v} verified via {', '.join(dict.fromkeys(sources_used))}"
                 WORKING_MEMORY.append({"role": "system_event", "text": outcome_note})
