@@ -510,9 +510,9 @@ def extract_season_ep_tag(text: str, default_season: str = "S01") -> str:
     se = re.search(r"\bS(?:eason)?[\s\-]*0*(\d{1,2})\s*[\.\-_ ]*\s*(?:E|EP\.?|Episode)[\s\-]*0*(\d{1,4})(?=\D|$)", t, re.I)
     if se:
         return f"S{int(se.group(1)):02d}E{int(se.group(2)):02d}"
-    xm = re.search(r"\b0*(\d{1,2})x0*(\d{1,4})\b", t, re.I)
-    if xm:
-        return f"S{int(xm.group(1)):02d}E{int(xm.group(2)):02d}"
+    sd = re.search(r"\bS0*(\d{1,2})\s*[\-–]\s*0*(\d{1,4})(?![0-9pP])(?=\D|$)", t, re.I)
+    if sd and 1 <= int(sd.group(2)) <= 1500 and not (1950 <= int(sd.group(2)) <= 2039):
+        return f"S{int(sd.group(1)):02d}E{int(sd.group(2)):02d}"
     sm = re.search(r"\b(?:S|Season\s*)0*(\d{1,2})\b", t, re.I)
     em = re.search(r"\b(?:E|EP\.?|Episode\s*)0*(\d{1,4})\b", t, re.I)
     if em:
@@ -4408,15 +4408,29 @@ def _chcrawl_title_matches(entry_title: str, filt: str) -> bool:
 
 def _chcrawl_extract_buttons(msg) -> list:
     out = []
-    skip_words = ("ads", "backup", "request", "how to", "main channel", "join our", "contact")
+    skip_words = (
+        "ads", "backup", "request", "how to", "main channel",
+        "join our", "contact", "anime starts with", "series starts with",
+    )
     index_chans = {c.lower() for v in CHCRAWL_SOURCES.values() for c in v}
     seen_local = set()
 
     def _add_candidate(raw_txt: str, url: str):
         parsed = _chcrawl_parse_tg_url(url)
         if not parsed:
-            return
+            dl = _chcrawl_parse_bot_deeplink(url)
+            if dl and dl.get("payload"):
+                parsed = {
+                    "kind": "bot_deeplink",
+                    "bot": dl["bot"],
+                    "payload": dl["payload"],
+                    "url": f"https://t.me/{dl['bot']}?start={dl['payload']}",
+                }
+            else:
+                return
         if parsed["kind"] == "public" and parsed["username"].lower() in index_chans:
+            return
+        if parsed["kind"] == "private_id" and getattr(msg, "chat_id", None) == parsed["channel_id"]:
             return
         clean_txt = unicodedata.normalize("NFKC", raw_txt or "")
         clean_txt = re.sub(r"^[^\w]+", "", clean_txt).strip()
@@ -4447,6 +4461,7 @@ def _chcrawl_extract_buttons(msg) -> list:
         _add_candidate(lk.get("label", ""), lk.get("url", ""))
 
     return out
+
 
 
 async def _chcrawl_resolve_source(spec: str):
@@ -4502,7 +4517,9 @@ async def _chcrawl_collect_catalog(source_kind: str = "all", title_filter: str =
         idx_sources += [("web", ch) for ch in CHCRAWL_SOURCES.get("web", [])]
         targets += [("web", ch) for ch in CHCRAWL_SOURCES.get("web", [])]
     if source_kind in ("all", "anime"):
+        idx_sources += [("anime", ch) for ch in CHCRAWL_SOURCES.get("anime", [])]
         targets += [("anime", ch) for ch in CHCRAWL_SOURCES.get("anime", [])]
+
 
     seen_urls = set()
     items = []
@@ -4554,7 +4571,7 @@ async def _chcrawl_collect_catalog(source_kind: str = "all", title_filter: str =
                     for raw_lbl, burl in nav_pairs:
                         btxt = unicodedata.normalize("NFKC", raw_lbl)
                         btxt = re.sub(r"[^A-Za-z0-9-]+", "", btxt).strip().upper()
-                        if btxt == letter and burl:
+                        if (btxt == letter or btxt.endswith(f"WITH{letter}")) and burl:
                             p = _chcrawl_parse_tg_url(burl)
                             if p and p.get("msg_id"):
                                 if p["kind"] == "public":
@@ -5458,9 +5475,62 @@ async def _chcrawl_collect_from_store_bot(
                                 last_activity = time.time()
                             except Exception:
                                 pass
-                if nested_triggered:
+                                if nested_triggered:
                     return {"copied": copied, "skipped": skipped, "last_ep": last_ep, "stop": stop_reason}
                 continue
+
+            if not (m.video or m.document) and (getattr(m, "entities", None) or getattr(m, "reply_markup", None)):
+                nested_links = _chcrawl_extract_bot_buttons(m)
+                if nested_links:
+                    followed_any = False
+                    for lk in nested_links:
+                        if CHCRAWL_STOP or (REFILL_RUNNING and REFILL_STOP):
+                            stop_reason = "STOPPED"
+                            break
+                        if lk["bot"].lower() == bot_username.lower() and lk["payload"] == start_payload:
+                            continue
+                        s_num = lk.get("season_num")
+                        if season_filter and s_num is not None and s_num not in season_filter:
+                            continue
+                        qd = parse_quality_descriptor(lk["text"])
+                        if qd and (
+                            not _is_allowed_resolution(qd.get("resolution", ""))
+                            or not _is_allowed_codec(lk["text"])
+                        ):
+                            continue
+                        lkey = f"{lk['bot'].lower()}:{lk['payload']}"
+                        if lkey in nested_triggered:
+                            continue
+                        nested_triggered.add(lkey)
+                        followed_any = True
+                        sub_r = await _chcrawl_collect_from_store_bot(
+                            lk["bot"],
+                            lk["payload"],
+                            meta,
+                            pub_title,
+                            dest_ch,
+                            default_season=f"S{s_num:02d}" if s_num else default_season,
+                            season_filter=season_filter,
+                            ep_filter=ep_filter,
+                            depth=depth + 1,
+                            force_movie=(lk.get("link_kind") == "movie") or force_movie,
+                            joined_fsub_entities=joined_fsub_entities,
+                        )
+                        copied += sub_r["copied"]
+                        skipped += sub_r["skipped"]
+                        if sub_r["last_ep"]:
+                            last_ep = sub_r["last_ep"]
+                        if sub_r["stop"]:
+                            stop_reason = sub_r["stop"]
+                            break
+                        await asyncio.sleep(random.uniform(2.0, 3.5))
+                    if followed_any:
+                        return {
+                            "copied": copied,
+                            "skipped": skipped,
+                            "last_ep": last_ep,
+                            "stop": stop_reason,
+                        }
 
             if m.video or m.document:
                 st, ep_t = await _chcrawl_ingest_single_media(
@@ -5812,9 +5882,9 @@ async def run_channel_crawler(
                 len(e["title"]),
             ))
         else:
-            # Bulk ".webget all": crawl public & already-cached channels first (zero private joins needed)
+            # Bulk ".webget all" / ".animeget all": crawl public, direct bot-links & cached channels first (zero private joins)
             items.sort(key=lambda e: (
-                0 if (e["parsed"]["kind"] == "public" or _chcrawl_get_state(e["url"])["channel_id"]) else 1
+                0 if (e["parsed"]["kind"] in ("public", "bot_deeplink") or _chcrawl_get_state(e["url"])["channel_id"]) else 1
             ))
 
       
@@ -5903,6 +5973,35 @@ async def run_channel_crawler(
             + (f"\n\n{stop_note}" if stop_note else ""),
             parse_mode="HTML",
         )
+
+        should_auto_resume = False
+        if not title_filter and stop_note and not CHCRAWL_STOP:
+            sn_low = stop_note.lower()
+            fw_m = re.search(r"floodwait\s*\((\d+)s\)", sn_low)
+            if fw_m:
+                wait_s = int(fw_m.group(1)) + 30
+            elif "daily" in sn_low or "today" in sn_low:
+                wait_s = 3600
+            elif "hour" in sn_low or "batch" in sn_low:
+                wait_s = 1800
+            else:
+                wait_s = 0
+
+            if wait_s > 0:
+                mins = max(1, wait_s // 60)
+                LIVE_STATUS["chcrawl"] = f"Auto-resuming in ~{mins}m"
+                await client.send_message(
+                    "me",
+                    f"⏳ <b>Auto-Resume Scheduled:</b> Resuming in <code>~{mins} min</code> (send <code>.stop</code> anytime to cancel).",
+                    parse_mode="HTML",
+                )
+                for _ in range(0, wait_s, 10):
+                    if CHCRAWL_STOP:
+                        break
+                    await asyncio.sleep(10)
+                if not CHCRAWL_STOP:
+                    should_auto_resume = True
+
     except asyncio.CancelledError:
         pass
     except Exception as e:
@@ -5910,6 +6009,11 @@ async def run_channel_crawler(
     finally:
         CHCRAWL_RUNNING = False
         LIVE_STATUS["chcrawl"] = "Idle"
+
+        if locals().get("should_auto_resume") and not CHCRAWL_STOP:
+            asyncio.create_task(run_channel_crawler(source_kind))
+
+
 
 
 
@@ -6316,9 +6420,65 @@ async def _advanced_manual_commands_router(event):
                 "<b>Channel Crawler Usage:</b>\n"
                 "• <b>TV Series Home:</b> <code>.tvget age 18</code> | <code>.tvget all</code>\n"
                 "• <b>TV/WEB Series Index:</b> <code>.webget the cage</code> | <code>.webget all</code>\n"
-                "• <b>Both Channels:</b> <code>.chget age 18</code> | <code>.chget all</code>",
+                "• <b>All Anime Home:</b> <code>.animeget 3d girlfriend</code> | <code>.animeget all</code>\n"
+                "• <b>Both TV Channels:</b> <code>.chget age 18</code> | <code>.chget all</code>",
                 parse_mode="HTML",
             )
+            raise events.StopPropagation
+        src_map = {
+            ".tvget": "tvhome",
+            ".webget": "web",
+            ".hlget": "web",
+            ".chget": "both",
+            ".bothget": "both",
+            ".animeget": "anime",
+        }
+        skind = src_map[cmd]
+        p = _parse_advanced_target_args(arg)
+        t_filt = "" if p["title"].lower() in ("all", "*") else p["title"]
+        await client.send_message(
+            "me",
+            f"🔎 <b>{skind.upper()} Crawl:</b> <code>{t_filt or 'ALL SHOWS'}</code>"
+            + (f" ({', '.join(f'S{s:02d}' for s in p['seasons'])})" if p["seasons"] else ""),
+            parse_mode="HTML",
+        )
+        _register_bg_task(
+            "chcrawl",
+            run_channel_crawler(
+                skind,
+                title_filter=t_filt,
+                force_recheck=bool(t_filt),
+                target_seasons=p["seasons"],
+                target_eps=p["episodes"],
+            ),
+        )
+        raise events.StopPropagation
+
+    if cmd in (".tvsearch", ".websearch", ".hlsearch", ".chsearch", ".bothsearch", ".animesearch"):
+        if not arg:
+            await client.send_message("me", f"Usage: <code>{cmd} age 18</code>", parse_mode="HTML")
+            raise events.StopPropagation
+        skind = (
+            "tvhome" if cmd == ".tvsearch"
+            else "web" if cmd in (".websearch", ".hlsearch")
+            else "anime" if cmd == ".animesearch"
+            else "both"
+        )
+        hits = await _chcrawl_collect_catalog(skind, title_filter=arg)
+        if not hits:
+            await client.send_message(
+                "me",
+                f"⚠️ No links found in <code>{skind.upper()}</code> for <code>{arg}</code>.",
+                parse_mode="HTML",
+            )
+        else:
+            msg_lines = [f"🔍 <b>{skind.upper()} Matches for <code>{arg}</code> ({len(hits)}):</b>"] + [
+                f"• [{h.get('source_kind', '?').upper()}] <b>{h['title']}</b> — <code>{h['url']}</code>"
+                for h in hits[:15]
+            ]
+            await client.send_message("me", "\n".join(msg_lines), parse_mode="HTML")
+        raise events.StopPropagation
+
             raise events.StopPropagation
         src_map = {
             ".tvget": "tvhome",
