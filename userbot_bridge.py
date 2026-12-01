@@ -2788,7 +2788,32 @@ async def _bot_api_post_retry429(session: aiohttp.ClientSession, tok: str, metho
     return {}
 
 
+SERIES_CARD_LOCKS = {}
+
 async def update_series_index_card(
+    meta: dict,
+    ep_tag: str = "S01E01",
+    force_resend: bool = False,
+    linked_movies: list = None,
+    alias_titles: list = None,
+    upgrade_to_landscape: bool = True
+):
+    pub = (meta or {}).get("public_title") or "Series"
+    slug = make_slug_key(normalize_title_key(pub))
+    pending = AUTO_CARD_TIMERS.get(slug)
+    if pending and pending is not asyncio.current_task() and not pending.done():
+        pending.cancel()
+        AUTO_CARD_TIMERS.pop(slug, None)
+    lock = SERIES_CARD_LOCKS.setdefault(slug, asyncio.Lock())
+    async with lock:
+        return await _update_series_index_card_unlocked(
+            meta, ep_tag=ep_tag, force_resend=force_resend,
+            linked_movies=linked_movies, alias_titles=alias_titles,
+            upgrade_to_landscape=upgrade_to_landscape
+        )
+
+
+async def _update_series_index_card_unlocked(
     meta: dict,
     ep_tag: str = "S01E01",
     force_resend: bool = False,
@@ -2883,33 +2908,52 @@ async def update_series_index_card(
                 pass
             emid = 0
 
-        async with aiohttp.ClientSession() as s:
+         async with aiohttp.ClientSession() as s:
             if emid:
-                if upgrade_to_landscape and art_url:
+                rd = await _bot_api_post_retry429(s, tok, "editMessageCaption", {
+                    "chat_id": index_ch, "message_id": emid, "caption": card_text,
+                    "parse_mode": "HTML", "reply_markup": markup_json
+                })
+                desc = (rd.get("description") or "").lower()
+                if rd.get("ok") or "not modified" in desc:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
+                        (slug, clean_t, pub, index_ch, emid, json.dumps(s_list))
+                    )
+                    conn.commit()
+                    return "updated"
+
+                if upgrade_to_landscape and art_url and "not found" not in desc:
                     media_obj = json.dumps({"type": "photo", "media": art_url, "caption": card_text, "parse_mode": "HTML"})
-                    rd = await _bot_api_post_retry429(s, tok, "editMessageMedia", {
+                    rd2 = await _bot_api_post_retry429(s, tok, "editMessageMedia", {
                         "chat_id": index_ch, "message_id": emid, "media": media_obj, "reply_markup": markup_json
                     })
-                    if rd.get("ok") or "not modified" in (rd.get("description") or "").lower():
+                    desc2 = (rd2.get("description") or "").lower()
+                    if rd2.get("ok") or "not modified" in desc2:
                         conn.execute(
                             "INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
                             (slug, clean_t, pub, index_ch, emid, json.dumps(s_list))
                         )
                         conn.commit()
                         return "updated"
+                    desc = desc2
 
-                for method, body_key in (("editMessageCaption", "caption"), ("editMessageText", "text")):
-                    rd = await _bot_api_post_retry429(s, tok, method, {
-                        "chat_id": index_ch, "message_id": emid, body_key: card_text,
+                if "not found" not in desc and "message_id_invalid" not in desc:
+                    rd3 = await _bot_api_post_retry429(s, tok, "editMessageText", {
+                        "chat_id": index_ch, "message_id": emid, "text": card_text,
                         "parse_mode": "HTML", "reply_markup": markup_json
                     })
-                    if rd.get("ok") or "not modified" in (rd.get("description") or "").lower():
+                    desc3 = (rd3.get("description") or "").lower()
+                    if rd3.get("ok") or "not modified" in desc3:
                         conn.execute(
                             "INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
                             (slug, clean_t, pub, index_ch, emid, json.dumps(s_list))
                         )
                         conn.commit()
                         return "updated"
+                    if "not found" not in desc3 and "message_id_invalid" not in desc3:
+                        return "error"
+
 
             sent_mid = 0
             if art_url:
