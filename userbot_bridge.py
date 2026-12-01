@@ -175,7 +175,7 @@ CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY = 15
 CHCRAWL_MAX_PRIVATE_JOINS_PER_HOUR = 4
 CHCRAWL_JOIN_DELAY_RANGE = (65, 120)
 CHCRAWL_SHOW_DELAY_RANGE = (8.0, 15.0)
-CHCRAWL_FILE_DELAY_RANGE = (2.5, 4.5)
+CHCRAWL_FILE_DELAY_RANGE = (1.5, 2.5)
 CHCRAWL_AUTO_LEAVE_SHOW = False
 CHCRAWL_MAX_SHOWS_PER_RUN = 15
 
@@ -507,7 +507,7 @@ def detect_loose_episode_num(text: str, allow_unpadded: bool = False):
 def extract_season_ep_tag(text: str, default_season: str = "S01") -> str:
     t = text or ""
     if re.search(r"\bS\d{1,2}M\d{1,2}\b", t, re.I): return "MOVIE"
-    se = re.search(r"\bS(?:eason)?[\s\-]*0*(\d{1,2})\s*[\.\-_ ]*\s*(?:E|EP\.?|Episode)[\s\-]*0*(\d{1,4})\b", t, re.I)
+    se = re.search(r"\bS(?:eason)?[\s\-]*0*(\d{1,2})\s*[\.\-_ ]*\s*(?:E|EP\.?|Episode)[\s\-]*0*(\d{1,4})(?=\D|$)", t, re.I)
     if se:
         return f"S{int(se.group(1)):02d}E{int(se.group(2)):02d}"
     xm = re.search(r"\b0*(\d{1,2})x0*(\d{1,4})\b", t, re.I)
@@ -1632,7 +1632,7 @@ async def periodic_incremental_scan_worker():
     await asyncio.sleep(900.0)
     while True:
         try:
-            if not SCAN_RUNNING:
+            if not SCAN_RUNNING and time.time() >= GLOBAL_FLOOD_UNTIL:
                 await scan_all_channels_detailed("all", force_full=False, incremental_only=True, silent=True)
         except Exception as e:
             print(f"⚠️ Incremental scan error: {redact_secrets(e)}")
@@ -2483,8 +2483,8 @@ async def _sync_existing_index_cards_from_channel(index_ch: int) -> dict:
                 pass
     return found
 
-ALLOWED_RESOLUTIONS = {"360P", "480P", "720P", "1080P"}
-BLOCKED_RESOLUTIONS = {"144P", "240P", "540P", "576P", "1440P", "2160P", "4K", "8K"}
+ALLOWED_RESOLUTIONS = {"360P", "480P", "540P", "720P", "1080P"}
+BLOCKED_RESOLUTIONS = {"144P", "240P", "576P", "1440P", "2160P", "4K", "8K"}
 TARGET_REFILL_RES = ("360P", "480P", "720P", "1080P")
 TARGET_REFILL_COMBOS = (
     ("360P", "X264"),
@@ -4202,16 +4202,49 @@ def _chcrawl_inc_daily_joins() -> int:
     return int(row[0]) if row else 1
 
 
+CHCRAWL_TABLES_READY = False
+CHCRAWL_LAST_PRIVATE_JOIN_TS = 0.0
+GLOBAL_FLOOD_UNTIL = 0.0
+CHCRAWL_ADAPTIVE_MULTIPLIER = 1.0
+
+
+def _chcrawl_ensure_tables():
+    global CHCRAWL_TABLES_READY
+    if CHCRAWL_TABLES_READY:
+        return
+    conn = sqlite3.connect("storage_index.db")
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS channel_crawl_join_log ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, joined_at REAL NOT NULL)"
+        )
+        try:
+            conn.execute("ALTER TABLE channel_crawl_state ADD COLUMN channel_id INTEGER DEFAULT 0")
+        except Exception:
+            pass
+        conn.commit()
+        CHCRAWL_TABLES_READY = True
+    finally:
+        conn.close()
+
+
 def _chcrawl_get_state(url: str) -> dict:
+    _chcrawl_ensure_tables()
     conn = sqlite3.connect("storage_index.db")
     row = conn.execute(
-        "SELECT status, last_msg_id, copied_count FROM channel_crawl_state WHERE url=?",
+        "SELECT status, last_msg_id, copied_count, COALESCE(channel_id, 0) "
+        "FROM channel_crawl_state WHERE url=?",
         (url,),
     ).fetchone()
     conn.close()
     if not row:
-        return {"status": "pending", "last_msg_id": 0, "copied_count": 0}
-    return {"status": row[0], "last_msg_id": int(row[1] or 0), "copied_count": int(row[2] or 0)}
+        return {"status": "pending", "last_msg_id": 0, "copied_count": 0, "channel_id": 0}
+    return {
+        "status": row[0],
+        "last_msg_id": int(row[1] or 0),
+        "copied_count": int(row[2] or 0),
+        "channel_id": int(row[3] or 0),
+    }
 
 
 def _chcrawl_save_state(
@@ -4221,16 +4254,76 @@ def _chcrawl_save_state(
     status: str,
     last_msg_id: int = 0,
     copied_count: int = 0,
+    channel_id: int = 0,
 ):
+    _chcrawl_ensure_tables()
     conn = sqlite3.connect("storage_index.db")
     conn.execute(
-        "INSERT OR REPLACE INTO channel_crawl_state "
-        "(url, source_kind, title, status, last_msg_id, copied_count, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (url, source_kind, title, status, int(last_msg_id or 0), int(copied_count or 0), time.time()),
+        "INSERT INTO channel_crawl_state "
+        "(url, source_kind, title, status, last_msg_id, copied_count, updated_at, channel_id) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(url) DO UPDATE SET "
+        "source_kind=excluded.source_kind, title=excluded.title, status=excluded.status, "
+        "last_msg_id=excluded.last_msg_id, copied_count=excluded.copied_count, "
+        "updated_at=excluded.updated_at, "
+        "channel_id=CASE WHEN excluded.channel_id != 0 THEN excluded.channel_id ELSE channel_crawl_state.channel_id END",
+        (url, source_kind, title, status, int(last_msg_id or 0), int(copied_count or 0), time.time(), int(channel_id or 0)),
     )
     conn.commit()
     conn.close()
+
+
+def _chcrawl_save_cached_cid(url: str, entity):
+    if not url or not entity:
+        return
+    eid = getattr(entity, "id", 0)
+    if not eid:
+        return
+    cid = (
+        int(f"-100{eid}")
+        if eid > 0 and (getattr(entity, "broadcast", False) or getattr(entity, "megagroup", False))
+        else int(eid)
+    )
+    _chcrawl_ensure_tables()
+    conn = sqlite3.connect("storage_index.db")
+    cur = conn.execute("UPDATE channel_crawl_state SET channel_id=? WHERE url=?", (cid, url))
+    if cur.rowcount == 0:
+        conn.execute(
+            "INSERT OR IGNORE INTO channel_crawl_state "
+            "(url, source_kind, title, status, last_msg_id, copied_count, updated_at, channel_id) "
+            "VALUES (?, 'series', '', 'pending', 0, 0, ?, ?)",
+            (url, time.time(), cid),
+        )
+    conn.commit()
+    conn.close()
+
+
+def _chcrawl_hourly_joins_info() -> tuple:
+    """Returns (joins_in_last_hour, seconds_until_next_slot) persisted across restarts."""
+    _chcrawl_ensure_tables()
+    now = time.time()
+    cutoff = now - 3600.0
+    conn = sqlite3.connect("storage_index.db")
+    conn.execute("DELETE FROM channel_crawl_join_log WHERE joined_at < ?", (cutoff,))
+    rows = conn.execute("SELECT joined_at FROM channel_crawl_join_log ORDER BY joined_at ASC").fetchall()
+    conn.commit()
+    conn.close()
+    cnt = len(rows)
+    wait_s = max(60, int((rows[0][0] + 3600.0) - now) + 5) if cnt >= CHCRAWL_MAX_PRIVATE_JOINS_PER_HOUR else 0
+    return cnt, wait_s
+
+
+def _chcrawl_record_private_join():
+    global CHCRAWL_LAST_PRIVATE_JOIN_TS
+    _chcrawl_ensure_tables()
+    now = time.time()
+    CHCRAWL_LAST_PRIVATE_JOIN_TS = now
+    _chcrawl_inc_daily_joins()
+    conn = sqlite3.connect("storage_index.db")
+    conn.execute("INSERT INTO channel_crawl_join_log (joined_at) VALUES (?)", (now,))
+    conn.commit()
+    conn.close()
+
 
 
 def _chcrawl_btn_url(btn) -> str:
@@ -4307,7 +4400,10 @@ def _chcrawl_title_matches(entry_title: str, filt: str) -> bool:
         return True
     if len(filt) <= 3:
         return filt in nt.split()
-    return filt in nt or nt in filt
+    if filt in nt:
+        return True
+    return len(nt) >= 4 and re.search(rf"\b{re.escape(nt)}\b", filt) is not None
+
 
 
 def _chcrawl_extract_buttons(msg) -> list:
@@ -4523,18 +4619,12 @@ async def _chcrawl_collect_catalog(source_kind: str = "all", title_filter: str =
 
 
 CHCRAWL_ENTITY_CACHE = {}
-CHCRAWL_HOURLY_JOINS = deque()
-
-
-def _chcrawl_hourly_joins_count() -> int:
-    cutoff = time.time() - 3600.0
-    while CHCRAWL_HOURLY_JOINS and CHCRAWL_HOURLY_JOINS[0] < cutoff:
-        CHCRAWL_HOURLY_JOINS.popleft()
-    return len(CHCRAWL_HOURLY_JOINS)
 
 
 async def _chcrawl_open_channel_safe(url_or_parsed):
-    """Public channels -> read/forward WITHOUT joining. Private invite -> join only if required."""
+    """Cache-first channel opener with adaptive 1-4 min join pacing and FloodWait/PeerFlood breaker."""
+    global GLOBAL_FLOOD_UNTIL, CHCRAWL_ADAPTIVE_MULTIPLIER
+    from telethon.errors import PeerFloodError
     from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
     from telethon.tl.types import ChatInviteAlready, ChatInvitePeek
 
@@ -4542,18 +4632,52 @@ async def _chcrawl_open_channel_safe(url_or_parsed):
     if not p:
         return None, False, "BAD_URL"
 
-    cache_key = p["url"].lower()
+    now = time.time()
+    if GLOBAL_FLOOD_UNTIL > now:
+        rem = int(GLOBAL_FLOOD_UNTIL - now)
+        if rem <= 120:
+            await asyncio.sleep(rem + 2)
+        else:
+            return None, False, f"REAL_FLOOD:{rem}"
+
+    url_norm = p["url"]
+    cache_key = url_norm.lower()
     if cache_key in CHCRAWL_ENTITY_CACHE:
         return CHCRAWL_ENTITY_CACHE[cache_key], False, ""
 
-    if p["kind"] == "public":
+    # 1. Persistent SQLite channel_id cache -> zero invite API calls across restarts
+    st = _chcrawl_get_state(url_norm)
+    if st["channel_id"]:
         try:
-            await asyncio.sleep(random.uniform(2.5, 4.5))
-            ent = await client.get_entity(p["username"])
+            ent = await client.get_entity(st["channel_id"])
             CHCRAWL_ENTITY_CACHE[cache_key] = ent
             return ent, False, ""
+        except Exception:
+            pass
+
+    # 2. Public channels (read without joining)
+    if p["kind"] == "public":
+        try:
+            await asyncio.sleep(random.uniform(1.5, 3.0))
+            ent = await client.get_entity(p["username"])
+            CHCRAWL_ENTITY_CACHE[cache_key] = ent
+            _chcrawl_save_cached_cid(url_norm, ent)
+            return ent, False, ""
+        except PeerFloodError:
+            return None, False, "PEER_FLOOD"
         except FloodWaitError as fw:
-            return None, False, f"FLOOD_LONG:{fw.seconds}"
+            GLOBAL_FLOOD_UNTIL = time.time() + fw.seconds + 5
+            CHCRAWL_ADAPTIVE_MULTIPLIER = min(2.5, CHCRAWL_ADAPTIVE_MULTIPLIER * 1.5)
+            if fw.seconds <= 120:
+                await asyncio.sleep(fw.seconds + 3)
+                try:
+                    ent = await client.get_entity(p["username"])
+                    CHCRAWL_ENTITY_CACHE[cache_key] = ent
+                    _chcrawl_save_cached_cid(url_norm, ent)
+                    return ent, False, ""
+                except Exception as e:
+                    return None, False, f"PUBLIC_ERR:{e}"
+            return None, False, f"REAL_FLOOD:{fw.seconds}"
         except Exception as e:
             return None, False, f"PUBLIC_ERR:{e}"
 
@@ -4563,47 +4687,88 @@ async def _chcrawl_open_channel_safe(url_or_parsed):
             CHCRAWL_ENTITY_CACHE[cache_key] = ent
             return ent, False, ""
         except FloodWaitError as fw:
-            return None, False, f"FLOOD_LONG:{fw.seconds}"
+            GLOBAL_FLOOD_UNTIL = time.time() + fw.seconds + 5
+            return None, False, f"REAL_FLOOD:{fw.seconds}"
         except Exception as e:
             return None, False, f"PRIV_ID_ERR:{e}"
 
+    # 3. Private invite links
     if p["kind"] in ("invite", "private_invite"):
         inv_hash = p["hash"]
+        chk_title = ""
         try:
-            await asyncio.sleep(random.uniform(3.0, 6.0))
+            await asyncio.sleep(random.uniform(2.0, 4.0))
             chk = await client(CheckChatInviteRequest(inv_hash))
-            if isinstance(chk, ChatInviteAlready):
+            chk_title = getattr(chk, "title", "") or ""
+            if isinstance(chk, (ChatInviteAlready, ChatInvitePeek)):
                 CHCRAWL_ENTITY_CACHE[cache_key] = chk.chat
-                return chk.chat, False, ""
-            if isinstance(chk, ChatInvitePeek):
-                CHCRAWL_ENTITY_CACHE[cache_key] = chk.chat
+                _chcrawl_save_cached_cid(url_norm, chk.chat)
                 return chk.chat, False, ""
             if getattr(chk, "request_needed", False):
                 return None, False, "JOIN_APPROVAL_REQUIRED"
+        except PeerFloodError:
+            return None, False, "PEER_FLOOD"
         except FloodWaitError as fw:
-            return None, False, f"FLOOD_LONG:{fw.seconds}"
+            GLOBAL_FLOOD_UNTIL = time.time() + fw.seconds + 5
+            CHCRAWL_ADAPTIVE_MULTIPLIER = min(2.5, CHCRAWL_ADAPTIVE_MULTIPLIER * 1.5)
+            if fw.seconds <= 120:
+                await asyncio.sleep(fw.seconds + 3)
+            else:
+                return None, False, f"REAL_FLOOD:{fw.seconds}"
         except Exception as e:
             if "INVITE_HASH_EXPIRED" in str(e).upper():
                 return None, False, "INVITE_EXPIRED"
 
         if _chcrawl_get_daily_joins() >= CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY:
             return None, False, "DAILY_JOIN_LIMIT"
-        if _chcrawl_hourly_joins_count() >= CHCRAWL_MAX_PRIVATE_JOINS_PER_HOUR:
-            return None, False, "FLOOD_LONG:900"
+
+        hr_cnt, hr_wait = _chcrawl_hourly_joins_info()
+        if hr_cnt >= CHCRAWL_MAX_PRIVATE_JOINS_PER_HOUR:
+            return None, False, f"HOURLY_COOLDOWN:{hr_wait}"
+
+        # Adaptive 1.25-3.5 min spacing BEFORE the next private join
+        if CHCRAWL_LAST_PRIVATE_JOIN_TS > 0:
+            base_wait = random.uniform(75.0, 210.0) * CHCRAWL_ADAPTIVE_MULTIPLIER
+            elapsed = time.time() - CHCRAWL_LAST_PRIVATE_JOIN_TS
+            if elapsed < base_wait:
+                await asyncio.sleep(base_wait - elapsed)
 
         try:
             upd = await client(ImportChatInviteRequest(inv_hash))
-            _chcrawl_inc_daily_joins()
-            CHCRAWL_HOURLY_JOINS.append(time.time())
+            _chcrawl_record_private_join()
+
             chats = getattr(upd, "chats", None) or []
             ent = chats[0] if chats else None
-            await asyncio.sleep(random.uniform(*CHCRAWL_JOIN_DELAY_RANGE))
+
+            # Fix for NO_CHAT_RETURNED when Telegram replies with UpdatesTooLong
+            if not ent:
+                await asyncio.sleep(2.0)
+                try:
+                    chk2 = await client(CheckChatInviteRequest(inv_hash))
+                    ent = getattr(chk2, "chat", None)
+                except Exception:
+                    pass
+            if not ent and chk_title:
+                try:
+                    dlgs = await client.get_dialogs(limit=15)
+                    for d in dlgs:
+                        if d.is_channel and (d.name or "").strip().lower() == chk_title.strip().lower():
+                            ent = d.entity
+                            break
+                except Exception:
+                    pass
+
             if ent:
                 CHCRAWL_ENTITY_CACHE[cache_key] = ent
+                _chcrawl_save_cached_cid(url_norm, ent)
                 return ent, True, ""
             return None, True, "NO_CHAT_RETURNED"
+        except PeerFloodError:
+            return None, False, "PEER_FLOOD"
         except FloodWaitError as fw:
-            return None, False, f"FLOOD_LONG:{fw.seconds}"
+            GLOBAL_FLOOD_UNTIL = time.time() + fw.seconds + 5
+            CHCRAWL_ADAPTIVE_MULTIPLIER = min(2.5, CHCRAWL_ADAPTIVE_MULTIPLIER * 1.5)
+            return None, False, f"REAL_FLOOD:{fw.seconds}"
         except Exception as e:
             msg_e = str(e).upper()
             if "INVITE_HASH_EXPIRED" in msg_e:
@@ -4613,12 +4778,14 @@ async def _chcrawl_open_channel_safe(url_or_parsed):
                     chk = await client(CheckChatInviteRequest(inv_hash))
                     if getattr(chk, "chat", None):
                         CHCRAWL_ENTITY_CACHE[cache_key] = chk.chat
+                        _chcrawl_save_cached_cid(url_norm, chk.chat)
                         return chk.chat, False, ""
                 except Exception:
                     pass
             return None, False, f"JOIN_ERR:{e}"
 
     return None, False, "UNSUPPORTED_URL"
+
 
 
 
@@ -5086,7 +5253,7 @@ async def _chcrawl_ingest_single_media(
     else:
         ep_tag = extract_season_ep_tag(comb, cur_season)
         if ep_tag == "MOVIE":
-            m_dot = re.search(r"\bS0*(\d{1,2})[\s._-]*E0*(\d{1,4})\b", comb, re.I)
+            m_dot = re.search(r"\bS0*(\d{1,2})[\s._-]*E0*(\d{1,4})(?=\D|$)", comb, re.I)
             if m_dot:
                 ep_tag = f"S{int(m_dot.group(1)):02d}E{int(m_dot.group(2)):02d}"
             else:
@@ -5409,7 +5576,7 @@ async def _chcrawl_crawl_single_show(
             comb = f"{rfn}\n{raw_txt}"
             ep_tag = extract_season_ep_tag(comb, cur_season)
             if ep_tag == "MOVIE":
-                m_dot = re.search(r"\bS0*(\d{1,2})[\s._-]*E0*(\d{1,4})\b", comb, re.I)
+                m_dot = re.search(r"\bS0*(\d{1,2})[\s._-]*E0*(\d{1,4})(?=\D|$)", comb, re.I)
                 if m_dot:
                     ep_tag = f"S{int(m_dot.group(1)):02d}E{int(m_dot.group(2)):02d}"
                 else:
@@ -5467,8 +5634,14 @@ async def _chcrawl_crawl_single_show(
                 else:
                     stop_reason = f"FLOOD_LONG:{fw.seconds}"
                     break
-            except Exception as e:
+           except Exception as e:
                 print(f"⚠️ chcrawl copy error ({pub_title} msg {m.id}): {redact_secrets(e)}")
+                if copied_now == 0 and skipped_now == 0:
+                    await client.send_message(
+                        "me",
+                        f"⚠️ <b>Copy error in {pub_title} (msg {m.id}):</b> <code>{redact_secrets(e)[:200]}</code>",
+                        parse_mode="HTML",
+                    )
                 last_msg_id = max(last_msg_id, m.id)
                 continue
 
@@ -5612,6 +5785,11 @@ async def run_channel_crawler(
             )
             return
 
+        # Crawl public & already-cached channels first (zero private joins needed)
+        items.sort(key=lambda e: (
+            0 if (e["parsed"]["kind"] == "public" or _chcrawl_get_state(e["url"])["channel_id"]) else 1
+        ))
+
         scope_bits = []
         if target_seasons:
             scope_bits.append("Seasons: " + ", ".join(f"S{int(s):02d}" for s in target_seasons))
@@ -5650,12 +5828,20 @@ async def run_channel_crawler(
                 shows_skipped += 1
                 continue
             shows_opened += 1
+            if st == "PEER_FLOOD":
+                stop_note = "🚨 <b>Telegram PeerFloodError detected!</b> Crawler halted immediately to protect your account. Rest 24h."
+                break
             if st == "DAILY_JOIN_LIMIT":
                 stop_note = f"🛡️ Reached safe daily cap (<code>{CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY}</code> private joins/day). Resume tomorrow."
                 break
-            if st.startswith("FLOOD_LONG:"):
+            if st.startswith("HOURLY_COOLDOWN:"):
+                secs = int(st.split(":", 1)[1])
+                mins = max(1, round(secs / 60))
+                stop_note = f"🛡️ Private-join hourly safety cap (<code>{CHCRAWL_MAX_PRIVATE_JOINS_PER_HOUR}/hr</code>). Next private join slot opens in ~<code>{mins} min</code> (progress saved)."
+                break
+            if st.startswith(("REAL_FLOOD:", "FLOOD_LONG:")):
                 secs = st.split(":", 1)[1]
-                stop_note = f"⏳ Telegram FloodWait (<code>{secs}s</code>). Paused safely with progress saved."
+                stop_note = f"⏳ Real Telegram FloodWait (<code>{secs}s</code>). Global breaker active; paused safely with progress saved."
                 break
             if st == "STOPPED":
                 stop_note = "🛑 Paused by <code>.stop</code>."
@@ -5668,6 +5854,12 @@ async def run_channel_crawler(
                         f"✅ <b>Crawled:</b> <code>{res['title']}</code> — <code>+{res['copied']}</code> copied, <code>{res['skipped']}</code> skipped",
                         parse_mode="HTML",
                     )
+            else:
+                await client.send_message(
+                    "me",
+                    f"⚠️ <b>Skipped <code>{entry['title']}</code>:</b> <code>{st}</code>",
+                    parse_mode="HTML",
+                )
             if not title_filter and shows_opened >= CHCRAWL_MAX_SHOWS_PER_RUN:
                 stop_note = f"🛡️ Safe batch limit reached (<code>{CHCRAWL_MAX_SHOWS_PER_RUN}</code> shows this run). Wait 30–60 min and run again to continue."
                 break
@@ -5689,6 +5881,7 @@ async def run_channel_crawler(
     finally:
         CHCRAWL_RUNNING = False
         LIVE_STATUS["chcrawl"] = "Idle"
+
 
 
 def _parse_advanced_target_args(raw_arg: str) -> dict:
