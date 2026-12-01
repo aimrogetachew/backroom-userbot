@@ -5634,7 +5634,7 @@ async def _chcrawl_crawl_single_show(
                 else:
                     stop_reason = f"FLOOD_LONG:{fw.seconds}"
                     break
-           except Exception as e:
+            except Exception as e:
                 print(f"⚠️ chcrawl copy error ({pub_title} msg {m.id}): {redact_secrets(e)}")
                 if copied_now == 0 and skipped_now == 0:
                     await client.send_message(
