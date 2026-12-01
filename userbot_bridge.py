@@ -5802,20 +5802,37 @@ async def run_channel_crawler(
 
         filt_key = normalize_title_key(title_filter) if title_filter else ""
         if filt_key and filt_key != "unknown":
-            # If exact title match(es) exist (e.g. "Dark"), crawl ONLY those instead of "Darknet", etc.
             exact_hits = [e for e in items if normalize_title_key(e["title"]) == filt_key]
             if exact_hits:
                 items = exact_hits
-            # Prefer already-cached/joined direct-file channels first, then private, then public bot-link channels
-            items.sort(key=lambda e: (
-                0 if _chcrawl_get_state(e["url"])["channel_id"] else (1 if e["parsed"]["kind"] != "public" else 2),
-                len(e["title"]),
-            ))
-        else:
-            # Bulk ".webget all": crawl public & already-cached channels first (zero private joins needed)
-            items.sort(key=lambda e: (
-                0 if (e["parsed"]["kind"] == "public" or _chcrawl_get_state(e["url"])["channel_id"]) else 1
-            ))
+
+        # Pass over links that require a NEW private join; keep open public & already-joined channels
+        skipped_private = 0
+        open_items = []
+        for e in items:
+            is_public = e["parsed"]["kind"] == "public"
+            is_already_joined = bool(_chcrawl_get_state(e["url"])["channel_id"])
+            if is_public or is_already_joined:
+                open_items.append(e)
+            else:
+                skipped_private += 1
+        items = open_items
+
+        if not items:
+            await client.send_message(
+                "me",
+                f"⏭️ <b>Skipped <code>{skipped_private}</code> private-join link(s)</b>"
+                + (f" for <code>{title_filter}</code>" if title_filter else "")
+                + " — no open public channel found.",
+                parse_mode="HTML",
+            )
+            return
+
+        # Crawl already-joined direct-file channels first (0 joins), then open public channels
+        items.sort(key=lambda e: (
+            0 if _chcrawl_get_state(e["url"])["channel_id"] else 1,
+            len(e["title"]),
+        ))
 
         scope_bits = []
         if target_seasons:
