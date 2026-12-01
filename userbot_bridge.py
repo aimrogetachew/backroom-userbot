@@ -242,21 +242,47 @@ def clean_for_movie_lookup(raw_name: str) -> str:
 def normalize_title_key(title: str) -> str:
     s = AMHARIC_JUNK_RE.sub(" ", strip_emojis_and_diacritics(strip_uploader_and_junk(title)))
     s = re.sub(r"\(\s*unknown\s*\)", " ", s, flags=re.I)
+    s = re.sub(r"^\s*0*\d{1,4}\.\s+", "", s).strip()
     s = re.sub(r"['’`]", "", s)
     s = re.sub(r"\s*&\s*", " and ", s)
-    s = re.sub(r"[._\-·•|:]+", " ", s).strip()
+    s = re.sub(r"[\[\]\(\)\{\}._\-·•|:]+", " ", s).strip()
     s = re.sub(r"^[^\w\u1200-\u137F]+", "", s).strip()
     s = re.sub(r"^(?:S\d{1,2}E\d{1,3}|E\d{1,3})\s+", "", s, flags=re.I).strip()
     s = re.sub(r"\b\d{1,2}\s*Seasons?\b.*$", "", s, flags=re.I).strip()
-    cut_m = re.search(r"^(.{2,}?)\s+\b(?:19[5-9]\d|20[0-3]\d|S\d{1,2}E\d{1,3}|S\d{1,2}M\d{1,2}|M0*\d+|S\d{1,2}|Season\s*\d+|E\d{1,3}|EP\.?\s*\d+|144p|240p|360p|480p|540p|576p|720p|1080p|1440p|2160p|4K|8K|BluRay|WEB-?DL|WEBRip|HDRip|DVDRip|CAMRip|HDTS|Series)\b", s, flags=re.I)
-    if cut_m and not re.fullmatch(r"\d{4}", cut_m.group(1).strip()): s = cut_m.group(1)
-    s = re.sub(r"^(.{2,}?)\s+0\d{1,2}\b.*$", r"\1", s).strip()
+    cut_m = re.search(
+        r"^(.{2,}?)\s+\b(?:19[5-9]\d|20[0-3]\d|S\d{1,2}E\d{1,4}|S\d{1,2}M\d{1,2}|M0*\d+|S\d{1,2}|"
+        r"Season\s*\d+|E\d{1,4}|EP\.?\s*\d+|144p|240p|360p|480p|540p|576p|720p|1080p|1440p|2160p|4K|8K|"
+        r"Dual|Multi|Sub(?:bed)?|Dub(?:bed)?|ESub|MSub|x264|x265|HEVC|H\.?26[45]|10bit|AV1|"
+        r"BluRay|WEB-?DL|WEBRip|HDRip|DVDRip|CAMRip|HDTS|Series)\b",
+        s,
+        flags=re.I,
+    )
+    if cut_m and not re.fullmatch(r"\d{4}", cut_m.group(1).strip()):
+        s = cut_m.group(1)
+    s = re.sub(r"^(.{2,}?)\s+0\d{1,3}\b.*$", r"\1", s).strip()
     out_s = re.sub(r"[^a-zA-Z0-9\u1200-\u137F]+", " ", JUNK_TOKENS_RE.sub("", s)).strip().lower()
     for rom, num in ROMAN_MAP.items():
-        if out_s.endswith(rom) or f"{rom} " in out_s: out_s = out_s.replace(rom, num)
+        if out_s.endswith(rom) or f"{rom} " in out_s:
+            out_s = out_s.replace(rom, num)
     out_s = re.sub(r"\s+\b(?:108|72|48|36)\b$", "", out_s).strip()
-    if out_s in FRANCHISE_ALIASES: out_s = FRANCHISE_ALIASES[out_s].lower()
+    if out_s in FRANCHISE_ALIASES:
+        out_s = FRANCHISE_ALIASES[out_s].lower()
     return "unknown" if (not out_s or re.fullmatch(r"\d{1,2}", out_s)) else out_s
+
+
+def _strip_ep_from_title(clean_t: str, ep_tag: str) -> str:
+    """Removes a trailing episode number when it matches ep_tag (e.g. 'black clover 165' + 'S01E165' -> 'black clover')."""
+    if not clean_t or clean_t == "unknown" or not ep_tag or ep_tag == "MOVIE":
+        return clean_t
+    m = re.match(r"^S\d{2}E0*(\d{1,4})$", (ep_tag or "").upper().strip())
+    if not m:
+        return clean_t
+    ep_num = int(m.group(1))
+    s = re.sub(rf"\s+0*{ep_num}$", "", clean_t).strip()
+    if s and len(s) >= 2 and not s.isdigit():
+        return s
+    return clean_t
+
 
 def _translit_key(s: str) -> str:
     t = re.sub(r"^the\s+", "", normalize_title_key(s)).replace("ph", "f").replace("ck", "k").replace("q", "k").replace("ae", "e").replace("ou", "u")
@@ -1442,6 +1468,7 @@ def _extract_mirror_row(channel_id: int, m):
     rfn = extract_real_filename(fn, cap)
     ct = normalize_title_key(rfn)
     ep = extract_season_ep_tag(comb, "S01")
+    ct = _strip_ep_from_title(ct, ep)
     rt = extract_resolution_tag(comb, "") or "STD"
     at = extract_audio_tier(comb)
     b_key, _, _ = canonical_quality_bucket(extract_movie_variant_key(comb, rt, at), rt)
@@ -3356,6 +3383,43 @@ async def refill_series_advanced(
     finally:
         REFILL_RUNNING = False
         LIVE_STATUS["refill"] = "Idle"
+
+def _repair_stored_series_titles_in_db() -> int:
+    """Re-normalizes existing episode titles in media_mirror & indexed_files_v4 so split episodes collapse into 1 series."""
+    conn = sqlite3.connect("storage_index.db")
+    fixed = 0
+    try:
+        for rid, old_ct, ep, raw_fn in conn.execute(
+            "SELECT id, clean_title, ep_tag, raw_filename FROM media_mirror WHERE ep_tag LIKE 'S%E%'"
+        ).fetchall():
+            new_ct = _strip_ep_from_title(normalize_title_key(raw_fn or old_ct), ep)
+            if not new_ct or new_ct == "unknown":
+                new_ct = _strip_ep_from_title(normalize_title_key(old_ct or ""), ep)
+            if new_ct and new_ct != "unknown" and new_ct != old_ct:
+                conn.execute("UPDATE media_mirror SET clean_title=? WHERE id=?", (new_ct, rid))
+                fixed += 1
+
+        for rid, old_ct, old_slug, ep, fn in conn.execute(
+            "SELECT id, clean_title, slug_key, ep_tag, file_name FROM indexed_files_v4 WHERE ep_tag LIKE 'S%E%'"
+        ).fetchall():
+            new_ct = _strip_ep_from_title(normalize_title_key(fn or old_ct), ep)
+            if not new_ct or new_ct == "unknown":
+                new_ct = _strip_ep_from_title(normalize_title_key(old_ct or ""), ep)
+            if new_ct and new_ct != "unknown":
+                new_slug = make_slug_key(new_ct)
+                if new_ct != old_ct or new_slug != old_slug:
+                    try:
+                        conn.execute(
+                            "UPDATE indexed_files_v4 SET clean_title=?, slug_key=? WHERE id=?",
+                            (new_ct, new_slug, rid),
+                        )
+                        fixed += 1
+                    except sqlite3.IntegrityError:
+                        conn.execute("DELETE FROM indexed_files_v4 WHERE id=?", (rid,))
+        conn.commit()
+    finally:
+        conn.close()
+    return fixed
 
 
 async def rebuild_series_index_channel(refill_missing: bool = True, force_recreate_all: bool = False) -> dict:
@@ -9200,22 +9264,20 @@ async def on_outgoing_trigger(event):
         if low.startswith(".addbot "):
             await event.reply(add_search_bot_to_pool(text.split(maxsplit=1)[1].strip()), parse_mode="HTML"); return
 
-        if low.startswith((".rebuildindex", ".fixindex", ".refillindex", ".repopulateindex")):
+        if low.startswith((".rebuildindex", ".refillindex")):
             if REBUILD_RUNNING:
-                await event.reply("⏳ Series Index repopulation is already running in the background.", parse_mode="HTML"); return
-            refill = low.startswith((".refillindex", ".repopulateindex"))
-            force_all = "full" in low.split()
-            await event.reply(f"📺 <b>Repopulating Series Index (Series-Only)</b> (refill_missing=<code>{refill}</code>, force_all=<code>{force_all}</code>)...", parse_mode="HTML")
+                await event.reply("⏳ Series Index rebuild is already running. Send <code>.stop</code> to cancel.", parse_mode="HTML")
+                return
+            refill = not ("cards" in low.split() or "norefill" in low.split())
+            force_all = "full" in low.split() or "fresh" in low.split()
+            await event.reply("📺 <b>Repopulating Series Index Cards (16:9 Landscape)...</b>", parse_mode="HTML")
             async def _run_ri():
-                global REBUILD_RUNNING
-                REBUILD_RUNNING = True
-                try:
-                    r = await rebuild_series_index_channel(refill_missing=refill, force_recreate_all=force_all)
-                    await client.send_message("me", r["summary"], parse_mode="HTML")
-                finally:
-                    REBUILD_RUNNING = False
-            asyncio.create_task(_run_ri())
+                r = await rebuild_series_index_channel(refill_missing=refill, force_recreate_all=force_all)
+                await client.send_message("me", r["summary"], parse_mode="HTML")
+            _register_bg_task("rebuild", _run_ri())
             return
+
+
 
         if low in (".chstop", ".chcrawl stop"):
             global CHCRAWL_STOP
