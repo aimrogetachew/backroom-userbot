@@ -4647,33 +4647,45 @@ def _chcrawl_parse_bot_deeplink(raw_url: str):
 def _chcrawl_extract_bot_buttons(msg) -> list:
     out, seen = [], set()
     skip_words = ("movies", "anime", "dramas", "website", "backup", "request", "faq", "channel", "join")
-    rm = getattr(msg, "reply_markup", None)
-    rows = getattr(rm, "rows", None) or []
+    se_link_re = re.compile(
+        r"\b(?:season\s*0*\d{1,2}|s\s*0*\d{1,2}(?:\s*e\s*0*\d{1,4})?|ep(?:isode)?\.?\s*0*\d{1,4}|e\s*0*\d{1,4})\b",
+        re.I,
+    )
 
-    for row in rows:
+    def _add_bot_link(txt: str, url: str, require_se: bool = False):
+        txt = (txt or "").strip()
+        if not txt or not url:
+            return
+        low = txt.lower()
+        if any(w in low for w in AD_PROMO_WORDS) or low in skip_words:
+            return
+        if require_se and not se_link_re.search(txt):
+            return
+        dl = _chcrawl_parse_bot_deeplink(url)
+        if not dl:
+            return
+        key = f"{dl['bot'].lower()}:{dl['payload']}"
+        if key in seen:
+            return
+        seen.add(key)
+        sm = re.search(r"\b(?:season|s)\s*0*(\d{1,2})\b", txt, re.I)
+        out.append({
+            "text": txt,
+            "bot": dl["bot"],
+            "payload": dl["payload"],
+            "season_num": int(sm.group(1)) if sm else None,
+        })
+
+    rm = getattr(msg, "reply_markup", None)
+    for row in (getattr(rm, "rows", None) or []):
         for btn in getattr(row, "buttons", []):
-            txt = (getattr(btn, "text", "") or "").strip()
-            url = _chcrawl_btn_url(btn)
-            if not txt or not url:
-                continue
-            low = txt.lower()
-            if any(w in low for w in AD_PROMO_WORDS) or low in skip_words:
-                continue
-            dl = _chcrawl_parse_bot_deeplink(url)
-            if not dl:
-                continue
-            key = f"{dl['bot'].lower()}:{dl['payload']}"
-            if key in seen:
-                continue
-            seen.add(key)
-            sm = re.search(r"\b(?:season|s)\s*0*(\d{1,2})\b", txt, re.I)
-            out.append({
-                "text": txt,
-                "bot": dl["bot"],
-                "payload": dl["payload"],
-                "season_num": int(sm.group(1)) if sm else None,
-            })
+            _add_bot_link(getattr(btn, "text", "") or "", _chcrawl_btn_url(btn), require_se=False)
+
+    for lk in extract_message_hyperlinks(msg):
+        _add_bot_link(lk.get("label", ""), lk.get("url", ""), require_se=True)
+
     return out
+
 
 
 async def _chcrawl_visit_ad_url(ad_url: str, wait_sec: float = 7.5, use_playwright: bool = True) -> dict:
@@ -5031,7 +5043,7 @@ async def _chcrawl_crawl_single_show(
             if CHCRAWL_STOP or REFILL_STOP:
                 stop_reason = "STOPPED"
                 break
-            if getattr(m, "reply_markup", None):
+            if getattr(m, "reply_markup", None) or getattr(m, "entities", None):
                 bot_buttons.extend(_chcrawl_extract_bot_buttons(m))
             raw_txt = (m.text or "").strip()
             if not (m.video or m.document):
