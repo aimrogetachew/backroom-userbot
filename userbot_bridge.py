@@ -3054,14 +3054,16 @@ async def refill_series_advanced(
 
 async def rebuild_series_index_channel(refill_missing: bool = True, force_recreate_all: bool = False) -> dict:
     """
-    Full Series Index Rebuild (16:9 Landscape) + Zero-Empty Cleanup + 3-Tier Auto-Refill.
+    Full Series Index Rebuild (16:9 Landscape) with live progress updates + background 3-Tier Auto-Refill.
     """
     global REBUILD_RUNNING
     if REBUILD_RUNNING:
         return {"cards": 0, "summary": "⏳ Index rebuild is already running."}
     REBUILD_RUNNING = True
     try:
+        await client.send_message("me", "📡 <b>Rebuild Phase 1/3:</b> Scanning storage channels...", parse_mode="HTML")
         await scan_all_channels_detailed("all", force_full=False, silent=True)
+
         ch_map = load_all_channels_from_db()
         index_ch = SERIES_INDEX_CHANNEL or ch_map.get("series_index", 0) or await get_or_create_genre_channel("series_index")
         reg_channels = get_all_registered_storage_channels(include_disabled=False)
@@ -3095,6 +3097,12 @@ async def rebuild_series_index_channel(refill_missing: bool = True, force_recrea
             if ct and ct != "unknown" and re.match(r"^S\d{2}E\d{2,4}$", (ep or "").upper()):
                 raw_smap.setdefault(ct, set()).add(ep.upper())
 
+        await client.send_message(
+            "me",
+            f"🖼️ <b>Rebuild Phase 2/3:</b> Verifying &amp; building 16:9 landscape cards for <code>{len(raw_smap)}</code> candidate title(s)...",
+            parse_mode="HTML"
+        )
+
         verified_series, movies_skipped = {}, 0
         for ct, eps in sorted(raw_smap.items()):
             is_series, meta = await is_verified_series_for_index(ct, eps)
@@ -3116,7 +3124,7 @@ async def rebuild_series_index_channel(refill_missing: bool = True, force_recrea
         created, updated, movie_cards_cleaned, movies_linked, verified_slugs = 0, 0, 0, 0, set()
         created_names = []
 
-        for canon_slug, ent in sorted(verified_series.items()):
+        for idx, (canon_slug, ent) in enumerate(sorted(verified_series.items()), 1):
             _unify_series_slug_in_db(ent["clean_t"], canon_slug, alias_titles=list(ent["aliases"]))
             lm = _find_linked_movies_for_series(ent["clean_t"])
             movies_linked += len(lm)
@@ -3134,7 +3142,13 @@ async def rebuild_series_index_channel(refill_missing: bool = True, force_recrea
                 created_names.append(ent["meta"]["public_title"])
             elif st == "updated":
                 updated += 1
-            await asyncio.sleep(0.65)
+            if idx % 10 == 0 and idx < len(verified_series):
+                await client.send_message(
+                    "me",
+                    f"🖼️ <b>Cards Progress:</b> <code>{idx}/{len(verified_series)}</code> processed...",
+                    parse_mode="HTML"
+                )
+            await asyncio.sleep(0.55)
 
         stale_mids, stale_slugs = [], []
         for ex_slug, ex_info in existing_cards.items():
@@ -3154,15 +3168,23 @@ async def rebuild_series_index_channel(refill_missing: bool = True, force_recrea
             conn.commit()
             conn.close()
 
-        refill_res = None
         if refill_missing:
-            refill_res = await refill_series_advanced(
-                target_title=None, target_season=None, scan_first=False,
-                use_channel_resources=True, use_bot_resources=True
-            )
+            async def _bg_refill_after_rebuild():
+                await client.send_message(
+                    "me",
+                    "🔁 <b>Rebuild Phase 3/3:</b> Background 3-Tier Refill started (Storage → Channels → Resource Bots)...",
+                    parse_mode="HTML"
+                )
+                refill_res = await refill_series_advanced(
+                    target_title=None, target_season=None, scan_first=False,
+                    use_channel_resources=True, use_bot_resources=True
+                )
+                await client.send_message("me", refill_res["summary"], parse_mode="HTML")
+
+            asyncio.create_task(_bg_refill_after_rebuild())
 
         lines = [
-            "📺 <b>Series Index Rebuild (16:9 Landscape) + Refill Report</b>",
+            "📺 <b>Series Index Rebuild (16:9 Landscape) Complete</b>",
             f"• <b>Channels Scanned:</b> <code>{len(reg_channels)}</code> | <b>Verified Real Series:</b> <code>{len(verified_slugs)}</code>",
             f"• <b>New Landscape Cards:</b> <code>{created}</code> | <b>Updated to Landscape:</b> <code>{updated}</code>",
             f"• <b>Movies Excluded:</b> <code>{movies_skipped}</code> | <b>Empty/Stale Cards Cleaned:</b> <code>{movie_cards_cleaned}</code>",
@@ -3173,21 +3195,16 @@ async def rebuild_series_index_channel(refill_missing: bool = True, force_recrea
                 f"• <b>Added:</b> {', '.join(f'<code>{x}</code>' for x in created_names[:10])}"
                 + (f" (+{len(created_names) - 10} more)" if len(created_names) > 10 else "")
             )
-        if refill_res and refill_res.get("ok"):
-            lines.append(
-                f"• <b>3-Tier Refill:</b> Consolidated <code>+{refill_res.get('forwarded', 0)}</code> | "
-                f"Channels Filled: <code>+{refill_res.get('channel_filled', 0)}</code> | "
-                f"Bots Queued: <code>{len(refill_res.get('queued') or [])}</code> gap(s)"
-            )
+        if refill_missing:
+            lines.append("• <b>Phase 3/3 Refill:</b> Running in background (will report when finished).")
         return {
             "cards": created + updated, "created": created, "updated": updated,
             "channels_scanned": len(reg_channels), "movies_linked": movies_linked,
-            "channel_filled": (refill_res.get("channel_filled", 0) if refill_res else 0),
-            "refill_queued": (refill_res.get("queued") if refill_res else []),
             "summary": "\n".join(lines)
         }
     finally:
         REBUILD_RUNNING = False
+
 
 
 # ============================================================================
