@@ -165,10 +165,11 @@ CHECKLATEST_RUNNING = False
 IN_FLIGHT_UPLOADS = set()
 CHCRAWL_RUNNING, CHCRAWL_STOP = False, False
 CHCRAWL_SOURCES = {
-    "series": ["TVSeries_Home"],
+    "tvhome_index": ["TV Series index 📺"],
+    "tvhome": ["TV Series Home"],
+    "web_index": ["TV/WEB SERIES INDEX"],
+    "web": ["Tv Series Index", "Hislordship TV Series"],
     "anime": ["All_Anime_Home"],
-    "index": ["TV_Series_Index"],
-    "hislordship": ["Hislordship TV Series"],
 }
 CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY = 40
 CHCRAWL_JOIN_DELAY_RANGE = (25, 45)
@@ -2789,6 +2790,8 @@ async def _bot_api_post_retry429(session: aiohttp.ClientSession, tok: str, metho
 
 
 SERIES_CARD_LOCKS = {}
+SERIES_CARD_CACHE = {}  # slug -> {"mid": int, "sig": str}
+
 
 async def update_series_index_card(
     meta: dict,
@@ -2813,6 +2816,25 @@ async def update_series_index_card(
         )
 
 
+def _save_series_card_row(slug: str, clean_t: str, pub: str, index_ch: int, mid: int, s_list: list, sig: str):
+    SERIES_CARD_CACHE[slug] = {"mid": int(mid), "sig": sig}
+    for _ in range(4):
+        try:
+            conn = sqlite3.connect("storage_index.db", timeout=30.0)
+            conn.execute(
+                "INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
+                (slug, clean_t, pub, int(index_ch), int(mid), json.dumps(s_list))
+            )
+            conn.commit()
+            conn.close()
+            return
+        except sqlite3.OperationalError:
+            time.sleep(0.25)
+        except Exception as e:
+            print(f"⚠️ series_index_cards save error ({slug}): {redact_secrets(e)}")
+            return
+
+
 async def _update_series_index_card_unlocked(
     meta: dict,
     ep_tag: str = "S01E01",
@@ -2821,7 +2843,7 @@ async def _update_series_index_card_unlocked(
     alias_titles: list = None,
     upgrade_to_landscape: bool = True
 ):
-    """16:9 Landscape Series Index Card — verified seasons only, 429-safe, zero empty Season buttons."""
+    """16:9 Landscape Series Index Card — skips unchanged cards, lock-safe DB writes, zero duplicates."""
     if not BOT_POOL:
         return "skipped"
     if not ep_tag or not re.match(r"^S\d{2}E\d{2,4}$", ep_tag.upper()):
@@ -2841,10 +2863,12 @@ async def _update_series_index_card_unlocked(
 
     _unify_series_slug_in_db(clean_t, slug, alias_titles=alias_titles)
 
-    conn = sqlite3.connect("storage_index.db")
-    row = conn.execute("SELECT index_message_id FROM series_index_cards WHERE slug_key=?", (slug,)).fetchone()
-    emid = row[0] if row else 0
-
+    # Short read-only DB open (never held open across network calls)
+    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+    row = conn.execute(
+        "SELECT index_message_id, public_title, seasons_json FROM series_index_cards WHERE slug_key=?",
+        (slug,)
+    ).fetchone()
     cand_seasons = [
         r[0].upper() for r in conn.execute(
             "SELECT DISTINCT substr(ep_tag,1,3) FROM indexed_files_v4 "
@@ -2853,6 +2877,11 @@ async def _update_series_index_card_unlocked(
         ).fetchall()
         if r[0] and re.fullmatch(r"S(?:0[1-9]|[1-9]\d)", r[0].upper())
     ]
+    conn.close()
+
+    emid = (row[0] if row else 0) or (SERIES_CARD_CACHE.get(slug) or {}).get("mid", 0)
+    saved_pub = row[1] if row else ""
+    saved_seasons_json = row[2] if row else ""
 
     s_list = sorted([
         sc for sc in set(cand_seasons)
@@ -2864,9 +2893,11 @@ async def _update_series_index_card_unlocked(
                 await client.delete_messages(index_ch, [emid])
             except Exception:
                 pass
+            conn = sqlite3.connect("storage_index.db", timeout=30.0)
             conn.execute("DELETE FROM series_index_cards WHERE slug_key=?", (slug,))
             conn.commit()
-        conn.close()
+            conn.close()
+            SERIES_CARD_CACHE.pop(slug, None)
         return "no_verified_files"
 
     if linked_movies is None:
@@ -2895,10 +2926,18 @@ async def _update_series_index_card_unlocked(
         + f"📦 <b>Seasons:</b> <code>{len(s_list)}</code>"
         + (f" • 🎬 <b>Movies:</b> <code>{len(linked_movies)}</code>" if linked_movies else "")
     ).strip()
+    markup_json = json.dumps({"inline_keyboard": rows})
+    card_sig = hashlib.sha1(f"{card_text}|{markup_json}".encode()).hexdigest()
+
+    # Fast-path: card already exists and nothing changed -> zero Telegram API calls, zero duplicates
+    if emid and not force_resend:
+        cached_sig = (SERIES_CARD_CACHE.get(slug) or {}).get("sig", "")
+        if cached_sig == card_sig or (saved_pub == pub and saved_seasons_json == json.dumps(s_list) and not linked_movies):
+            SERIES_CARD_CACHE[slug] = {"mid": int(emid), "sig": card_sig}
+            return "updated"
 
     tok = BOT_POOL[0]["token"]
     art_url = await _resolve_landscape_art_url(meta)
-    markup_json = json.dumps({"inline_keyboard": rows})
     status = "error"
     try:
         if emid and force_resend:
@@ -2908,7 +2947,7 @@ async def _update_series_index_card_unlocked(
                 pass
             emid = 0
 
-         async with aiohttp.ClientSession() as s:
+        async with aiohttp.ClientSession() as s:
             if emid:
                 rd = await _bot_api_post_retry429(s, tok, "editMessageCaption", {
                     "chat_id": index_ch, "message_id": emid, "caption": card_text,
@@ -2916,25 +2955,17 @@ async def _update_series_index_card_unlocked(
                 })
                 desc = (rd.get("description") or "").lower()
                 if rd.get("ok") or "not modified" in desc:
-                    conn.execute(
-                        "INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
-                        (slug, clean_t, pub, index_ch, emid, json.dumps(s_list))
-                    )
-                    conn.commit()
+                    _save_series_card_row(slug, clean_t, pub, index_ch, emid, s_list, card_sig)
                     return "updated"
 
-                if upgrade_to_landscape and art_url and "not found" not in desc:
+                if upgrade_to_landscape and art_url and "not found" not in desc and "message_id_invalid" not in desc:
                     media_obj = json.dumps({"type": "photo", "media": art_url, "caption": card_text, "parse_mode": "HTML"})
                     rd2 = await _bot_api_post_retry429(s, tok, "editMessageMedia", {
                         "chat_id": index_ch, "message_id": emid, "media": media_obj, "reply_markup": markup_json
                     })
                     desc2 = (rd2.get("description") or "").lower()
                     if rd2.get("ok") or "not modified" in desc2:
-                        conn.execute(
-                            "INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
-                            (slug, clean_t, pub, index_ch, emid, json.dumps(s_list))
-                        )
-                        conn.commit()
+                        _save_series_card_row(slug, clean_t, pub, index_ch, emid, s_list, card_sig)
                         return "updated"
                     desc = desc2
 
@@ -2945,24 +2976,20 @@ async def _update_series_index_card_unlocked(
                     })
                     desc3 = (rd3.get("description") or "").lower()
                     if rd3.get("ok") or "not modified" in desc3:
-                        conn.execute(
-                            "INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
-                            (slug, clean_t, pub, index_ch, emid, json.dumps(s_list))
-                        )
-                        conn.commit()
+                        _save_series_card_row(slug, clean_t, pub, index_ch, emid, s_list, card_sig)
                         return "updated"
                     if "not found" not in desc3 and "message_id_invalid" not in desc3:
                         return "error"
 
-
             sent_mid = 0
-            if art_url:
+            for img_try in dict.fromkeys([u for u in (art_url, meta.get("poster_url")) if u]):
                 d = await _bot_api_post_retry429(s, tok, "sendPhoto", {
-                    "chat_id": index_ch, "photo": art_url, "caption": card_text,
+                    "chat_id": index_ch, "photo": img_try, "caption": card_text,
                     "parse_mode": "HTML", "reply_markup": markup_json
                 })
                 if d.get("ok"):
                     sent_mid = d["result"]["message_id"]
+                    break
             if not sent_mid:
                 d = await _bot_api_post_retry429(s, tok, "sendMessage", {
                     "chat_id": index_ch, "text": card_text,
@@ -2971,17 +2998,13 @@ async def _update_series_index_card_unlocked(
                 if d.get("ok"):
                     sent_mid = d["result"]["message_id"]
             if sent_mid:
-                conn.execute(
-                    "INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
-                    (slug, clean_t, pub, index_ch, sent_mid, json.dumps(s_list))
-                )
-                conn.commit()
+                _save_series_card_row(slug, clean_t, pub, index_ch, sent_mid, s_list, card_sig)
                 status = "created"
-    except Exception:
+    except Exception as e:
+        print(f"⚠️ update_series_index_card error ({pub}): {redact_secrets(e)}")
         status = "error"
-    finally:
-        conn.close()
     return status
+
 
 
 async def _consolidate_existing_series_files(
@@ -4324,50 +4347,58 @@ def _chcrawl_extract_buttons(msg) -> list:
     return out
 
 
-async def _chcrawl_resolve_source(ch_ref: str):
-    """Resolves a source channel by username or dialog title and auto-joins if needed."""
-    ent = None
-    try:
-        ent = await client.get_entity(ch_ref)
-    except Exception:
+async def _chcrawl_resolve_source(spec: str):
+    raw = (spec or "").strip()
+    if not raw:
+        return None
+    if re.fullmatch(r"-?\d+", raw):
         try:
-            await client(JoinChannelRequest(ch_ref))
-            ent = await client.get_entity(ch_ref)
+            return await client.get_entity(int(raw))
+        except Exception:
+            pass
+    if " " not in raw and not any(ord(c) > 127 for c in raw):
+        try:
+            return await client.get_entity(raw.lstrip("@"))
         except Exception:
             pass
 
-    if ent is None:
-        want = re.sub(r"[^a-z0-9]+", " ", ch_ref.lower()).strip()
-        async for dlg in client.iter_dialogs(limit=None):
-            if not dlg.is_channel:
-                continue
-            dname = re.sub(r"[^a-z0-9]+", " ", (dlg.name or "").lower()).strip()
-            duser = (getattr(dlg.entity, "username", "") or "").lower()
-            if duser == ch_ref.lower() or want in dname:
-                ent = dlg.entity
-                break
+    target_exact = raw.lower()
+    has_tv_emoji = "📺" in raw
+    target_plain = re.sub(r"[^a-z0-9]+", " ", target_exact).strip()
 
-    if ent is not None and getattr(ent, "left", False):
-        try:
-            await client(JoinChannelRequest(ent))
-            await asyncio.sleep(1.0)
-        except Exception:
-            pass
-    return ent
+    fallback_ent = None
+    async for d in client.iter_dialogs():
+        if not (d.is_channel or d.is_group):
+            continue
+        title = (d.name or "").strip()
+        t_low = title.lower()
+        uname = (getattr(d.entity, "username", "") or "").lower()
+        if uname and uname == target_exact.lstrip("@"):
+            return d.entity
+        if t_low == target_exact:
+            return d.entity
+        t_plain = re.sub(r"[^a-z0-9]+", " ", t_low).strip()
+        # Prevent "TV Series index 📺" and "Tv Series Index" from colliding
+        if t_plain == target_plain and (("📺" in title) == has_tv_emoji):
+            return d.entity
+        if not fallback_ent and target_plain and target_plain in t_plain and (("📺" in title) == has_tv_emoji):
+            fallback_ent = d.entity
+    return fallback_ent
 
 
-async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: str = "") -> list:
+async def _chcrawl_collect_catalog(source_kind: str = "all", title_filter: str = "") -> list:
     from telethon.tl.functions.channels import GetFullChannelRequest
     from telethon.tl.types import InputMessagesFilterPinned
 
-    targets = []
     idx_sources = []
-    if source_kind in ("all", "hislordship"):
-        idx_sources += [("hislordship", ch) for ch in CHCRAWL_SOURCES.get("hislordship", [])]
-        targets += [("hislordship", ch) for ch in CHCRAWL_SOURCES.get("hislordship", [])]
-    if source_kind in ("all", "series"):
-        idx_sources += [("series", ch) for ch in CHCRAWL_SOURCES.get("index", [])]
-        targets += [("series", ch) for ch in CHCRAWL_SOURCES.get("series", [])]
+    targets = []
+    if source_kind in ("all", "both", "tvhome", "series"):
+        idx_sources += [("tvhome", ch) for ch in CHCRAWL_SOURCES.get("tvhome_index", [])]
+        targets += [("tvhome", ch) for ch in CHCRAWL_SOURCES.get("tvhome", [])]
+    if source_kind in ("all", "both", "web", "hislordship"):
+        idx_sources += [("web", ch) for ch in CHCRAWL_SOURCES.get("web_index", [])]
+        idx_sources += [("web", ch) for ch in CHCRAWL_SOURCES.get("web", [])]
+        targets += [("web", ch) for ch in CHCRAWL_SOURCES.get("web", [])]
     if source_kind in ("all", "anime"):
         targets += [("anime", ch) for ch in CHCRAWL_SOURCES.get("anime", [])]
 
@@ -4377,7 +4408,7 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
     errors = []
     jumped_kinds = set()
 
-    # 1. Fast A-Z jump via pinned post (works for both Hislordship TV Series & TV_Series_Index)
+    # 1. Fast A-Z jump when searching a specific show
     if filt and filt != "unknown" and idx_sources:
         first_ch = filt[0].upper()
         letter = first_ch if first_ch.isalpha() else "0-9"
@@ -4402,7 +4433,7 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
                     if m.id not in seen_mids:
                         cand_msgs.append(m)
                         seen_mids.add(m.id)
-                async for m in client.iter_messages(idx_ent, limit=15):
+                async for m in client.iter_messages(idx_ent, limit=12):
                     if m.id not in seen_mids:
                         cand_msgs.append(m)
                         seen_mids.add(m.id)
@@ -4435,7 +4466,7 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
                                     home_ent = None
                                 if not home_ent:
                                     continue
-                                id_list = list(range(max(1, p["msg_id"] - 2), p["msg_id"] + 40))
+                                id_list = list(range(max(1, p["msg_id"] - 2), p["msg_id"] + 45))
                                 msgs = await client.get_messages(home_ent, ids=id_list)
                                 for m in (msgs or []):
                                     if not m:
@@ -4451,7 +4482,7 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
             except Exception as e:
                 errors.append(f"{idx_ch}: {e}")
 
-    # 2. Fallback full scan for any channel not already matched via fast A-Z jump
+    # 2. Full catalog scan (for "all" downloads or if A-Z jump didn't find the title)
     for skind, ch_uname in targets:
         if filt and skind in jumped_kinds:
             continue
@@ -4485,101 +4516,85 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
     return items
 
 
-
-
-
-async def _chcrawl_open_channel_safe(parsed: dict):
-    import random
-    from telethon.errors import (
-        ChannelPrivateError,
-        FloodWaitError,
-        InviteHashExpiredError,
-        InviteHashInvalidError,
-        UserAlreadyParticipantError,
-    )
+async def _chcrawl_open_channel_safe(url_or_parsed):
+    """Public channels -> read/forward WITHOUT joining. Private invite -> join only if required."""
     from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
-    from telethon.tl.types import ChatInviteAlready
+    from telethon.tl.types import ChatInviteAlready, ChatInvitePeek
 
-    if parsed["kind"] == "public":
-        try:
-            ent = await client.get_entity(parsed["username"])
-            joined = False
-            try:
-                await client.get_messages(ent, limit=1)
-            except FloodWaitError:
-                raise
-            except Exception:
-                if getattr(ent, "left", False):
-                    try:
-                        await client(JoinChannelRequest(ent))
-                        joined = True
-                    except Exception:
-                        pass
-            return ent, joined, ""
-        except FloodWaitError as e:
-            if e.seconds <= 1800:
-                await asyncio.sleep(e.seconds + 15)
-                try:
-                    ent = await client.get_entity(parsed["username"])
-                    return ent, False, ""
-                except Exception as e2:
-                    return None, False, str(e2)
-            return None, False, f"FLOOD_LONG:{e.seconds}"
-        except Exception as e:
-            return None, False, str(e)
+    p = url_or_parsed if isinstance(url_or_parsed, dict) else _chcrawl_parse_tg_url(url_or_parsed)
+    if not p:
+        return None, False, "BAD_URL"
 
-    if parsed["kind"] == "private_id":
+    if p["kind"] == "public":
         try:
-            ent = await client.get_entity(parsed["channel_id"])
+            ent = await client.get_entity(p["username"])
             return ent, False, ""
         except Exception as e:
-            return None, False, str(e)
+            return None, False, f"PUBLIC_ERR:{e}"
 
-    if parsed["kind"] == "invite":
-        inv_hash = parsed["hash"]
+    if p["kind"] == "private_id":
+        try:
+            ent = await client.get_entity(p["channel_id"])
+            return ent, False, ""
+        except Exception as e:
+            return None, False, f"PRIV_ID_ERR:{e}"
+
+    if p["kind"] in ("invite", "private_invite"):
+        inv_hash = p["hash"]
         try:
             chk = await client(CheckChatInviteRequest(inv_hash))
             if isinstance(chk, ChatInviteAlready):
                 return chk.chat, False, ""
-        except (InviteHashExpiredError, InviteHashInvalidError):
-            return None, False, "INVITE_EXPIRED"
-        except FloodWaitError as e:
-            if e.seconds <= 1800:
-                await asyncio.sleep(e.seconds + 15)
-            else:
-                return None, False, f"FLOOD_LONG:{e.seconds}"
-        except Exception:
-            pass
+            if isinstance(chk, ChatInvitePeek):
+                try:
+                    return chk.chat, False, ""
+                except Exception:
+                    pass
+            if getattr(chk, "request_needed", False):
+                return None, False, "JOIN_APPROVAL_REQUIRED"
+        except Exception as e:
+            if "INVITE_HASH_EXPIRED" in str(e).upper():
+                return None, False, "INVITE_EXPIRED"
 
         if _chcrawl_get_daily_joins() >= CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY:
             return None, False, "DAILY_JOIN_LIMIT"
 
-        await asyncio.sleep(random.uniform(*CHCRAWL_JOIN_DELAY_RANGE))
-        if CHCRAWL_STOP:
-            return None, False, "STOPPED"
-
         try:
             upd = await client(ImportChatInviteRequest(inv_hash))
             _chcrawl_inc_daily_joins()
-            ent = upd.chats[0] if getattr(upd, "chats", None) else None
-            return ent, True, "" if ent else "EMPTY_JOIN"
-        except UserAlreadyParticipantError:
-            try:
-                chk2 = await client(CheckChatInviteRequest(inv_hash))
-                return getattr(chk2, "chat", None), False, ""
-            except Exception as e2:
-                return None, False, str(e2)
-        except (InviteHashExpiredError, InviteHashInvalidError, ChannelPrivateError):
-            return None, False, "INVITE_EXPIRED"
-        except FloodWaitError as e:
-            if e.seconds <= 1800:
-                await asyncio.sleep(e.seconds + 15)
-                return None, False, "RETRY_LATER"
-            return None, False, f"FLOOD_LONG:{e.seconds}"
+            chats = getattr(upd, "chats", None) or []
+            ent = chats[0] if chats else None
+            await asyncio.sleep(random.uniform(*CHCRAWL_JOIN_DELAY_RANGE))
+            if ent:
+                return ent, True, ""
+            return None, True, "NO_CHAT_RETURNED"
+        except FloodWaitError as fw:
+            if fw.seconds <= 120:
+                await asyncio.sleep(fw.seconds + 3)
+                try:
+                    upd = await client(ImportChatInviteRequest(inv_hash))
+                    _chcrawl_inc_daily_joins()
+                    chats = getattr(upd, "chats", None) or []
+                    return (chats[0] if chats else None), True, ""
+                except Exception as e2:
+                    return None, False, f"JOIN_ERR:{e2}"
+            return None, False, f"FLOOD_LONG:{fw.seconds}"
         except Exception as e:
-            return None, False, str(e)
+            msg_e = str(e).upper()
+            if "INVITE_HASH_EXPIRED" in msg_e:
+                return None, False, "INVITE_EXPIRED"
+            if "USER_ALREADY_PARTICIPANT" in msg_e:
+                try:
+                    chk = await client(CheckChatInviteRequest(inv_hash))
+                    if getattr(chk, "chat", None):
+                        return chk.chat, False, ""
+                except Exception:
+                    pass
+            return None, False, f"JOIN_ERR:{e}"
 
     return None, False, "UNSUPPORTED_URL"
+
+
 
 
 
@@ -4748,9 +4763,13 @@ async def _chcrawl_ingest_single_media(
     comb = f"{rfn}\n{raw_txt}"
     ep_tag = extract_season_ep_tag(comb, cur_season)
     if ep_tag == "MOVIE":
-        lep = detect_loose_episode_num(comb, allow_unpadded=True)
-        if lep is not None:
-            ep_tag = f"{cur_season}E{lep:02d}"
+        m_dot = re.search(r"\bS0*(\d{1,2})[\s._-]*E0*(\d{1,4})\b", comb, re.I)
+        if m_dot:
+            ep_tag = f"S{int(m_dot.group(1)):02d}E{int(m_dot.group(2)):02d}"
+        else:
+            lep = detect_loose_episode_num(comb, allow_unpadded=True)
+            if lep is not None:
+                ep_tag = f"{cur_season}E{lep:02d}"
 
     if season_filter or ep_filter:
         sm_f = re.match(r"^S(\d{2})E(\d{2,4})$", ep_tag or "")
@@ -4984,7 +5003,12 @@ async def _chcrawl_crawl_single_show(
         if err == "INVITE_EXPIRED":
             _chcrawl_save_state(url, skind, title, "expired", last_msg_id, total_copied)
         return {"status": err or "OPEN_FAILED", "title": title, "copied": 0, "skipped": 0}
-
+    mode_lbl = "🔐 Joined private (will auto-leave)" if joined_now else "🔓 Public (no join)"
+    await client.send_message(
+        "me",
+        f"📂 <b>Crawling:</b> {title} [{skind.upper()}]\n• {mode_lbl}",
+        parse_mode="HTML",
+    )
     meta = await fetch_meta(title, extract_year_from_text(title), force_type="series")
     pub_title = meta.get("public_title") or title
     if score_title_match(pub_title, title, expected_media_type="series") < 60.0:
@@ -5012,7 +5036,7 @@ async def _chcrawl_crawl_single_show(
             raw_txt = (m.text or "").strip()
             if not (m.video or m.document):
                 if raw_txt and len(raw_txt) <= 45:
-                    sm_hdr = re.search(r"\bseason\s*0*(\d{1,2})\b", raw_txt, re.I)
+                    sm_hdr = re.search(r"\b(?:season\s*|s\s*)0*(\d{1,2})\b", raw_txt, re.I)                    
                     if sm_hdr:
                         cur_season = f"S{int(sm_hdr.group(1)):02d}"
                 last_msg_id = max(last_msg_id, m.id)
@@ -5034,9 +5058,13 @@ async def _chcrawl_crawl_single_show(
             comb = f"{rfn}\n{raw_txt}"
             ep_tag = extract_season_ep_tag(comb, cur_season)
             if ep_tag == "MOVIE":
-                lep = detect_loose_episode_num(comb, allow_unpadded=True)
-                if lep is not None:
-                    ep_tag = f"{cur_season}E{lep:02d}"
+                m_dot = re.search(r"\bS0*(\d{1,2})[\s._-]*E0*(\d{1,4})\b", comb, re.I)
+                if m_dot:
+                    ep_tag = f"S{int(m_dot.group(1)):02d}E{int(m_dot.group(2)):02d}"
+                else:
+                    lep = detect_loose_episode_num(comb, allow_unpadded=True)
+                    if lep is not None:
+                        ep_tag = f"{cur_season}E{lep:02d}"
 
             if is_partial_filter:
                 sm_f = re.match(r"^S(\d{2})E(\d{2,4})$", ep_tag or "")
@@ -5051,7 +5079,7 @@ async def _chcrawl_crawl_single_show(
                     continue
 
             rt = extract_resolution_tag(comb, "") or "STD"
-            if not _is_allowed_resolution(rt):
+            if rt and rt.upper() not in ("UNKNOWN", "HD", "STANDARD", "STD") and not _is_allowed_resolution(rt):
                 skipped_now += 1
                 last_msg_id = max(last_msg_id, m.id)
                 continue
@@ -5164,8 +5192,11 @@ async def _chcrawl_crawl_single_show(
 
         return {"status": stop_reason or "done", "title": pub_title, "copied": copied_now, "skipped": skipped_now}
     finally:
-        if joined_now:
-            await _chcrawl_leave_channel_safe(entity)
+        if joined_now and entity:
+            try:
+                await asyncio.shield(_chcrawl_leave_channel_safe(entity))
+            except Exception:
+                pass
 
 
 async def run_channel_crawler(
@@ -5665,41 +5696,66 @@ async def _advanced_manual_commands_router(event):
         await client.send_message("me", f"🧹 <b>Cleared <code>{cnt}</code> waiting item(s) from Queue.</b>", parse_mode="HTML")
         raise events.StopPropagation
 
-    if cmd in (".hlget", ".tvget", ".animeget"):
+    if cmd in (".tvget", ".webget", ".hlget", ".chget", ".bothget", ".animeget"):
         if not arg:
             await client.send_message(
                 "me",
-                f"Usage: <code>{cmd} breaking bad</code> or <code>{cmd} breaking bad s1</code> or <code>{cmd} all</code>",
+                "<b>Channel Crawler Usage:</b>\n"
+                "• <b>TV Series Home:</b> <code>.tvget age 18</code> | <code>.tvget all</code>\n"
+                "• <b>TV/WEB Series Index:</b> <code>.webget the cage</code> | <code>.webget all</code>\n"
+                "• <b>Both Channels:</b> <code>.chget age 18</code> | <code>.chget all</code>",
                 parse_mode="HTML",
             )
             raise events.StopPropagation
-        src_map = {".hlget": "hislordship", ".tvget": "series", ".animeget": "anime"}
+        src_map = {
+            ".tvget": "tvhome",
+            ".webget": "web",
+            ".hlget": "web",
+            ".chget": "both",
+            ".bothget": "both",
+            ".animeget": "anime",
+        }
         skind = src_map[cmd]
         p = _parse_advanced_target_args(arg)
         t_filt = "" if p["title"].lower() in ("all", "*") else p["title"]
         await client.send_message(
             "me",
-            f"🔎 <b>{skind.upper()} Crawl:</b> <code>{t_filt or 'ALL'}</code>"
+            f"🔎 <b>{skind.upper()} Crawl:</b> <code>{t_filt or 'ALL SHOWS'}</code>"
             + (f" ({', '.join(f'S{s:02d}' for s in p['seasons'])})" if p["seasons"] else ""),
             parse_mode="HTML",
         )
         _register_bg_task(
             "chcrawl",
-            run_channel_crawler(skind, title_filter=t_filt, force_recheck=bool(t_filt), target_seasons=p["seasons"], target_eps=p["episodes"]),
+            run_channel_crawler(
+                skind,
+                title_filter=t_filt,
+                force_recheck=bool(t_filt),
+                target_seasons=p["seasons"],
+                target_eps=p["episodes"],
+            ),
         )
         raise events.StopPropagation
 
-    if cmd in (".hlsearch", ".tvsearch"):
+    if cmd in (".tvsearch", ".websearch", ".hlsearch", ".chsearch", ".bothsearch"):
         if not arg:
-            await client.send_message("me", f"Usage: <code>{cmd} breaking bad</code>", parse_mode="HTML")
+            await client.send_message("me", f"Usage: <code>{cmd} age 18</code>", parse_mode="HTML")
             raise events.StopPropagation
-        skind = "hislordship" if cmd == ".hlsearch" else "series"
+        skind = (
+            "tvhome" if cmd == ".tvsearch"
+            else "web" if cmd in (".websearch", ".hlsearch")
+            else "both"
+        )
         hits = await _chcrawl_collect_catalog(skind, title_filter=arg)
         if not hits:
-            await client.send_message("me", f"⚠️ No links found in <code>{skind.upper()}</code> for <code>{arg}</code>.", parse_mode="HTML")
+            await client.send_message(
+                "me",
+                f"⚠️ No links found in <code>{skind.upper()}</code> for <code>{arg}</code>.",
+                parse_mode="HTML",
+            )
         else:
             msg_lines = [f"🔍 <b>{skind.upper()} Matches for <code>{arg}</code> ({len(hits)}):</b>"] + [
-                f"• <b>{h['title']}</b> — <code>{h['url']}</code>" for h in hits[:12]
+                f"• [{h.get('source_kind', '?').upper()}] <b>{h['title']}</b> — <code>{h['url']}</code>"
+                for h in hits[:15]
             ]
             await client.send_message("me", "\n".join(msg_lines), parse_mode="HTML")
         raise events.StopPropagation
