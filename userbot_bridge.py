@@ -168,6 +168,7 @@ CHCRAWL_SOURCES = {
     "series": ["TVSeries_Home"],
     "anime": ["All_Anime_Home"],
     "index": ["TV_Series_Index"],
+    "hislordship": ["Hislordship TV Series"],
 }
 CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY = 40
 CHCRAWL_JOIN_DELAY_RANGE = (25, 45)
@@ -4316,7 +4317,12 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
     from telethon.tl.types import InputMessagesFilterPinned
 
     targets = []
+    idx_sources = []
+    if source_kind in ("all", "hislordship"):
+        idx_sources += [("hislordship", ch) for ch in CHCRAWL_SOURCES.get("hislordship", [])]
+        targets += [("hislordship", ch) for ch in CHCRAWL_SOURCES.get("hislordship", [])]
     if source_kind in ("all", "series"):
+        idx_sources += [("series", ch) for ch in CHCRAWL_SOURCES.get("index", [])]
         targets += [("series", ch) for ch in CHCRAWL_SOURCES.get("series", [])]
     if source_kind in ("all", "anime"):
         targets += [("anime", ch) for ch in CHCRAWL_SOURCES.get("anime", [])]
@@ -4325,12 +4331,13 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
     items = []
     filt = normalize_title_key(title_filter) if title_filter else ""
     errors = []
+    jumped_kinds = set()
 
-    # 1. Fast A-Z jump via pinned post in TV_Series_Index
-    if filt and filt != "unknown" and source_kind in ("all", "series"):
+    # 1. Fast A-Z jump via pinned post (works for both Hislordship TV Series & TV_Series_Index)
+    if filt and filt != "unknown" and idx_sources:
         first_ch = filt[0].upper()
         letter = first_ch if first_ch.isalpha() else "0-9"
-        for idx_ch in CHCRAWL_SOURCES.get("index", []):
+        for skind, idx_ch in idx_sources:
             try:
                 idx_ent = await _chcrawl_resolve_source(idx_ch)
                 if not idx_ent:
@@ -4356,40 +4363,54 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
                         cand_msgs.append(m)
                         seen_mids.add(m.id)
 
+                found_for_kind = 0
                 for pm in cand_msgs:
+                    nav_pairs = []
                     rm = getattr(pm, "reply_markup", None)
-                    if not rm or not getattr(rm, "rows", None):
-                        continue
-                    for row in rm.rows:
-                        for btn in getattr(row, "buttons", []):
-                            btxt = unicodedata.normalize("NFKC", getattr(btn, "text", "") or "")
-                            btxt = re.sub(r"[^A-Za-z0-9-]+", "", btxt).strip().upper()
-                            burl = _chcrawl_btn_url(btn)
-                            if btxt == letter and burl:
-                                p = _chcrawl_parse_tg_url(burl)
-                                if p and p["kind"] == "public" and p["msg_id"]:
+                    if rm and getattr(rm, "rows", None):
+                        for row in rm.rows:
+                            for btn in getattr(row, "buttons", []):
+                                nav_pairs.append((getattr(btn, "text", "") or "", _chcrawl_btn_url(btn)))
+                    for lk in extract_message_hyperlinks(pm):
+                        nav_pairs.append((lk.get("label", ""), lk.get("url", "")))
+
+                    for raw_lbl, burl in nav_pairs:
+                        btxt = unicodedata.normalize("NFKC", raw_lbl)
+                        btxt = re.sub(r"[^A-Za-z0-9-]+", "", btxt).strip().upper()
+                        if btxt == letter and burl:
+                            p = _chcrawl_parse_tg_url(burl)
+                            if p and p.get("msg_id"):
+                                if p["kind"] == "public":
                                     home_ent = await _chcrawl_resolve_source(p["username"])
-                                    if not home_ent:
-                                        errors.append(f"{p['username']}: jump target not found")
+                                elif p["kind"] == "private_id":
+                                    try:
+                                        home_ent = await client.get_entity(p["channel_id"])
+                                    except Exception:
+                                        home_ent = idx_ent
+                                else:
+                                    home_ent = None
+                                if not home_ent:
+                                    continue
+                                id_list = list(range(max(1, p["msg_id"] - 2), p["msg_id"] + 40))
+                                msgs = await client.get_messages(home_ent, ids=id_list)
+                                for m in (msgs or []):
+                                    if not m:
                                         continue
-                                    id_list = list(range(max(1, p["msg_id"] - 2), p["msg_id"] + 25))
-                                    msgs = await client.get_messages(home_ent, ids=id_list)
-                                    for m in (msgs or []):
-                                        if not m:
-                                            continue
-                                        for entry in _chcrawl_extract_buttons(m):
-                                            if entry["url"] not in seen_urls and _chcrawl_title_matches(entry["title"], filt):
-                                                seen_urls.add(entry["url"])
-                                                entry["source_kind"] = "series"
-                                                items.append(entry)
-                if items:
-                    items.sort(key=lambda e: (normalize_title_key(e["title"]) != filt, len(e["title"])))
-                    return items
+                                    for entry in _chcrawl_extract_buttons(m):
+                                        if entry["url"] not in seen_urls and _chcrawl_title_matches(entry["title"], filt):
+                                            seen_urls.add(entry["url"])
+                                            entry["source_kind"] = skind
+                                            items.append(entry)
+                                            found_for_kind += 1
+                if found_for_kind > 0:
+                    jumped_kinds.add(skind)
             except Exception as e:
                 errors.append(f"{idx_ch}: {e}")
 
-    # 2. Fallback full scan of configured channels
+    # 2. Fallback full scan for any channel not already matched via fast A-Z jump
     for skind, ch_uname in targets:
+        if filt and skind in jumped_kinds:
+            continue
         try:
             ch_ent = await _chcrawl_resolve_source(ch_uname)
             if not ch_ent:
@@ -4422,6 +4443,7 @@ async def _chcrawl_collect_catalog(source_kind: str = "series", title_filter: st
 
 
 
+
 async def _chcrawl_open_channel_safe(parsed: dict):
     import random
     from telethon.errors import (
@@ -4438,12 +4460,17 @@ async def _chcrawl_open_channel_safe(parsed: dict):
         try:
             ent = await client.get_entity(parsed["username"])
             joined = False
-            if getattr(ent, "left", False):
-                try:
-                    await client(JoinChannelRequest(ent))
-                    joined = True
-                except Exception:
-                    pass
+            try:
+                await client.get_messages(ent, limit=1)
+            except FloodWaitError:
+                raise
+            except Exception:
+                if getattr(ent, "left", False):
+                    try:
+                        await client(JoinChannelRequest(ent))
+                        joined = True
+                    except Exception:
+                        pass
             return ent, joined, ""
         except FloodWaitError as e:
             if e.seconds <= 1800:
@@ -4523,6 +4550,353 @@ async def _chcrawl_leave_channel_safe(entity):
     except Exception:
         pass
 
+BOT_TUTORIAL_SKIP_RE = re.compile(
+    r"(?:tutorial\s+video|click\s+first\s+button|watch\s+an?\s+ads?|how\s+to\s+(?:download|open))",
+    re.I,
+)
+BOT_AD_CONFIRM_RE = re.compile(
+    r"(?:i\s+have\s+clicked\s+ads?|clicked\s+ads?|verify|get\s+files?|continue|done)",
+    re.I,
+)
+BOT_AD_URL_RE = re.compile(r"(?:watch\s+ads?|click\s+ads?|open\s+ad|5s|verify)", re.I)
+BOT_BURST_FOOTER_RE = re.compile(
+    r"(?:files\s+not\s+playing|get\s+our\s+apps|all\s+files\s+sent|join\s+our\s+backup)",
+    re.I,
+)
+
+
+def _chcrawl_parse_bot_deeplink(raw_url: str):
+    if not raw_url:
+        return None
+    u = raw_url.strip()
+    if u.lower().startswith("tg://resolve"):
+        q = parse_qs(urlparse(u).query)
+        dom = (q.get("domain") or [""])[0].lstrip("@")
+        sp = (q.get("start") or [""])[0]
+        if dom and sp:
+            return {"bot": dom, "payload": sp, "url": u}
+        return None
+    if "t.me/" in u.lower() and "start=" in u.lower():
+        p = urlparse(u)
+        bot_u = p.path.strip("/").split("/")[0].lstrip("@")
+        sp = (parse_qs(p.query).get("start") or [""])[0]
+        if bot_u and sp:
+            return {"bot": bot_u, "payload": sp, "url": u}
+    return None
+
+
+def _chcrawl_extract_bot_buttons(msg) -> list:
+    out, seen = [], set()
+    skip_words = ("movies", "anime", "dramas", "website", "backup", "request", "faq", "channel", "join")
+    rm = getattr(msg, "reply_markup", None)
+    rows = getattr(rm, "rows", None) or []
+
+    for row in rows:
+        for btn in getattr(row, "buttons", []):
+            txt = (getattr(btn, "text", "") or "").strip()
+            url = _chcrawl_btn_url(btn)
+            if not txt or not url:
+                continue
+            low = txt.lower()
+            if any(w in low for w in AD_PROMO_WORDS) or low in skip_words:
+                continue
+            dl = _chcrawl_parse_bot_deeplink(url)
+            if not dl:
+                continue
+            key = f"{dl['bot'].lower()}:{dl['payload']}"
+            if key in seen:
+                continue
+            seen.add(key)
+            sm = re.search(r"\b(?:season|s)\s*0*(\d{1,2})\b", txt, re.I)
+            out.append({
+                "text": txt,
+                "bot": dl["bot"],
+                "payload": dl["payload"],
+                "season_num": int(sm.group(1)) if sm else None,
+            })
+    return out
+
+
+async def _chcrawl_visit_ad_url(ad_url: str, wait_sec: float = 7.0, use_playwright: bool = False) -> bool:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if use_playwright:
+        try:
+            from playwright.async_api import async_playwright
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
+                ctx = await browser.new_context(user_agent=headers["User-Agent"])
+                page = await ctx.new_page()
+                try:
+                    await page.goto(ad_url, wait_until="domcontentloaded", timeout=20000)
+                except Exception:
+                    pass
+                await asyncio.sleep(wait_sec)
+                await browser.close()
+            return True
+        except Exception as e:
+            print(f"⚠️ Playwright ad visit unavailable/failed: {redact_secrets(e)}")
+            return False
+
+    try:
+        jar = aiohttp.CookieJar()
+        async with aiohttp.ClientSession(headers=headers, cookie_jar=jar) as session:
+            async with session.get(ad_url, allow_redirects=True, timeout=15) as resp:
+                await resp.text()
+        await asyncio.sleep(wait_sec)
+        return True
+    except Exception as e:
+        print(f"⚠️ HTTP ad visit failed: {redact_secrets(e)}")
+        return False
+
+
+def _chcrawl_find_ad_buttons(msg):
+    if not msg or not getattr(msg, "buttons", None):
+        return None, None
+    ad_url, confirm_btn = None, None
+    for row in msg.buttons:
+        for b in row:
+            bt = (getattr(b, "text", "") or "").strip()
+            burl = _chcrawl_btn_url(b)
+            if burl and not burl.lower().startswith(("https://t.me/", "http://t.me/", "tg://")):
+                if BOT_AD_URL_RE.search(bt) or "watch an ad" in (msg.text or "").lower():
+                    ad_url = burl
+            elif not burl and BOT_AD_CONFIRM_RE.search(bt):
+                confirm_btn = b
+    return ad_url, confirm_btn
+
+
+async def _chcrawl_ingest_single_media(
+    m, meta: dict, pub_title: str, dest_ch: int,
+    cur_season: str = "S01", season_filter=None, ep_filter=None
+) -> tuple:
+    raw_txt = (m.text or "").strip()
+    if BOT_TUTORIAL_SKIP_RE.search(raw_txt):
+        return "skipped", ""
+
+    sz = (m.file.size if m.file else 0) or 0
+    raw_fn = (m.file.name if m.file else "") or ""
+    mime = (m.file.mime_type if m.file else "") or ""
+    if mime.startswith(("image/", "audio/")) or raw_fn.lower().endswith(
+        (".srt", ".sub", ".ass", ".txt", ".jpg", ".jpeg", ".png", ".webp", ".zip", ".rar", ".pdf")
+    ):
+        return "skipped", ""
+    if sz < MIN_VIDEO_SIZE_BYTES:
+        return "skipped", ""
+
+    rfn = extract_real_filename(raw_fn, raw_txt)
+    comb = f"{rfn}\n{raw_txt}"
+    ep_tag = extract_season_ep_tag(comb, cur_season)
+    if ep_tag == "MOVIE":
+        lep = detect_loose_episode_num(comb, allow_unpadded=True)
+        if lep is not None:
+            ep_tag = f"{cur_season}E{lep:02d}"
+
+    if season_filter or ep_filter:
+        sm_f = re.match(r"^S(\d{2})E(\d{2,4})$", ep_tag or "")
+        if not sm_f:
+            return "skipped", ""
+        if season_filter and int(sm_f.group(1)) not in season_filter:
+            return "skipped", ""
+        if ep_filter and int(sm_f.group(2)) not in ep_filter:
+            return "skipped", ""
+
+    rt = extract_resolution_tag(comb, "") or "STD"
+    if not _is_allowed_resolution(rt) or not _is_allowed_codec(comb):
+        return "skipped", ""
+
+    at = extract_audio_tier(comb)
+    b_key, _, _ = canonical_quality_bucket(extract_movie_variant_key(comb, rt, at), rt)
+    vk = b_key if b_key != "STANDARD" else rt
+    f_uid = str(getattr(getattr(m, "document", None), "id", "") or "")
+
+    if await exists_live_in_storage(pub_title, ep_tag, vk, file_unique_id=f_uid, file_size=sz):
+        return "skipped", ""
+
+    final_cap = build_final_caption(raw_fn or rfn, raw_txt, meta, sz, ep_tag)
+    try:
+        sent = await publish_file_with_green_buttons(
+            dest_ch, m.media, final_cap, is_series=(ep_tag != "MOVIE")
+        )
+    except ChatForwardsRestrictedError:
+        return "PROTECTED", ""
+    except FloodWaitError as fw:
+        if fw.seconds <= 1800:
+            await asyncio.sleep(fw.seconds + 15)
+            try:
+                sent = await publish_file_with_green_buttons(
+                    dest_ch, m.media, final_cap, is_series=(ep_tag != "MOVIE")
+                )
+            except Exception:
+                return "RETRY_LATER", ""
+        else:
+            return f"FLOOD_LONG:{fw.seconds}", ""
+    except Exception as e:
+        print(f"⚠️ chcrawl ingest error ({pub_title} msg {m.id}): {redact_secrets(e)}")
+        return "error", ""
+
+    if sent:
+        pk = normalize_title_key(pub_title)
+        record_indexed_file(dest_ch, sent.id, pk, ep_tag, rt, vk, at, rfn)
+        conn = sqlite3.connect("storage_index.db")
+        _flush_mirror_and_index(conn, [(
+            dest_ch, sent.id, f_uid or str(sent.id), sz,
+            "video" if m.video else "document", rfn, raw_txt[:1500],
+            pk, ep_tag, rt, vk, at, int(time.time())
+        )])
+        conn.close()
+        return "copied", (ep_tag if ep_tag != "MOVIE" else "")
+    return "error", ""
+
+
+async def _chcrawl_collect_from_store_bot(
+    bot_username: str,
+    start_payload: str,
+    meta: dict,
+    pub_title: str,
+    dest_ch: int,
+    default_season: str = "S01",
+    season_filter=None,
+    ep_filter=None,
+    depth: int = 0,
+) -> dict:
+    if depth > 2:
+        return {"copied": 0, "skipped": 0, "last_ep": "", "stop": ""}
+
+    try:
+        bot_ent = await client.get_entity(bot_username)
+    except Exception as e:
+        print(f"⚠️ Cannot resolve store bot @{bot_username}: {redact_secrets(e)}")
+        return {"copied": 0, "skipped": 0, "last_ep": "", "stop": ""}
+
+    last_msgs = await client.get_messages(bot_ent, limit=1)
+    min_id = last_msgs[0].id if last_msgs else 0
+
+    await client.send_message(bot_ent, f"/start {start_payload}")
+
+    copied, skipped, last_ep, stop_reason = 0, 0, "", ""
+    seen_ids, ad_attempts = set(), {}
+    nested_triggered = set()
+    last_activity = time.time()
+    saw_footer_at = 0.0
+    max_end = time.time() + 180.0
+
+    while time.time() < max_end:
+        if CHCRAWL_STOP or REFILL_STOP:
+            stop_reason = "STOPPED"
+            break
+
+        await asyncio.sleep(1.8)
+        new_msgs = []
+        async for m in client.iter_messages(bot_ent, min_id=min_id, reverse=True):
+            if m.out:
+                continue
+            if m.id not in seen_ids:
+                seen_ids.add(m.id)
+                new_msgs.append(m)
+            min_id = max(min_id, m.id)
+
+        if new_msgs:
+            last_activity = time.time()
+
+        for m in new_msgs:
+            txt = (m.text or "").strip()
+
+            ad_url, confirm_btn = _chcrawl_find_ad_buttons(m)
+            if ad_url and confirm_btn:
+                attempts = ad_attempts.get(m.id, 0)
+                if attempts < 2:
+                    ad_attempts[m.id] = attempts + 1
+                    use_pw = (attempts == 1)
+                    await _chcrawl_visit_ad_url(ad_url, wait_sec=7.0, use_playwright=use_pw)
+                    try:
+                        cb_res = await asyncio.wait_for(confirm_btn.click(), timeout=10.0)
+                        cb_msg = (getattr(cb_res, "message", "") or "").lower()
+                        last_activity = time.time()
+                        if any(k in cb_msg for k in ("ad", "wait", "click", "5s", "first")) and not use_pw:
+                            await _chcrawl_visit_ad_url(ad_url, wait_sec=7.5, use_playwright=True)
+                            try:
+                                await asyncio.wait_for(confirm_btn.click(), timeout=10.0)
+                            except Exception:
+                                pass
+                            last_activity = time.time()
+                    except Exception:
+                        pass
+                continue
+
+            if "choose options" in txt.lower() and getattr(m, "buttons", None):
+                for row in m.buttons:
+                    for b in row:
+                        bt = (getattr(b, "text", "") or "").strip()
+                        burl = _chcrawl_btn_url(b)
+                        qd = parse_quality_descriptor(bt)
+                        if not qd:
+                            continue
+                        if not _is_allowed_resolution(qd.get("resolution", "")) or not _is_allowed_codec(bt):
+                            continue
+                        sub_dl = _chcrawl_parse_bot_deeplink(burl) if burl else None
+                        if sub_dl and sub_dl["payload"] not in nested_triggered:
+                            nested_triggered.add(sub_dl["payload"])
+                            sub_r = await _chcrawl_collect_from_store_bot(
+                                sub_dl["bot"], sub_dl["payload"], meta, pub_title, dest_ch,
+                                default_season=default_season, season_filter=season_filter,
+                                ep_filter=ep_filter, depth=depth + 1
+                            )
+                            copied += sub_r["copied"]
+                            skipped += sub_r["skipped"]
+                            if sub_r["last_ep"]:
+                                last_ep = sub_r["last_ep"]
+                            if sub_r["stop"]:
+                                stop_reason = sub_r["stop"]
+                                break
+                        elif not burl:
+                            try:
+                                await asyncio.wait_for(b.click(), timeout=7.0)
+                                last_activity = time.time()
+                            except Exception:
+                                pass 
+                if nested_triggered:
+                    return {"copied": copied, "skipped": skipped, "last_ep": last_ep, "stop": stop_reason}
+                continue
+
+            if m.video or m.document:
+                st, ep_t = await _chcrawl_ingest_single_media(
+                    m, meta, pub_title, dest_ch,
+                    cur_season=default_season, season_filter=season_filter, ep_filter=ep_filter
+                )
+                if st == "copied":
+                    copied += 1
+                    if ep_t:
+                        last_ep = ep_t
+                    await asyncio.sleep(random.uniform(*CHCRAWL_FILE_DELAY_RANGE))
+                elif st == "skipped":
+                    skipped += 1
+                elif st.startswith("FLOOD_LONG:") or st == "PROTECTED":
+                    stop_reason = st
+                    break
+                continue
+
+            if BOT_BURST_FOOTER_RE.search(txt):
+                saw_footer_at = time.time()
+
+        if stop_reason:
+            break
+
+        idle_for = time.time() - last_activity
+        if saw_footer_at and (time.time() - saw_footer_at) >= 4.0 and idle_for >= 4.0:
+            break
+        if (copied + skipped > 0 and idle_for >= 12.0) or (copied + skipped == 0 and idle_for >= 18.0):
+            break
+
+    return {"copied": copied, "skipped": skipped, "last_ep": last_ep, "stop": stop_reason}
+
+
 async def _chcrawl_crawl_single_show(
     entry: dict,
     force_recheck: bool = False,
@@ -4565,13 +4939,14 @@ async def _chcrawl_crawl_single_show(
 
     copied_now, skipped_now, last_ep_tag, stop_reason = 0, 0, "", ""
     cur_season = "S01"
-
+    bot_buttons = []
     try:
         async for m in client.iter_messages(entity, reverse=True, min_id=last_msg_id):
             if CHCRAWL_STOP or REFILL_STOP:
                 stop_reason = "STOPPED"
                 break
-
+            if getattr(m, "reply_markup", None):
+                bot_buttons.extend(_chcrawl_extract_bot_buttons(m))
             raw_txt = (m.text or "").strip()
             if not (m.video or m.document):
                 if raw_txt and len(raw_txt) <= 45:
@@ -4589,7 +4964,7 @@ async def _chcrawl_crawl_single_show(
             ):
                 last_msg_id = max(last_msg_id, m.id)
                 continue
-            if not m.video and sz < MIN_VIDEO_SIZE_BYTES:
+            if sz < MIN_VIDEO_SIZE_BYTES:
                 last_msg_id = max(last_msg_id, m.id)
                 continue
 
@@ -4677,7 +5052,44 @@ async def _chcrawl_crawl_single_show(
                     await asyncio.sleep(20.0)
                 else:
                     await asyncio.sleep(random.uniform(*CHCRAWL_FILE_DELAY_RANGE))
+        if bot_buttons and not stop_reason:
+            seen_btn_keys = set()
+            for btn_info in bot_buttons:
+                if CHCRAWL_STOP or REFILL_STOP:
+                    stop_reason = "STOPPED"
+                    break
+                s_num = btn_info.get("season_num")
+                if season_filter and s_num is not None and s_num not in season_filter:
+                    continue
+                b_key = f"{btn_info['bot'].lower()}:{btn_info['payload']}"
+                if b_key in seen_btn_keys:
+                    continue
+                seen_btn_keys.add(b_key)
 
+                qd_btn = parse_quality_descriptor(btn_info["text"])
+                if qd_btn:
+                    if not _is_allowed_resolution(qd_btn.get("resolution", "")) or not _is_allowed_codec(btn_info["text"]):
+                        continue
+
+                def_s = f"S{s_num:02d}" if s_num else "S01"
+                bot_res = await _chcrawl_collect_from_store_bot(
+                    btn_info["bot"], btn_info["payload"],
+                    meta, pub_title, dest_ch,
+                    default_season=def_s,
+                    season_filter=season_filter,
+                    ep_filter=ep_filter,
+                )
+                copied_now += bot_res["copied"]
+                total_copied += bot_res["copied"]
+                skipped_now += bot_res["skipped"]
+                if bot_res["last_ep"]:
+                    last_ep_tag = bot_res["last_ep"]
+                if bot_res["stop"]:
+                    stop_reason = bot_res["stop"]
+                    break
+                await asyncio.sleep(random.uniform(2.5, 4.5))
+
+       
         if last_ep_tag and re.match(r"^S\d{2}E\d{2,4}$", last_ep_tag):
             await update_series_index_card({**meta, "is_series": True}, last_ep_tag, alias_titles=[title], upgrade_to_landscape=True)
 
@@ -5191,6 +5603,47 @@ async def _advanced_manual_commands_router(event):
         await client.send_message("me", f"🧹 <b>Cleared <code>{cnt}</code> waiting item(s) from Queue.</b>", parse_mode="HTML")
         raise events.StopPropagation
 
+    if cmd in (".hlget", ".tvget", ".animeget"):
+        if not arg:
+            await client.send_message(
+                "me",
+                f"Usage: <code>{cmd} breaking bad</code> or <code>{cmd} breaking bad s1</code> or <code>{cmd} all</code>",
+                parse_mode="HTML",
+            )
+            raise events.StopPropagation
+        src_map = {".hlget": "hislordship", ".tvget": "series", ".animeget": "anime"}
+        skind = src_map[cmd]
+        p = _parse_advanced_target_args(arg)
+        t_filt = "" if p["title"].lower() in ("all", "*") else p["title"]
+        await client.send_message(
+            "me",
+            f"🔎 <b>{skind.upper()} Crawl:</b> <code>{t_filt or 'ALL'}</code>"
+            + (f" ({', '.join(f'S{s:02d}' for s in p['seasons'])})" if p["seasons"] else ""),
+            parse_mode="HTML",
+        )
+        _register_bg_task(
+            "chcrawl",
+            run_channel_crawler(skind, title_filter=t_filt, force_recheck=bool(t_filt), target_seasons=p["seasons"], target_eps=p["episodes"]),
+        )
+        raise events.StopPropagation
+
+    if cmd in (".hlsearch", ".tvsearch"):
+        if not arg:
+            await client.send_message("me", f"Usage: <code>{cmd} breaking bad</code>", parse_mode="HTML")
+            raise events.StopPropagation
+        skind = "hislordship" if cmd == ".hlsearch" else "series"
+        hits = await _chcrawl_collect_catalog(skind, title_filter=arg)
+        if not hits:
+            await client.send_message("me", f"⚠️ No links found in <code>{skind.upper()}</code> for <code>{arg}</code>.", parse_mode="HTML")
+        else:
+            msg_lines = [f"🔍 <b>{skind.upper()} Matches for <code>{arg}</code> ({len(hits)}):</b>"] + [
+                f"• <b>{h['title']}</b> — <code>{h['url']}</code>" for h in hits[:12]
+            ]
+            await client.send_message("me", "\n".join(msg_lines), parse_mode="HTML")
+        raise events.StopPropagation
+
+
+     
     if cmd == ".chget":
         if not arg:
             await client.send_message("me", "Usage: <code>.chget ozark</code> or <code>.chget accused s1</code> or <code>.chget accused s1-s2</code>", parse_mode="HTML")
