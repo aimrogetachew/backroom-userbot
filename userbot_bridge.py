@@ -5600,6 +5600,7 @@ async def run_channel_crawler(
     CHCRAWL_RUNNING, CHCRAWL_STOP = True, False
     LIVE_STATUS["chcrawl"] = f"Crawling {title_filter or source_kind}"
     shows_done, shows_skipped, shows_opened, files_copied, files_skipped = 0, 0, 0, 0, 0
+    stop_note = ""
     try:
         items = await _chcrawl_collect_catalog(source_kind=source_kind, title_filter=title_filter)
         if not items:
