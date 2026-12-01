@@ -1099,7 +1099,135 @@ def get_season_episode_numbers(slug_key: str, season_prefix: str) -> list:
     conn.close()
     return sorted({episode_num_from_tag(r[0]) for r in rows if episode_num_from_tag(r[0]) > 0})
 
+def _split_oversized_arcs(arcs: list, max_span: int = MAX_EPS_PER_ARC) -> list:
+    out = []
+    for a in arcs:
+        s, e = int(a["start_ep"]), int(a["end_ep"])
+        lbl = str(a["label"]).strip()
+        is_f = bool(a.get("is_filler"))
+        if is_f and not lbl.upper().startswith("FILLER:"):
+            lbl = f"FILLER: {lbl}"
+        if (e - s + 1) <= max_span:
+            out.append({"label": lbl, "start_ep": s, "end_ep": e, "is_filler": is_f})
+        else:
+            part, cur = 1, s
+            while cur <= e:
+                nxt = min(e, cur + max_span - 1)
+                out.append({"label": f"{lbl} (Pt {part})", "start_ep": cur, "end_ep": nxt, "is_filler": is_f})
+                cur = nxt + 1
+                part += 1
+    return out
 
+
+def _chunk_fallback_arcs(min_ep: int, max_ep: int, step: int = 25) -> list:
+    arcs, cur = [], min_ep
+    while cur <= max_ep:
+        end = min(max_ep, cur + step - 1)
+        arcs.append({"label": "Episodes", "start_ep": cur, "end_ep": end, "is_filler": False})
+        cur = end + 1
+    return arcs
+
+
+async def _fetch_jikan_filler_eps(title: str, max_pages: int = 12) -> set:
+    fillers = set()
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                f"https://api.jikan.moe/v4/anime?q={quote_plus(title)}&limit=1", timeout=8
+            ) as r:
+                if r.status != 200:
+                    return fillers
+                data = (await r.json()).get("data") or []
+                mal_id = data[0].get("mal_id") if data else None
+            if not mal_id:
+                return fillers
+            for page in range(1, max_pages + 1):
+                async with session.get(
+                    f"https://api.jikan.moe/v4/anime/{mal_id}/episodes?page={page}", timeout=8
+                ) as er:
+                    if er.status != 200:
+                        break
+                    jd = await er.json()
+                    for ep in (jd.get("data") or []):
+                        if (ep.get("filler") or ep.get("recap")) and str(ep.get("mal_id") or "").isdigit():
+                            fillers.add(int(ep["mal_id"]))
+                    if not (jd.get("pagination") or {}).get("has_next_page"):
+                        break
+                await asyncio.sleep(0.4)
+    except Exception:
+        pass
+    return fillers
+
+
+async def get_or_build_season_arcs(slug_key: str, season_code: str, title: str, available_eps: list, force_rebuild: bool = False) -> list:
+    sc = season_code.upper()
+    if not available_eps:
+        return []
+    min_ep, max_ep = available_eps[0], available_eps[-1]
+    avail_set = set(available_eps)
+
+    conn = sqlite3.connect("storage_index.db")
+    cached = [] if force_rebuild else conn.execute(
+        "SELECT arc_idx, label, start_ep, end_ep, is_filler FROM series_episode_arcs "
+        "WHERE slug_key=? AND season_code=? ORDER BY arc_idx ASC",
+        (slug_key, sc)
+    ).fetchall()
+    conn.close()
+
+    if cached and cached[-1][3] >= max_ep:
+        arcs = [
+            {"arc_idx": r[0], "label": r[1], "start_ep": r[2], "end_ep": r[3], "is_filler": bool(r[4])}
+            for r in cached
+        ]
+    else:
+        meta = await fetch_meta(title, force_type="series")
+        is_anime = detect_category(title, "", meta) == "anime"
+        raw_arcs = []
+
+        if is_anime and GEMINI_KEYS:
+            filler_eps = await _fetch_jikan_filler_eps(meta.get("public_title") or title)
+            filler_hint = sorted(list(filler_eps))[:180]
+            prompt = (
+                f'Break the anime "{meta.get("public_title") or title}" ({sc}, episodes {min_ep} to {max_ep}) '
+                f'into chronological story arcs and filler arcs with NO gaps and NO overlaps. '
+                f'Prefix pure filler arcs with "FILLER: ". Keep labels concise (max 28 chars). '
+                f'Known filler episode numbers: {filler_hint}. '
+                f'Return JSON array: [{{"label":"Arc Name","start_ep":1,"end_ep":20,"is_filler":false}}]'
+            )
+            ai_arcs = await ask_gemini_json(prompt, cache_key=None if force_rebuild else f"arcs:{slug_key}:{sc}:{max_ep}")
+            if isinstance(ai_arcs, list):
+                valid = [
+                    a for a in ai_arcs
+                    if isinstance(a, dict) and a.get("label")
+                    and str(a.get("start_ep", "")).isdigit()
+                    and str(a.get("end_ep", "")).isdigit()
+                    and int(a["start_ep"]) <= int(a["end_ep"])
+                ]
+                if valid:
+                    valid.sort(key=lambda x: int(x["start_ep"]))
+                    raw_arcs = _split_oversized_arcs(valid)
+                    if raw_arcs and raw_arcs[-1]["end_ep"] < max_ep:
+                        raw_arcs.extend(_chunk_fallback_arcs(raw_arcs[-1]["end_ep"] + 1, max_ep, step=25))
+
+        if not raw_arcs:
+            raw_arcs = _chunk_fallback_arcs(min_ep, max_ep, step=25)
+
+        conn = sqlite3.connect("storage_index.db")
+        conn.execute("DELETE FROM series_episode_arcs WHERE slug_key=? AND season_code=?", (slug_key, sc))
+        arcs = []
+        for idx, a in enumerate(raw_arcs, 1):
+            conn.execute(
+                "INSERT INTO series_episode_arcs (slug_key, season_code, arc_idx, label, start_ep, end_ep, is_filler) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (slug_key, sc, idx, a["label"], a["start_ep"], a["end_ep"], int(a["is_filler"]))
+            )
+            arcs.append({"arc_idx": idx, **a})
+        conn.commit()
+        conn.close()
+
+    return [a for a in arcs if any(ep in avail_set for ep in range(a["start_ep"], a["end_ep"] + 1))]
+
+  
 def get_season_messages_for_slug(slug_key: str, season_prefix: str, variant_filter: str = None, start_ep: int = 0, end_ep: int = 0) -> list:
     _hydrate_slug_from_mirror(slug_key, season_prefix)
     conn = sqlite3.connect("storage_index.db")
