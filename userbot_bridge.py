@@ -1020,7 +1020,76 @@ def episode_num_from_tag(ep_tag: str) -> int:
     m = re.match(r"^S\d{2}E(\d{1,4})$", (ep_tag or "").upper().strip())
     return int(m.group(1)) if m else 0
 
+def _hydrate_slug_from_mirror(slug_key: str, season_prefix: str = ""):
+    """Self-heals indexed_files_v4 from media_mirror & title aliases so tapping a Season button never falsely returns 0 files."""
+    if not slug_key:
+        return
+    conn = sqlite3.connect("storage_index.db")
+    try:
+        q = "SELECT 1 FROM indexed_files_v4 WHERE slug_key=? AND message_id > 0"
+        params = [slug_key]
+        if season_prefix:
+            q += " AND ep_tag LIKE ?"
+            params.append(f"{season_prefix.upper()}%")
+        if conn.execute(q + " LIMIT 1", params).fetchone():
+            return
+
+        cand_titles = set()
+        for (ct, pub) in conn.execute(
+            "SELECT clean_title, public_title FROM series_index_cards WHERE slug_key=?", (slug_key,)
+        ).fetchall():
+            for t in (ct, pub):
+                nt = normalize_title_key(t or "")
+                if nt and nt != "unknown":
+                    cand_titles.add(nt)
+                    no_the = re.sub(r"^the\s+", "", nt).strip()
+                    if no_the and no_the != "unknown":
+                        cand_titles.add(no_the)
+
+        for (ct,) in conn.execute(
+            "SELECT DISTINCT clean_title FROM media_mirror WHERE msg_id > 0 AND ep_tag LIKE 'S%E%'"
+        ).fetchall():
+            if not ct or ct == "unknown":
+                continue
+            nt_no_the = re.sub(r"^the\s+", "", ct).strip()
+            if make_slug_key(ct) == slug_key or (nt_no_the and make_slug_key(nt_no_the) == slug_key):
+                cand_titles.add(ct)
+
+        if not cand_titles:
+            return
+
+        alias_list = sorted(cand_titles)
+        ph = ",".join("?" for _ in alias_list)
+        conn.execute(
+            f"UPDATE indexed_files_v4 SET slug_key=? WHERE clean_title IN ({ph}) AND message_id > 0",
+            [slug_key, *alias_list]
+        )
+        mm_rows = conn.execute(
+            f"SELECT channel_id, msg_id, clean_title, ep_tag, res_tag, variant_key, audio_tier, raw_filename "
+            f"FROM media_mirror WHERE msg_id > 0 AND ep_tag LIKE 'S%E%' AND clean_title IN ({ph})",
+            alias_list
+        ).fetchall()
+        if mm_rows:
+            conn.executemany(
+                "INSERT OR IGNORE INTO indexed_files_v4 "
+                "(channel_id, message_id, clean_title, slug_key, ep_tag, res_tag, variant_key, audio_tier, file_name) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        r[0], r[1], r[2], slug_key,
+                        (r[3] or "S01E01").upper(), (r[4] or "STD").upper(),
+                        (r[5] or r[4] or "STD").upper(), int(r[6] or 1), r[7] or r[2]
+                    )
+                    for r in mm_rows
+                ]
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def get_season_episode_numbers(slug_key: str, season_prefix: str) -> list:
+    _hydrate_slug_from_mirror(slug_key, season_prefix)
     conn = sqlite3.connect("storage_index.db")
     rows = conn.execute(
         "SELECT DISTINCT ep_tag FROM indexed_files_v4 "
@@ -1030,132 +1099,9 @@ def get_season_episode_numbers(slug_key: str, season_prefix: str) -> list:
     conn.close()
     return sorted({episode_num_from_tag(r[0]) for r in rows if episode_num_from_tag(r[0]) > 0})
 
-def _split_oversized_arcs(arcs: list, max_span: int = MAX_EPS_PER_ARC) -> list:
-    out = []
-    for a in arcs:
-        s, e = int(a["start_ep"]), int(a["end_ep"])
-        lbl = str(a["label"]).strip()
-        is_f = bool(a.get("is_filler"))
-        if is_f and not lbl.upper().startswith("FILLER:"):
-            lbl = f"FILLER: {lbl}"
-        if (e - s + 1) <= max_span:
-            out.append({"label": lbl, "start_ep": s, "end_ep": e, "is_filler": is_f})
-        else:
-            part, cur = 1, s
-            while cur <= e:
-                nxt = min(e, cur + max_span - 1)
-                out.append({"label": f"{lbl} (Pt {part})", "start_ep": cur, "end_ep": nxt, "is_filler": is_f})
-                cur = nxt + 1
-                part += 1
-    return out
-
-def _chunk_fallback_arcs(min_ep: int, max_ep: int, step: int = 25) -> list:
-    arcs, cur = [], min_ep
-    while cur <= max_ep:
-        end = min(max_ep, cur + step - 1)
-        arcs.append({"label": "Episodes", "start_ep": cur, "end_ep": end, "is_filler": False})
-        cur = end + 1
-    return arcs
-
-async def _fetch_jikan_filler_eps(title: str, max_pages: int = 12) -> set:
-    fillers = set()
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                f"https://api.jikan.moe/v4/anime?q={quote_plus(title)}&limit=1", timeout=8
-            ) as r:
-                if r.status != 200:
-                    return fillers
-                data = (await r.json()).get("data") or []
-                mal_id = data[0].get("mal_id") if data else None
-            if not mal_id:
-                return fillers
-            for page in range(1, max_pages + 1):
-                async with session.get(
-                    f"https://api.jikan.moe/v4/anime/{mal_id}/episodes?page={page}", timeout=8
-                ) as er:
-                    if er.status != 200:
-                        break
-                    jd = await er.json()
-                    for ep in (jd.get("data") or []):
-                        if (ep.get("filler") or ep.get("recap")) and str(ep.get("mal_id") or "").isdigit():
-                            fillers.add(int(ep["mal_id"]))
-                    if not (jd.get("pagination") or {}).get("has_next_page"):
-                        break
-                await asyncio.sleep(0.4)
-    except Exception:
-        pass
-    return fillers
-
-async def get_or_build_season_arcs(slug_key: str, season_code: str, title: str, available_eps: list, force_rebuild: bool = False) -> list:
-    sc = season_code.upper()
-    if not available_eps:
-        return []
-    min_ep, max_ep = available_eps[0], available_eps[-1]
-    avail_set = set(available_eps)
-
-    conn = sqlite3.connect("storage_index.db")
-    cached = [] if force_rebuild else conn.execute(
-        "SELECT arc_idx, label, start_ep, end_ep, is_filler FROM series_episode_arcs "
-        "WHERE slug_key=? AND season_code=? ORDER BY arc_idx ASC",
-        (slug_key, sc)
-    ).fetchall()
-    conn.close()
-
-    if cached and cached[-1][3] >= max_ep:
-        arcs = [
-            {"arc_idx": r[0], "label": r[1], "start_ep": r[2], "end_ep": r[3], "is_filler": bool(r[4])}
-            for r in cached
-        ]
-    else:
-        meta = await fetch_meta(title, force_type="series")
-        is_anime = detect_category(title, "", meta) == "anime"
-        raw_arcs = []
-
-        if is_anime and GEMINI_KEYS:
-            filler_eps = await _fetch_jikan_filler_eps(meta.get("public_title") or title)
-            filler_hint = sorted(list(filler_eps))[:180]
-            prompt = (
-                f'Break the anime "{meta.get("public_title") or title}" ({sc}, episodes {min_ep} to {max_ep}) '
-                f'into chronological story arcs and filler arcs with NO gaps and NO overlaps. '
-                f'Prefix pure filler arcs with "FILLER: ". Keep labels concise (max 28 chars). '
-                f'Known filler episode numbers: {filler_hint}. '
-                f'Return JSON array: [{{"label":"Arc Name","start_ep":1,"end_ep":20,"is_filler":false}}]'
-            )
-            ai_arcs = await ask_gemini_json(prompt, cache_key=None if force_rebuild else f"arcs:{slug_key}:{sc}:{max_ep}")
-            if isinstance(ai_arcs, list):
-                valid = [
-                    a for a in ai_arcs
-                    if isinstance(a, dict) and a.get("label")
-                    and str(a.get("start_ep", "")).isdigit()
-                    and str(a.get("end_ep", "")).isdigit()
-                    and int(a["start_ep"]) <= int(a["end_ep"])
-                ]
-                if valid:
-                    valid.sort(key=lambda x: int(x["start_ep"]))
-                    raw_arcs = _split_oversized_arcs(valid)
-                    if raw_arcs and raw_arcs[-1]["end_ep"] < max_ep:
-                        raw_arcs.extend(_chunk_fallback_arcs(raw_arcs[-1]["end_ep"] + 1, max_ep, step=25))
-
-        if not raw_arcs:
-            raw_arcs = _chunk_fallback_arcs(min_ep, max_ep, step=25)
-
-        conn = sqlite3.connect("storage_index.db")
-        conn.execute("DELETE FROM series_episode_arcs WHERE slug_key=? AND season_code=?", (slug_key, sc))
-        arcs = []
-        for idx, a in enumerate(raw_arcs, 1):
-            conn.execute(
-                "INSERT INTO series_episode_arcs (slug_key, season_code, arc_idx, label, start_ep, end_ep, is_filler) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (slug_key, sc, idx, a["label"], a["start_ep"], a["end_ep"], int(a["is_filler"]))
-            )
-            arcs.append({"arc_idx": idx, **a})
-        conn.commit()
-        conn.close()
-
-    return [a for a in arcs if any(ep in avail_set for ep in range(a["start_ep"], a["end_ep"] + 1))]
 
 def get_season_messages_for_slug(slug_key: str, season_prefix: str, variant_filter: str = None, start_ep: int = 0, end_ep: int = 0) -> list:
+    _hydrate_slug_from_mirror(slug_key, season_prefix)
     conn = sqlite3.connect("storage_index.db")
     rows = conn.execute(
         "SELECT channel_id, message_id, ep_tag, upper(variant_key), upper(res_tag), audio_tier "
@@ -1179,7 +1125,9 @@ def get_season_messages_for_slug(slug_key: str, season_prefix: str, variant_filt
     ordered = sorted(picked.values(), key=lambda x: (x[0], x[4]))
     return [(x[1], x[2], x[3], x[4], x[5]) for x in ordered]
 
+
 def get_available_season_variants(slug_key: str, season_prefix: str, start_ep: int = 0, end_ep: int = 0) -> list:
+    _hydrate_slug_from_mirror(slug_key, season_prefix)
     conn = sqlite3.connect("storage_index.db")
     rows = conn.execute(
         "SELECT ep_tag, upper(variant_key), upper(res_tag) FROM indexed_files_v4 "
@@ -2364,8 +2312,106 @@ async def _sync_existing_index_cards_from_channel(index_ch: int) -> dict:
                 pass
     return found
 
-async def update_series_index_card(meta: dict, ep_tag: str = "S01E01", force_resend: bool = False, linked_movies: list = None):
-    """Poster + Clean Inline Buttons Series Card (1 balanced bot/series, strictly series-only, includes linked franchise movies)."""
+async def _resolve_landscape_art_url(meta: dict) -> str:
+    """Always prefers 16:9 widescreen TMDB backdrop for Series Index Cards (falls back to poster_url only if no backdrop exists)."""
+    if meta.get("backdrop_url"):
+        return meta["backdrop_url"]
+    if TMDB_API_KEY:
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with TMDB_SEMAPHORE:
+                    tid = meta.get("tmdb_id")
+                    if tid:
+                        async with session.get(f"https://api.themoviedb.org/3/tv/{tid}?api_key={TMDB_API_KEY}", timeout=5) as r:
+                            if r.status == 200:
+                                bp = (await r.json()).get("backdrop_path")
+                                if bp:
+                                    url = f"https://image.tmdb.org/t/p/w780{bp}"
+                                    meta["backdrop_url"] = url
+                                    return url
+                    q = clean_for_movie_lookup(meta.get("public_title") or meta.get("title") or "")
+                    if q:
+                        async with session.get(f"https://api.themoviedb.org/3/search/tv?api_key={TMDB_API_KEY}&query={quote_plus(q)}", timeout=5) as r:
+                            if r.status == 200:
+                                hit = next((x for x in ((await r.json()).get("results") or []) if x.get("backdrop_path")), None)
+                                if hit:
+                                    url = f"https://image.tmdb.org/t/p/w780{hit['backdrop_path']}"
+                                    meta["backdrop_url"] = url
+                                    return url
+        except Exception:
+            pass
+    return meta.get("poster_url") or ""
+
+
+def _unify_series_slug_in_db(canonical_clean_t: str, canonical_slug: str, alias_titles: list = None):
+    """Unifies slug_key + clean_title across indexed_files_v4 and media_mirror so every stored episode resolves under one slug."""
+    ct = normalize_title_key(canonical_clean_t)
+    if not ct or ct == "unknown" or not canonical_slug:
+        return
+    aliases = {ct}
+    no_the = re.sub(r"^the\s+", "", ct).strip()
+    if no_the and no_the != "unknown":
+        aliases.add(no_the)
+    for a in (alias_titles or []):
+        na = normalize_title_key(a)
+        if na and na != "unknown":
+            aliases.add(na)
+            na_nt = re.sub(r"^the\s+", "", na).strip()
+            if na_nt and na_nt != "unknown":
+                aliases.add(na_nt)
+
+    alias_list = sorted(aliases)
+    slug_list = sorted({canonical_slug} | {make_slug_key(a) for a in alias_list})
+    ph_t = ",".join("?" for _ in alias_list)
+    ph_s = ",".join("?" for _ in slug_list)
+
+    conn = sqlite3.connect("storage_index.db")
+    try:
+        conn.execute(
+            f"UPDATE indexed_files_v4 SET slug_key=? WHERE clean_title IN ({ph_t}) OR slug_key IN ({ph_s})",
+            [canonical_slug, *alias_list, *slug_list]
+        )
+        conn.execute(
+            "UPDATE OR IGNORE indexed_files_v4 SET clean_title=? WHERE slug_key=? AND clean_title != ?",
+            (ct, canonical_slug, ct)
+        )
+        mm_rows = conn.execute(
+            f"SELECT channel_id, msg_id, ep_tag, res_tag, variant_key, audio_tier, raw_filename "
+            f"FROM media_mirror WHERE msg_id > 0 AND ep_tag LIKE 'S%E%' AND clean_title IN ({ph_t})",
+            alias_list
+        ).fetchall()
+        if mm_rows:
+            conn.executemany(
+                "INSERT OR IGNORE INTO indexed_files_v4 "
+                "(channel_id, message_id, clean_title, slug_key, ep_tag, res_tag, variant_key, audio_tier, file_name) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        r[0], r[1], ct, canonical_slug,
+                        (r[2] or "S01E01").upper(), (r[3] or "STD").upper(),
+                        (r[4] or r[3] or "STD").upper(), int(r[5] or 1), r[6] or ct
+                    )
+                    for r in mm_rows
+                ]
+            )
+            conn.execute(
+                f"UPDATE media_mirror SET clean_title=? WHERE clean_title IN ({ph_t}) AND clean_title != ?",
+                [ct, *alias_list, ct]
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+async def update_series_index_card(
+    meta: dict,
+    ep_tag: str = "S01E01",
+    force_resend: bool = False,
+    linked_movies: list = None,
+    alias_titles: list = None,
+    upgrade_to_landscape: bool = True
+):
+    """16:9 Landscape Series Index Card — strictly verified seasons only (zero empty Season buttons)."""
     if not BOT_POOL:
         return "skipped"
     if not ep_tag or not re.match(r"^S\d{2}E\d{2,4}$", ep_tag.upper()):
@@ -2376,33 +2422,53 @@ async def update_series_index_card(meta: dict, ep_tag: str = "S01E01", force_res
 
     pub = meta.get("public_title") or "Series"
     clean_t, slug = normalize_title_key(pub), make_slug_key(pub)
+    if clean_t == "unknown":
+        return "not_series"
+
     ab = assign_bot_for_series(slug)
     if not ab or not ab.get("username"):
         return "no_bot"
 
-    conn = sqlite3.connect("storage_index.db")
-    row = conn.execute("SELECT index_message_id, seasons_json FROM series_index_cards WHERE slug_key=?", (slug,)).fetchone()
-    emid = row[0] if row else 0
-    sset = set(json.loads(row[1])) if row else set()
-    for (r_s,) in conn.execute(
-        "SELECT DISTINCT substr(ep_tag,1,3) FROM indexed_files_v4 WHERE slug_key=? AND ep_tag LIKE 'S%E%' AND message_id>0",
-        (slug,)
-    ).fetchall():
-        if r_s:
-            sset.add(r_s.upper())
-    if ep_tag and ep_tag.upper().startswith("S"):
-        sset.add(ep_tag.upper()[:3])
+    _unify_series_slug_in_db(clean_t, slug, alias_titles=alias_titles)
 
-    s_list = sorted(list(sset))
+    conn = sqlite3.connect("storage_index.db")
+    row = conn.execute("SELECT index_message_id FROM series_index_cards WHERE slug_key=?", (slug,)).fetchone()
+    emid = row[0] if row else 0
+
+    cand_seasons = [
+        r[0].upper() for r in conn.execute(
+            "SELECT DISTINCT substr(ep_tag,1,3) FROM indexed_files_v4 "
+            "WHERE slug_key=? AND ep_tag LIKE 'S%E%' AND message_id > 0",
+            (slug,)
+        ).fetchall()
+        if r[0] and re.fullmatch(r"S\d{2}", r[0].upper())
+    ]
+
+    # Only include seasons that have live playable files AND non-empty quality variants
+    s_list = sorted([
+        sc for sc in set(cand_seasons)
+        if get_season_episode_numbers(slug, sc) and get_available_season_variants(slug, sc)
+    ])
     if not s_list:
+        if emid:
+            try:
+                await client.delete_messages(index_ch, [emid])
+            except Exception:
+                pass
+            conn.execute("DELETE FROM series_index_cards WHERE slug_key=?", (slug,))
+            conn.commit()
         conn.close()
-        return "no_seasons"
+        return "no_verified_files"
+
     if linked_movies is None:
         linked_movies = _find_linked_movies_for_series(clean_t)
 
-    # Clean 2-column Season buttons + Linked Movie buttons + Brand row
     season_btns = [
-        {"text": f"Season {int(x[1:]) if x[1:].isdigit() else 1:02d}", "url": f"https://t.me/{ab['username']}?start=season_{slug}_{x}", "style": "primary"}
+        {
+            "text": f"Season {int(x[1:]) if x[1:].isdigit() else 1:02d}",
+            "url": f"https://t.me/{ab['username']}?start=season_{slug}_{x}",
+            "style": "primary"
+        }
         for x in s_list
     ]
     rows = [season_btns[i:i + 2] for i in range(0, len(season_btns), 2)]
@@ -2412,7 +2478,7 @@ async def update_series_index_card(meta: dict, ep_tag: str = "S01E01", force_res
         rows.append([{"text": f"🎬 {short_m}", "url": f"https://t.me/{ab['username']}?start=movie_{m_slug}", "style": "primary"}])
     rows.append(GREEN_BRAND_ROW)
 
-    yr_str = f" ({meta['year']})" if meta.get("year") else ""
+    yr_str = f" ({meta['year']})" if meta.get("year") and str(meta["year"]) not in pub else ""
     meta_bar = " • ".join(p for p in [f"🎭 {meta['genres']}" if meta.get("genres") else "", f"⭐ {meta['rating']}" if meta.get("rating") else ""] if p)
     card_text = (
         f"📺 <b>{pub}{yr_str}</b>\n"
@@ -2422,7 +2488,7 @@ async def update_series_index_card(meta: dict, ep_tag: str = "S01E01", force_res
     ).strip()
 
     tok = BOT_POOL[0]["token"]
-    poster_url = meta.get("poster_url") or ""
+    art_url = await _resolve_landscape_art_url(meta)
     markup_json = json.dumps({"inline_keyboard": rows})
     status = "error"
     try:
@@ -2435,6 +2501,21 @@ async def update_series_index_card(meta: dict, ep_tag: str = "S01E01", force_res
 
         async with aiohttp.ClientSession() as s:
             if emid:
+                # Upgrade existing portrait photo to 16:9 landscape in-place via editMessageMedia
+                if upgrade_to_landscape and art_url:
+                    media_obj = json.dumps({"type": "photo", "media": art_url, "caption": card_text, "parse_mode": "HTML"})
+                    async with s.post(f"https://api.telegram.org/bot{tok}/editMessageMedia", data={
+                        "chat_id": index_ch, "message_id": emid, "media": media_obj, "reply_markup": markup_json
+                    }, timeout=12) as r:
+                        rd = await r.json()
+                        if rd.get("ok") or "not modified" in (rd.get("description") or "").lower():
+                            conn.execute(
+                                "INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
+                                (slug, clean_t, pub, index_ch, emid, json.dumps(s_list))
+                            )
+                            conn.commit()
+                            return "updated"
+
                 for method, body_key in (("editMessageCaption", "caption"), ("editMessageText", "text")):
                     async with s.post(f"https://api.telegram.org/bot{tok}/{method}", data={
                         "chat_id": index_ch, "message_id": emid, body_key: card_text,
@@ -2442,15 +2523,17 @@ async def update_series_index_card(meta: dict, ep_tag: str = "S01E01", force_res
                     }, timeout=10) as r:
                         rd = await r.json()
                         if rd.get("ok") or "not modified" in (rd.get("description") or "").lower():
-                            conn.execute("INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
-                                         (slug, clean_t, pub, index_ch, emid, json.dumps(s_list)))
+                            conn.execute(
+                                "INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
+                                (slug, clean_t, pub, index_ch, emid, json.dumps(s_list))
+                            )
                             conn.commit()
                             return "updated"
 
             sent_mid = 0
-            if poster_url:
+            if art_url:
                 async with s.post(f"https://api.telegram.org/bot{tok}/sendPhoto", data={
-                    "chat_id": index_ch, "photo": poster_url, "caption": card_text,
+                    "chat_id": index_ch, "photo": art_url, "caption": card_text,
                     "parse_mode": "HTML", "reply_markup": markup_json
                 }, timeout=12) as r:
                     d = await r.json()
@@ -2465,8 +2548,10 @@ async def update_series_index_card(meta: dict, ep_tag: str = "S01E01", force_res
                     if d.get("ok"):
                         sent_mid = d["result"]["message_id"]
             if sent_mid:
-                conn.execute("INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
-                             (slug, clean_t, pub, index_ch, sent_mid, json.dumps(s_list)))
+                conn.execute(
+                    "INSERT OR REPLACE INTO series_index_cards VALUES (?, ?, ?, ?, ?, ?)",
+                    (slug, clean_t, pub, index_ch, sent_mid, json.dumps(s_list))
+                )
                 conn.commit()
                 status = "created"
     except Exception:
@@ -2475,13 +2560,15 @@ async def update_series_index_card(meta: dict, ep_tag: str = "S01E01", force_res
         conn.close()
     return status
 
-async def _consolidate_existing_series_files(clean_t: str, pub_title: str, meta: dict, target_seasons: list = None) -> dict:
-    """
-    Advanced Cross-Channel Audit & Forwarding for Refill:
-    Checks EVERY storage channel in media_mirror + FTS5 for existing episodes of `pub_title`.
-    If found in another channel and missing from the canonical channel, forwards/copies them cleanly
-    into the canonical storage channel and indexes them before queueing any missing downloads!
-    """
+
+async def _consolidate_existing_series_files(
+    clean_t: str,
+    pub_title: str,
+    meta: dict,
+    target_seasons: list = None,
+    alias_titles: list = None
+) -> dict:
+    """Audits EVERY storage channel for existing episodes, forwards missing ones into the canonical channel, and unifies slugs."""
     reg_cids = {int(r[0]) for r in get_all_registered_storage_channels(include_disabled=False)}
     ch_map = load_all_channels_from_db()
     ich = SERIES_INDEX_CHANNEL or ch_map.get("series_index", 0)
@@ -2494,29 +2581,39 @@ async def _consolidate_existing_series_files(clean_t: str, pub_title: str, meta:
     slug = make_slug_key(clean_t)
     season_filter = {int(s) for s in target_seasons} if target_seasons else None
 
+    search_keys = {clean_t}
+    no_the = re.sub(r"^the\s+", "", clean_t).strip()
+    if no_the and no_the != "unknown":
+        search_keys.add(no_the)
+    for a in (alias_titles or []):
+        na = normalize_title_key(a)
+        if na and na != "unknown":
+            search_keys.add(na)
+
     conn = sqlite3.connect("storage_index.db")
-    # 1. Exact clean_title / slug / LIKE match in media_mirror across ALL channels
-    rows = conn.execute(
-        "SELECT channel_id, msg_id, raw_filename, caption, ep_tag, res_tag, variant_key, audio_tier, file_size "
-        "FROM media_mirror WHERE clean_title=? OR clean_title LIKE ?",
-        (clean_t, f"%{clean_t}%")
-    ).fetchall()
+    rows, seen_cm = [], set()
+    for sk in search_keys:
+        for r in conn.execute(
+            "SELECT channel_id, msg_id, raw_filename, caption, ep_tag, res_tag, variant_key, audio_tier, file_size "
+            "FROM media_mirror WHERE clean_title=? OR clean_title LIKE ?",
+            (sk, f"%{sk}%")
+        ).fetchall():
+            if (r[0], r[1]) not in seen_cm:
+                seen_cm.add((r[0], r[1]))
+                rows.append(r)
     conn.close()
 
-    # 2. Also add FTS5 hits across ALL channels so variant spellings/filenames are never missed
-    seen_cm = {(r[0], r[1]) for r in rows}
     for h in search_all_channels_fts(pub_title, limit=250):
         if (h["channel_id"], h["msg_id"]) not in seen_cm:
             seen_cm.add((h["channel_id"], h["msg_id"]))
             rows.append((h["channel_id"], h["msg_id"], h["file_name"], "", h["ep"], h["res"], h["variant"], 1, int(h["size_mb"] * 1048576)))
 
-    found_existing = []
-    canonical_have = set()
+    found_existing, canonical_have = [], set()
     for cid, mid, rfn, cap, ep, rt, vk, at, sz in rows:
         if cid not in reg_cids:
             continue
         comb = f"{rfn or ''}\n{cap or ''}"
-        if not is_strict_title_and_year_match(comb, clean_t):
+        if not any(is_strict_title_and_year_match(comb, sk) for sk in search_keys):
             continue
         true_ep = extract_season_ep_tag(comb, ep[:3] if (ep and ep.startswith("S")) else "S01")
         if not re.match(r"^S(\d{2})E(\d{2,4})$", true_ep):
@@ -2532,12 +2629,11 @@ async def _consolidate_existing_series_files(clean_t: str, pub_title: str, meta:
         found_existing.append((cid, mid, rfn, cap, true_ep, rt or "STD", final_vk, at or 1, sz or 0))
 
     forwarded_count = 0
-    tok = _pick_admin_bot_token()
+    tok = pick_bot_for_role("series").get("token") or BOT_TOKEN
     async with aiohttp.ClientSession() as session:
         for cid, mid, rfn, cap, true_ep, rt, final_vk, at, sz in found_existing:
             if cid == canonical_cid or (true_ep, final_vk) in canonical_have:
                 continue
-            # Forward/copy existing file cleanly from other storage channel into canonical channel
             new_mid = 0
             if tok:
                 cp = await _bot_api_post(session, tok, "copyMessage", {
@@ -2567,6 +2663,7 @@ async def _consolidate_existing_series_files(clean_t: str, pub_title: str, meta:
                 forwarded_count += 1
                 await asyncio.sleep(0.45)
 
+    _unify_series_slug_in_db(clean_t, slug, alias_titles=list(search_keys))
     return {
         "found_files": len(found_existing),
         "forwarded_files": forwarded_count,
@@ -2574,30 +2671,96 @@ async def _consolidate_existing_series_files(clean_t: str, pub_title: str, meta:
         "slug": slug
     }
 
-async def refill_series_advanced(target_title: str = None, target_season: int = None, scan_first: bool = True) -> dict:
+
+async def _refill_series_from_channel_resources(
+    pub_title: str,
+    clean_t: str,
+    meta: dict,
+    target_seasons: list = None,
+    target_eps: set = None
+) -> dict:
+    """Pulls missing episodes from TV_Series_Index / TVSeries_Home / All_Anime_Home with season filtering & lock safety."""
+    global CHCRAWL_RUNNING, CHCRAWL_STOP
+    if CHCRAWL_RUNNING:
+        return {"copied": 0, "blocked": True, "note": "channel crawler already active (continuing via bots)"}
+    CHCRAWL_RUNNING, CHCRAWL_STOP = True, False
+    try:
+        is_anime = detect_category(pub_title, "", {**meta, "is_series": True}) == "anime"
+        source_kind = "anime" if is_anime else "all"
+        entries = await _chcrawl_collect_catalog(source_kind=source_kind, title_filter=pub_title)
+        if not entries and is_anime:
+            entries = await _chcrawl_collect_catalog(source_kind="all", title_filter=pub_title)
+        if not entries:
+            return {"copied": 0, "blocked": False, "note": ""}
+
+        strict_entries = [
+            e for e in entries
+            if normalize_title_key(e["title"]) == clean_t
+            or score_title_match(e["title"], pub_title, expected_media_type="series") >= 75.0
+        ]
+        if not strict_entries:
+            return {"copied": 0, "blocked": False, "note": ""}
+
+        total_copied, blocked, note = 0, False, ""
+        for entry in strict_entries[:2]:
+            res = await _chcrawl_crawl_single_show(
+                entry,
+                force_recheck=True,
+                target_seasons=target_seasons,
+                target_eps=target_eps
+            )
+            total_copied += int(res.get("copied", 0))
+            st = res.get("status", "")
+            if st == "DAILY_JOIN_LIMIT":
+                blocked, note = True, "channel join daily cap reached (continuing via bots)"
+                break
+            if st.startswith("FLOOD_LONG:") or st == "STOPPED":
+                blocked, note = True, f"channel crawl paused ({st})"
+                break
+            await asyncio.sleep(1.0)
+
+        _unify_series_slug_in_db(clean_t, make_slug_key(clean_t), alias_titles=[pub_title])
+        return {"copied": total_copied, "blocked": blocked, "note": note}
+    finally:
+        CHCRAWL_RUNNING = False
+
+
+async def refill_series_advanced(
+    target_title: str = None,
+    target_season: int = None,
+    target_seasons: list = None,
+    target_eps: list = None,
+    scan_first: bool = True,
+    use_channel_resources: bool = True,
+    use_bot_resources: bool = True
+) -> dict:
     """
-    Advanced Refill Engine:
-    - Works for ALL series (`target_title=None`), a SINGLE series (`refill teen wolf`),
-      or a SINGLE series + season (`refill teen wolf season 1`).
-    - Step 1: Scans all registered storage channels first so existing files are 100% indexed.
-    - Step 2: Audits EVERY storage channel for existing episodes & forwards/consolidates found files cleanly.
-    - Step 3: Compares against official full-series catalog and queues ONLY missing seasons/episodes across all sources.
-    - Step 4: Updates Series Index Card (strictly series-only).
+    3-Tier Advanced Refill Engine (Single Series, Specific Seasons/Episodes, or ALL Series):
+    Tier 1: Storage Consolidation across ALL channels
+    Tier 2: Channel Resources (TV_Series_Index / TVSeries_Home / All_Anime_Home)
+    Tier 3: Resource Search Bot Pool (TITLE_QUEUE)
+    Refreshes 16:9 Landscape Series Index Cards immediately with zero empty Season buttons.
     """
     global REFILL_RUNNING
     if REFILL_RUNNING:
-        return {"ok": False, "summary": "⏳ An advanced refill is already running. Please wait until it finishes."}
+        return {"ok": False, "summary": "⏳ An advanced refill is already running. Wait for it to finish or send <code>Stop everything</code>."}
     REFILL_RUNNING = True
     try:
         if scan_first:
             await scan_all_channels_detailed("all", force_full=False, silent=True)
 
-        targets = []  # [(clean_t, pub_title, meta, eps_set)]
+        req_seasons_list = sorted({int(s) for s in (target_seasons or []) if str(s).isdigit()})
+        if target_season is not None and int(target_season) not in req_seasons_list:
+            req_seasons_list.append(int(target_season))
+            req_seasons_list.sort()
+        req_eps_set = {int(e) for e in (target_eps or []) if str(e).isdigit()} or None
+
+        targets = []
         if target_title:
             meta = await fetch_meta(target_title, force_type="series")
             pub = meta.get("public_title") or target_title.title()
             ct = normalize_title_key(pub)
-            targets.append((ct, pub, meta, set()))
+            targets.append((ct, pub, {**meta, "is_series": True}, [target_title, ct]))
         else:
             conn = sqlite3.connect("storage_index.db")
             rows = conn.execute(
@@ -2605,24 +2768,40 @@ async def refill_series_advanced(target_title: str = None, target_season: int = 
                 "UNION SELECT clean_title, ep_tag FROM indexed_files_v4 WHERE ep_tag LIKE 'S%E%' AND message_id>0"
             ).fetchall()
             conn.close()
-            smap = {}
+            raw_map = {}
             for ct, ep in rows:
                 if ct and ct != "unknown" and re.match(r"^S\d{2}E\d{2,4}$", (ep or "").upper()):
-                    smap.setdefault(ct, set()).add(ep.upper())
-            for ct, eps in sorted(smap.items()):
+                    raw_map.setdefault(ct, set()).add(ep.upper())
+
+            merged = {}
+            for ct, eps in sorted(raw_map.items()):
                 ok_s, meta = await is_verified_series_for_index(ct, eps)
-                if ok_s:
-                    targets.append((ct, meta.get("public_title") or ct.title(), meta, eps))
+                if not ok_s:
+                    continue
+                pub = meta.get("public_title") or ct.title()
+                canon_ct = normalize_title_key(pub)
+                if not canon_ct or canon_ct == "unknown":
+                    canon_ct = ct
+                canon_slug = make_slug_key(canon_ct)
+                ent = merged.setdefault(canon_slug, {"ct": canon_ct, "pub": pub, "meta": {**meta, "is_series": True}, "aliases": set()})
+                ent["aliases"].add(ct)
+            for ent in merged.values():
+                targets.append((ent["ct"], ent["pub"], ent["meta"], list(ent["aliases"])))
 
-        total_found, total_forwarded, queued_items = 0, 0, []
-        lines = [
-            "🔁 <b>Advanced Series Refill Report</b>"
-            + (f" — <code>{target_title}</code>" + (f" (Season {int(target_season):02d})" if target_season else " (Full Series)") if target_title else " — <code>ALL SERIES</code>")
-        ]
+        total_found, total_forwarded, total_ch_copied = 0, 0, 0
+        queued_items, ch_blocked_note = [], ""
+        channel_crawl_blocked = not use_channel_resources
 
-        for ct, pub, meta, _ in targets:
-            seasons_filter = [int(target_season)] if target_season is not None else None
-            cons = await _consolidate_existing_series_files(ct, pub, meta, target_seasons=seasons_filter)
+        scope_str = (
+            f" — <code>{target_title}</code>"
+            + (f" ({', '.join(f'S{s:02d}' for s in req_seasons_list)})" if req_seasons_list else " (Full Series)")
+            if target_title else " — <code>ALL SERIES</code>"
+        )
+        lines = [f"🔁 <b>Advanced Series Refill Report</b>{scope_str}"]
+
+        for ct, pub, meta, aliases in targets:
+            seasons_filter = req_seasons_list or None
+            cons = await _consolidate_existing_series_files(ct, pub, meta, target_seasons=seasons_filter, alias_titles=aliases)
             total_found += cons["found_files"]
             total_forwarded += cons["forwarded_files"]
 
@@ -2630,187 +2809,257 @@ async def refill_series_advanced(target_title: str = None, target_season: int = 
             off_seasons = cat.get("seasons") or {}
             have_map = get_indexed_seasons_and_eps(ct)
 
-            # Determine exact seasons to inspect
-            if target_season is not None:
-                check_seasons = [int(target_season)]
+            if req_seasons_list:
+                check_seasons = req_seasons_list
             else:
                 check_seasons = sorted(set(off_seasons.keys()) | set(have_map.keys())) or [1]
 
-            # Update Series Index Card immediately with whatever seasons are already verified in storage
+            def _compute_gaps(hmap: dict):
+                whole_s, partial_s = [], {}
+                for sn in check_seasons:
+                    oeps = off_seasons.get(sn) or []
+                    if req_eps_set:
+                        oeps = sorted(req_eps_set)
+                    heps = set(hmap.get(sn, []))
+                    if oeps:
+                        miss = [e for e in oeps if e not in heps]
+                        if not miss:
+                            continue
+                        if len(miss) == len(oeps) and not req_eps_set:
+                            whole_s.append(sn)
+                        else:
+                            partial_s[sn] = (miss, len(oeps))
+                    elif not heps:
+                        whole_s.append(sn)
+                return whole_s, partial_s
+
+            miss_whole, miss_partial = _compute_gaps(have_map)
+
+            # Tier 2: Fill missing seasons/episodes from Channel Resources FIRST
+            ch_copied_now = 0
+            if (miss_whole or miss_partial) and not channel_crawl_blocked:
+                needed_seasons = sorted(set(miss_whole) | set(miss_partial.keys()))
+                ch_res = await _refill_series_from_channel_resources(
+                    pub, ct, meta,
+                    target_seasons=needed_seasons if req_seasons_list else None,
+                    target_eps=req_eps_set
+                )
+                ch_copied_now = ch_res.get("copied", 0)
+                total_ch_copied += ch_copied_now
+                if ch_res.get("blocked"):
+                    channel_crawl_blocked = True
+                    ch_blocked_note = ch_res.get("note", "")
+                if ch_copied_now > 0:
+                    have_map = get_indexed_seasons_and_eps(ct)
+                    miss_whole, miss_partial = _compute_gaps(have_map)
+
+            # Refresh 16:9 Landscape Series Index Card with verified seasons only
             all_have_tags = [f"S{sn:02d}E{en:02d}" for sn, el in have_map.items() for en in el]
             if all_have_tags:
-                await update_series_index_card({**meta, "is_series": True}, sorted(all_have_tags)[0])
+                await update_series_index_card({**meta, "is_series": True}, sorted(all_have_tags)[0], alias_titles=aliases)
 
-            miss_whole_seasons, miss_partial_details = [], []
-            for sn in check_seasons:
-                oeps = off_seasons.get(sn) or []
-                heps = set(have_map.get(sn, []))
-                if oeps:
-                    missing = [e for e in oeps if e not in heps]
-                    if not missing:
-                        continue
-                    if len(missing) == len(oeps):
-                        miss_whole_seasons.append(sn)
-                    else:
-                        TITLE_QUEUE.append((
-                            {
-                                "raw": f"{pub} S{sn:02d}", "title": pub, "year": meta.get("year"),
-                                "media_type": "series", "seasons": [sn], "season": sn,
-                                "episodes": missing, "all_qualities": True, "manual": True
-                            }, True
-                        ))
-                        miss_partial_details.append(f"S{sn:02d} ({len(missing)}/{len(oeps)} eps missing)")
-                        queued_items.append(f"{pub} S{sn:02d} ({len(missing)} eps)")
-                else:
-                    # Official catalog didn't have episode list for this season; queue if season has 0 episodes in storage
-                    if not heps:
-                        miss_whole_seasons.append(sn)
+            # Tier 3: Queue ONLY still-missing seasons/episodes to Resource Search Bots
+            miss_partial_details = []
+            if use_bot_resources:
+                for sn, (missing, total_o) in sorted(miss_partial.items()):
+                    TITLE_QUEUE.append((
+                        {
+                            "raw": f"{pub} S{sn:02d}", "title": pub, "year": meta.get("year"),
+                            "media_type": "series", "seasons": [sn], "season": sn,
+                            "episodes": missing, "all_qualities": True, "manual": True
+                        }, True
+                    ))
+                    miss_partial_details.append(f"S{sn:02d} ({len(missing)}/{total_o} eps)")
+                    queued_items.append(f"{pub} S{sn:02d} ({len(missing)} eps)")
 
-            if miss_whole_seasons:
-                TITLE_QUEUE.append((
-                    {
-                        "raw": f"{pub} S{miss_whole_seasons}", "title": pub, "year": meta.get("year"),
-                        "media_type": "series", "seasons": miss_whole_seasons, "season": miss_whole_seasons[0],
-                        "episodes": None, "all_qualities": True, "manual": True
-                    }, True
-                ))
-                s_lbl = ", ".join(f"S{s:02d}" for s in miss_whole_seasons)
-                queued_items.append(f"{pub} [{s_lbl}]")
+                if miss_whole:
+                    TITLE_QUEUE.append((
+                        {
+                            "raw": f"{pub} S{miss_whole}", "title": pub, "year": meta.get("year"),
+                            "media_type": "series", "seasons": miss_whole, "season": miss_whole[0],
+                            "episodes": None, "all_qualities": True, "manual": True
+                        }, True
+                    ))
+                    s_lbl = ", ".join(f"S{s:02d}" for s in miss_whole)
+                    queued_items.append(f"{pub} [{s_lbl}]")
+            else:
+                for sn, (missing, total_o) in sorted(miss_partial.items()):
+                    miss_partial_details.append(f"S{sn:02d} ({len(missing)}/{total_o} eps left)")
 
-            if target_title or cons["forwarded_files"] > 0 or miss_whole_seasons or miss_partial_details:
-                have_summary = ", ".join(f"S{s:02d}:{len(e)}eps" for s, e in sorted(have_map.items()) if (not seasons_filter or s in seasons_filter)) or "None yet"
-                miss_summary = ", ".join(([f"Full: {','.join(f'S{s:02d}' for s in miss_whole_seasons)}"] if miss_whole_seasons else []) + miss_partial_details) or "Complete ✅"
+            if target_title or cons["forwarded_files"] > 0 or ch_copied_now > 0 or miss_whole or miss_partial_details:
+                have_summary = ", ".join(
+                    f"S{s:02d}:{len(e)}eps" for s, e in sorted(have_map.items())
+                    if (not seasons_filter or s in seasons_filter)
+                ) or "None yet"
+                bot_summary = ", ".join(
+                    ([f"Full: {','.join(f'S{s:02d}' for s in miss_whole)}"] if miss_whole else []) + miss_partial_details
+                ) or "Complete ✅"
                 lines.append(
                     f"📺 <b>{pub}</b>\n"
-                    f"   • Storage Found: <code>{cons['found_files']}</code> file(s) ({have_summary})\n"
-                    f"   • Forwarded to <code>{cons['canonical_channel']}</code>: <code>{cons['forwarded_files']}</code>\n"
-                    f"   • Missing / Queued: <code>{miss_summary}</code>"
+                    f"   • Storage: <code>{cons['found_files']}</code> ({have_summary}) | Consolidated: <code>+{cons['forwarded_files']}</code>\n"
+                    f"   • Channels Filled: <code>+{ch_copied_now}</code> | {'Bots Queued' if use_bot_resources else 'Still Missing'}: <code>{bot_summary}</code>"
                 )
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.35)
 
-        if queued_items:
+        if queued_items and use_bot_resources:
             asyncio.create_task(process_queue())
 
         lines.append(
             f"\n🏁 <b>Summary:</b> Audited <code>{len(targets)}</code> series | "
-            f"Found <code>{total_found}</code> existing file(s) | Forwarded <code>{total_forwarded}</code> | "
-            f"Queued <code>{len(queued_items)}</code> refill job(s)."
+            f"Storage Consolidated: <code>+{total_forwarded}</code> | "
+            f"Channels Filled: <code>+{total_ch_copied}</code> | "
+            f"Queued For Bots: <code>{len(queued_items)}</code> job(s)."
+            + (f"\nℹ️ <i>{ch_blocked_note}</i>" if ch_blocked_note else "")
         )
         return {
             "ok": True,
             "series_audited": len(targets),
             "found_existing": total_found,
             "forwarded": total_forwarded,
+            "channel_filled": total_ch_copied,
             "queued": queued_items,
             "summary": "\n".join(lines[:35])
         }
     finally:
         REFILL_RUNNING = False
 
-async def rebuild_series_index_channel(refill_missing: bool = False, force_recreate_all: bool = False) -> dict:
-    """
-    Detailed Series Index Repopulation (Strictly Series-Only):
-    - Scans ALL registered storage channels (10k-100k+ files).
-    - Uses `is_verified_series_for_index()` so ONLY genuine TV/Anime series get Series Index Cards (NEVER movies!).
-    - Removes any stray movie cards previously in the Series Index channel.
-    - Attaches linked franchise movies to their parent series card.
-    - Optionally runs Advanced Refill (checks/forwards existing files first, then queues missing seasons/episodes).
-    """
-    await scan_all_channels_detailed("all", force_full=False, silent=True)
-    ch_map = load_all_channels_from_db()
-    index_ch = SERIES_INDEX_CHANNEL or ch_map.get("series_index", 0) or await get_or_create_genre_channel("series_index")
-    reg_channels = get_all_registered_storage_channels(include_disabled=False)
 
-    if force_recreate_all:
-        old_ids = [m.id async for m in iter_channel_messages_safe(index_ch, limit=None)]
-        for i in range(0, len(old_ids), 100):
-            try:
-                await client.delete_messages(index_ch, old_ids[i:i + 100])
-                await asyncio.sleep(0.4)
-            except Exception:
-                pass
+async def rebuild_series_index_channel(refill_missing: bool = True, force_recreate_all: bool = False) -> dict:
+    """
+    Full Series Index Rebuild (16:9 Landscape) + Zero-Empty Cleanup + 3-Tier Auto-Refill.
+    """
+    global REBUILD_RUNNING
+    if REBUILD_RUNNING:
+        return {"cards": 0, "summary": "⏳ Index rebuild is already running."}
+    REBUILD_RUNNING = True
+    try:
+        await scan_all_channels_detailed("all", force_full=False, silent=True)
+        ch_map = load_all_channels_from_db()
+        index_ch = SERIES_INDEX_CHANNEL or ch_map.get("series_index", 0) or await get_or_create_genre_channel("series_index")
+        reg_channels = get_all_registered_storage_channels(include_disabled=False)
+
+        if force_recreate_all:
+            old_ids = [m.id async for m in iter_channel_messages_safe(index_ch, limit=None)]
+            for i in range(0, len(old_ids), 100):
+                try:
+                    await client.delete_messages(index_ch, old_ids[i:i + 100])
+                    await asyncio.sleep(0.4)
+                except Exception:
+                    pass
+            conn = sqlite3.connect("storage_index.db")
+            conn.execute("DELETE FROM series_index_cards")
+            conn.execute("DELETE FROM series_bot_assignments")
+            conn.commit()
+            conn.close()
+            existing_cards = {}
+        else:
+            existing_cards = await _sync_existing_index_cards_from_channel(index_ch)
+
         conn = sqlite3.connect("storage_index.db")
-        conn.execute("DELETE FROM series_index_cards")
-        conn.execute("DELETE FROM series_bot_assignments")
-        conn.commit()
+        rows = conn.execute(
+            "SELECT DISTINCT clean_title, ep_tag FROM media_mirror WHERE ep_tag LIKE 'S%E%' "
+            "UNION SELECT DISTINCT clean_title, ep_tag FROM indexed_files_v4 WHERE ep_tag LIKE 'S%E%' AND message_id>0"
+        ).fetchall()
         conn.close()
-        existing_cards = {}
-    else:
-        existing_cards = await _sync_existing_index_cards_from_channel(index_ch)
 
-    conn = sqlite3.connect("storage_index.db")
-    rows = conn.execute(
-        "SELECT DISTINCT clean_title, ep_tag FROM media_mirror WHERE ep_tag LIKE 'S%E%' "
-        "UNION SELECT DISTINCT clean_title, ep_tag FROM indexed_files_v4 WHERE ep_tag LIKE 'S%E%' AND message_id>0"
-    ).fetchall()
-    conn.close()
+        raw_smap = {}
+        for ct, ep in rows:
+            if ct and ct != "unknown" and re.match(r"^S\d{2}E\d{2,4}$", (ep or "").upper()):
+                raw_smap.setdefault(ct, set()).add(ep.upper())
 
-    smap = {}
-    for ct, ep in rows:
-        if ct and ct != "unknown" and re.match(r"^S\d{2}E\d{2,4}$", (ep or "").upper()):
-            slug = make_slug_key(ct)
-            smap.setdefault(slug, (ct, set()))[1].add(ep.upper())
+        verified_series, movies_skipped = {}, 0
+        for ct, eps in sorted(raw_smap.items()):
+            is_series, meta = await is_verified_series_for_index(ct, eps)
+            if not is_series:
+                movies_skipped += 1
+                continue
+            pub = meta.get("public_title") or ct.title()
+            canon_ct = normalize_title_key(pub)
+            if not canon_ct or canon_ct == "unknown":
+                canon_ct = ct
+            canon_slug = make_slug_key(canon_ct)
+            ent = verified_series.setdefault(
+                canon_slug,
+                {"clean_t": canon_ct, "meta": {**meta, "is_series": True}, "aliases": set(), "eps": set()}
+            )
+            ent["aliases"].add(ct)
+            ent["eps"].update(eps)
 
-    created, updated, movies_skipped, movie_cards_cleaned, movies_linked, verified_slugs = 0, 0, 0, 0, 0, set()
-    created_names, updated_names = [], []
+        created, updated, movie_cards_cleaned, movies_linked, verified_slugs = 0, 0, 0, 0, set()
+        created_names = []
 
-    for slug, (ct, eps) in sorted(smap.items()):
-        is_series, meta = await is_verified_series_for_index(ct, eps)
-        if not is_series:
-            movies_skipped += 1
-            continue
-        verified_slugs.add(slug)
-        lm = _find_linked_movies_for_series(ct)
-        movies_linked += len(lm)
+        for canon_slug, ent in sorted(verified_series.items()):
+            _unify_series_slug_in_db(ent["clean_t"], canon_slug, alias_titles=list(ent["aliases"]))
+            lm = _find_linked_movies_for_series(ent["clean_t"])
+            movies_linked += len(lm)
 
-        need_fresh = force_recreate_all or (slug not in existing_cards) or (meta.get("poster_url") and not existing_cards[slug].get("is_photo"))
-        st = await update_series_index_card(meta, sorted(list(eps))[0], force_resend=need_fresh, linked_movies=lm)
-        if st == "created":
-            created += 1
-            created_names.append(meta["public_title"])
-        elif st == "updated":
-            updated += 1
-            updated_names.append(meta["public_title"])
-        await asyncio.sleep(0.75)
+            need_fresh = force_recreate_all or (canon_slug not in existing_cards) or (not existing_cards[canon_slug].get("is_photo"))
+            st = await update_series_index_card(
+                ent["meta"], sorted(list(ent["eps"]))[0],
+                force_resend=need_fresh, linked_movies=lm, alias_titles=list(ent["aliases"]),
+                upgrade_to_landscape=True
+            )
+            if st in ("created", "updated"):
+                verified_slugs.add(canon_slug)
+            if st == "created":
+                created += 1
+                created_names.append(ent["meta"]["public_title"])
+            elif st == "updated":
+                updated += 1
+            await asyncio.sleep(0.65)
 
-    # Clean out any stale/movie cards sitting in Series Index channel that are NOT verified series
-    stale_mids, stale_slugs = [], []
-    for ex_slug, ex_info in existing_cards.items():
-        if ex_slug not in verified_slugs:
-            stale_mids.append(ex_info["msg_id"])
-            stale_slugs.append(ex_slug)
-    if stale_mids:
-        for i in range(0, len(stale_mids), 100):
-            try:
-                await client.delete_messages(index_ch, stale_mids[i:i + 100])
-                movie_cards_cleaned += len(stale_mids[i:i + 100])
-                await asyncio.sleep(0.35)
-            except Exception:
-                pass
-        conn = sqlite3.connect("storage_index.db")
-        conn.executemany("DELETE FROM series_index_cards WHERE slug_key=?", [(s,) for s in stale_slugs])
-        conn.commit(); conn.close()
+        stale_mids, stale_slugs = [], []
+        for ex_slug, ex_info in existing_cards.items():
+            if ex_slug not in verified_slugs:
+                stale_mids.append(ex_info["msg_id"])
+                stale_slugs.append(ex_slug)
+        if stale_mids:
+            for i in range(0, len(stale_mids), 100):
+                try:
+                    await client.delete_messages(index_ch, stale_mids[i:i + 100])
+                    movie_cards_cleaned += len(stale_mids[i:i + 100])
+                    await asyncio.sleep(0.35)
+                except Exception:
+                    pass
+            conn = sqlite3.connect("storage_index.db")
+            conn.executemany("DELETE FROM series_index_cards WHERE slug_key=?", [(s,) for s in stale_slugs])
+            conn.commit()
+            conn.close()
 
-    refill_res = None
-    if refill_missing:
-        refill_res = await refill_series_advanced(target_title=None, target_season=None, scan_first=False)
+        refill_res = None
+        if refill_missing:
+            refill_res = await refill_series_advanced(
+                target_title=None, target_season=None, scan_first=False,
+                use_channel_resources=True, use_bot_resources=True
+            )
 
-    lines = [
-        "📺 <b>Detailed Series Index Repopulation Report (Series-Only)</b>",
-        f"• <b>Channels Scanned:</b> <code>{len(reg_channels)}</code> | <b>Verified Real Series:</b> <code>{len(verified_slugs)}</code>",
-        f"• <b>New Poster Cards Added:</b> <code>{created}</code> | <b>Existing Cards Updated:</b> <code>{updated}</code>",
-        f"• <b>Movies Excluded:</b> <code>{movies_skipped}</code> | <b>Non-Series Cards Cleaned:</b> <code>{movie_cards_cleaned}</code>",
-        f"• <b>Linked Franchise Movies Attached:</b> <code>{movies_linked}</code>",
-    ]
-    if created_names:
-        lines.append(f"• <b>Added:</b> {', '.join(f'<code>{x}</code>' for x in created_names[:10])}" + (f" (+{len(created_names)-10} more)" if len(created_names) > 10 else ""))
-    if refill_res and refill_res.get("ok"):
-        lines.append(f"• <b>Advanced Refill:</b> Forwarded <code>{refill_res.get('forwarded', 0)}</code> existing file(s) | Queued <code>{len(refill_res.get('queued') or [])}</code> missing gap(s)")
-    return {
-        "cards": created + updated, "created": created, "updated": updated,
-        "channels_scanned": len(reg_channels), "movies_linked": movies_linked,
-        "refill_queued": (refill_res.get("queued") if refill_res else []), "summary": "\n".join(lines)
-    }
+        lines = [
+            "📺 <b>Series Index Rebuild (16:9 Landscape) + Refill Report</b>",
+            f"• <b>Channels Scanned:</b> <code>{len(reg_channels)}</code> | <b>Verified Real Series:</b> <code>{len(verified_slugs)}</code>",
+            f"• <b>New Landscape Cards:</b> <code>{created}</code> | <b>Updated to Landscape:</b> <code>{updated}</code>",
+            f"• <b>Movies Excluded:</b> <code>{movies_skipped}</code> | <b>Empty/Stale Cards Cleaned:</b> <code>{movie_cards_cleaned}</code>",
+            f"• <b>Linked Franchise Movies:</b> <code>{movies_linked}</code>",
+        ]
+        if created_names:
+            lines.append(
+                f"• <b>Added:</b> {', '.join(f'<code>{x}</code>' for x in created_names[:10])}"
+                + (f" (+{len(created_names) - 10} more)" if len(created_names) > 10 else "")
+            )
+        if refill_res and refill_res.get("ok"):
+            lines.append(
+                f"• <b>3-Tier Refill:</b> Consolidated <code>+{refill_res.get('forwarded', 0)}</code> | "
+                f"Channels Filled: <code>+{refill_res.get('channel_filled', 0)}</code> | "
+                f"Bots Queued: <code>{len(refill_res.get('queued') or [])}</code> gap(s)"
+            )
+        return {
+            "cards": created + updated, "created": created, "updated": updated,
+            "channels_scanned": len(reg_channels), "movies_linked": movies_linked,
+            "channel_filled": (refill_res.get("channel_filled", 0) if refill_res else 0),
+            "refill_queued": (refill_res.get("queued") if refill_res else []),
+            "summary": "\n".join(lines)
+        }
+    finally:
+        REBUILD_RUNNING = False
 
 
 # ============================================================================
@@ -3594,15 +3843,24 @@ async def _chcrawl_leave_channel_safe(entity):
     except Exception:
         pass
 
-async def _chcrawl_crawl_single_show(entry: dict, force_recheck: bool = False) -> dict:
+async def _chcrawl_crawl_single_show(
+    entry: dict,
+    force_recheck: bool = False,
+    target_seasons: list = None,
+    target_eps: set = None
+) -> dict:
     url = entry["url"]
     title = entry["title"]
     skind = entry.get("source_kind", "series")
+    season_filter = {int(s) for s in (target_seasons or []) if str(s).isdigit()} or None
+    ep_filter = {int(e) for e in (target_eps or []) if str(e).isdigit()} or None
+    is_partial_filter = bool(season_filter or ep_filter)
+
     st = _chcrawl_get_state(url)
-    if not force_recheck and st["status"] in ("done", "expired", "protected"):
+    if not force_recheck and not is_partial_filter and st["status"] in ("done", "expired", "protected"):
         return {"status": "skipped_done", "title": title, "copied": 0, "skipped": 0}
 
-    last_msg_id = 0 if force_recheck else st["last_msg_id"]
+    last_msg_id = 0 if (force_recheck or is_partial_filter) else st["last_msg_id"]
     total_copied = st["copied_count"]
 
     entity, joined_now, err = await _chcrawl_open_channel_safe(entry["parsed"])
@@ -3663,6 +3921,18 @@ async def _chcrawl_crawl_single_show(entry: dict, force_recheck: bool = False) -
                 if lep is not None:
                     ep_tag = f"{cur_season}E{lep:02d}"
 
+            if is_partial_filter:
+                sm_f = re.match(r"^S(\d{2})E(\d{2,4})$", ep_tag or "")
+                if not sm_f:
+                    last_msg_id = max(last_msg_id, m.id)
+                    continue
+                if season_filter and int(sm_f.group(1)) not in season_filter:
+                    last_msg_id = max(last_msg_id, m.id)
+                    continue
+                if ep_filter and int(sm_f.group(2)) not in ep_filter:
+                    last_msg_id = max(last_msg_id, m.id)
+                    continue
+
             rt = extract_resolution_tag(comb, "") or "STD"
             at = extract_audio_tier(comb)
             b_key, _, _ = canonical_quality_bucket(extract_movie_variant_key(comb, rt, at), rt)
@@ -3716,7 +3986,7 @@ async def _chcrawl_crawl_single_show(entry: dict, force_recheck: bool = False) -
                 if ep_tag != "MOVIE":
                     last_ep_tag = ep_tag
                 last_msg_id = max(last_msg_id, m.id)
-                if copied_now % 5 == 0:
+                if not is_partial_filter and copied_now % 5 == 0:
                     _chcrawl_save_state(url, skind, pub_title, "in_progress", last_msg_id, total_copied)
                 if copied_now % 25 == 0:
                     await asyncio.sleep(20.0)
@@ -3724,12 +3994,12 @@ async def _chcrawl_crawl_single_show(entry: dict, force_recheck: bool = False) -
                     await asyncio.sleep(random.uniform(*CHCRAWL_FILE_DELAY_RANGE))
 
         if last_ep_tag and re.match(r"^S\d{2}E\d{2,4}$", last_ep_tag):
-            await update_series_index_card({**meta, "is_series": True}, last_ep_tag)
+            await update_series_index_card({**meta, "is_series": True}, last_ep_tag, alias_titles=[title])
 
         if stop_reason == "PROTECTED":
             _chcrawl_save_state(url, skind, pub_title, "protected", last_msg_id, total_copied)
-        elif stop_reason:
-            _chcrawl_save_state(url, skind, pub_title, "in_progress", last_msg_id, total_copied)
+        elif stop_reason or is_partial_filter:
+            _chcrawl_save_state(url, skind, pub_title, "in_progress", 0 if is_partial_filter else last_msg_id, total_copied)
         else:
             _chcrawl_save_state(url, skind, pub_title, "done", last_msg_id, total_copied)
 
@@ -3739,7 +4009,13 @@ async def _chcrawl_crawl_single_show(entry: dict, force_recheck: bool = False) -
             await _chcrawl_leave_channel_safe(entity)
 
 
-async def run_channel_crawler(source_kind: str = "all", title_filter: str = "", force_recheck: bool = False):
+async def run_channel_crawler(
+    source_kind: str = "all",
+    title_filter: str = "",
+    force_recheck: bool = False,
+    target_seasons: list = None,
+    target_eps: list = None
+):
     global CHCRAWL_RUNNING, CHCRAWL_STOP
     if CHCRAWL_RUNNING:
         await client.send_message("me", "⏳ Channel crawler is already running. Send <code>.chstop</code> to pause.", parse_mode="HTML")
@@ -3758,12 +4034,20 @@ async def run_channel_crawler(source_kind: str = "all", title_filter: str = "", 
             )
             return
 
+        scope_bits = []
+        if target_seasons:
+            scope_bits.append("Seasons: " + ", ".join(f"S{int(s):02d}" for s in target_seasons))
+        if target_eps:
+            scope_bits.append(f"Eps: {min(target_eps)}–{max(target_eps)}" if len(target_eps) > 1 else f"Ep: {target_eps[0]}")
+        scope_line = f"\n• <b>Scope:</b> <code>{' | '.join(scope_bits)}</code>" if scope_bits else ""
+
         used_today = _chcrawl_get_daily_joins()
         await client.send_message(
             "me",
             f"🚀 <b>Channel Crawler Started</b>\n"
             f"• <b>Source:</b> <code>{source_kind.upper()}</code>"
             + (f" | <b>Filter:</b> <code>{title_filter}</code>" if title_filter else "")
+            + scope_line
             + f"\n• <b>Shows Found:</b> <code>{len(items)}</code>\n"
             f"• <b>Private Joins Today:</b> <code>{used_today}/{CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY}</code>",
             parse_mode="HTML",
@@ -3773,7 +4057,12 @@ async def run_channel_crawler(source_kind: str = "all", title_filter: str = "", 
             if CHCRAWL_STOP:
                 stop_note = "🛑 Paused by <code>.chstop</code>."
                 break
-            res = await _chcrawl_crawl_single_show(entry, force_recheck=force_recheck)
+            res = await _chcrawl_crawl_single_show(
+                entry,
+                force_recheck=force_recheck or bool(target_seasons or target_eps),
+                target_seasons=target_seasons,
+                target_eps=set(target_eps) if target_eps else None
+            )
             st = res["status"]
             files_copied += res["copied"]
             files_skipped += res["skipped"]
@@ -3782,7 +4071,7 @@ async def run_channel_crawler(source_kind: str = "all", title_filter: str = "", 
                 shows_skipped += 1
                 continue
             if st == "DAILY_JOIN_LIMIT":
-                stop_note = f"🛡️ Reached safe daily cap (<code>{CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY}</code> private joins/day). Run <code>.chcrawl {source_kind}</code> tomorrow to auto-resume."
+                stop_note = f"🛡️ Reached safe daily cap (<code>{CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY}</code> private joins/day). Resume tomorrow."
                 break
             if st.startswith("FLOOD_LONG:"):
                 secs = st.split(":", 1)[1]
@@ -3815,6 +4104,466 @@ async def run_channel_crawler(source_kind: str = "all", title_filter: str = "", 
     finally:
         CHCRAWL_RUNNING = False
 
+
+def _parse_advanced_target_args(raw_arg: str) -> dict:
+    """Parses '<title> s1', '<title> s1-s3', '<title> s2 e1-e6', '<title> s1 1080p' cleanly."""
+    s = (raw_arg or "").strip()
+    seasons, eps = [], set()
+    q_pref = None
+
+    qm = re.search(r"\b(480p|540p|720p|1080p|1440p|2160p|4k|best)(?:\s+(x264|x265|hevc))?\b", s, re.I)
+    if qm:
+        q_pref = qm.group(0).strip()
+        s = (s[:qm.start()] + " " + s[qm.end():]).strip()
+
+    # Season range like s1-s3, s1-3, season 1 to 3
+    m_sr = re.search(r"\b(?:seasons?|s)\s*0*(\d{1,2})\s*(?:\-|–|to)\s*(?:s(?:eason)?\s*)?0*(\d{1,2})\b", s, re.I)
+    if m_sr:
+        a, b = int(m_sr.group(1)), int(m_sr.group(2))
+        if a <= b and (b - a) <= 30:
+            seasons = list(range(a, b + 1))
+        s = (s[:m_sr.start()] + " " + s[m_sr.end():]).strip()
+    else:
+        # Comma list like s1,s2,s3 or single s2
+        m_sl = re.search(r"\b(?:seasons?|s)\s*0*(\d{1,2})(?:\s*(?:,|&|and)\s*(?:s(?:eason)?\s*)?0*(\d{1,2}))*", s, re.I)
+        if m_sl:
+            nums = [int(x) for x in re.findall(r"\d+", m_sl.group(0))]
+            seasons = sorted(set(nums))
+            s = (s[:m_sl.start()] + " " + s[m_sl.end():]).strip()
+
+    # Episode range like e1-e5, ep 1-6, e4
+    for m_er in list(re.finditer(r"\b(?:ep?(?:isode)?\.?\s*)0*(\d{1,4})\s*(?:\-|–|to)\s*(?:ep?(?:isode)?\.?\s*)?0*(\d{1,4})\b", s, re.I)):
+        a, b = int(m_er.group(1)), int(m_er.group(2))
+        if a <= b and (b - a) <= 200:
+            eps.update(range(a, b + 1))
+        s = s.replace(m_er.group(0), " ")
+    for m_e1 in list(re.finditer(r"\b(?:ep?(?:isode)?\.?\s*)0*(\d{1,4})\b", s, re.I)):
+        eps.add(int(m_e1.group(1)))
+        s = s.replace(m_e1.group(0), " ")
+
+    title = re.sub(r"\s+", " ", s).strip(" ,-:|")
+    return {
+        "title": title,
+        "seasons": seasons or None,
+        "season": seasons[0] if seasons else None,
+        "episodes": sorted(list(eps)) if eps else None,
+        "quality_pref": q_pref,
+    }
+
+
+async def delete_series_card_only(title_query: str) -> str:
+    """Deletes ONLY the Series Index Card (keeps all video files inside storage channels)."""
+    index_ch = SERIES_INDEX_CHANNEL or load_all_channels_from_db().get("series_index", 0)
+    if not index_ch:
+        return "⚠️ Series Index channel is not configured."
+    await _sync_existing_index_cards_from_channel(index_ch)
+    nq = normalize_title_key(title_query)
+    if not nq or nq == "unknown":
+        return "⚠️ Provide a valid series title."
+    slug = make_slug_key(nq)
+
+    conn = sqlite3.connect("storage_index.db")
+    rows = conn.execute("SELECT slug_key, clean_title, public_title, index_channel_id, index_message_id FROM series_index_cards").fetchall()
+    hits = [
+        r for r in rows
+        if r[0] == slug or r[1] == nq or nq in (r[1] or "") or score_title_match(r[2] or "", title_query) >= 75.0
+    ]
+    if not hits:
+        conn.close()
+        return f"⚠️ No Series Index card found for <code>{title_query}</code>."
+
+    deleted_names = []
+    for sk, ct, pub, ich, mid in hits:
+        try:
+            await client.delete_messages(ich or index_ch, [mid])
+        except Exception:
+            pass
+        conn.execute("DELETE FROM series_index_cards WHERE slug_key=?", (sk,))
+        conn.execute("DELETE FROM series_bot_assignments WHERE slug_key=?", (sk,))
+        deleted_names.append(pub or ct)
+    conn.commit()
+    conn.close()
+    return f"🗑️ <b>Deleted Series Index Card(s):</b> {', '.join(f'<code>{x}</code>' for x in deleted_names)} (storage files kept)."
+
+
+async def purge_empty_series_cards() -> str:
+    """Deletes every card in Series Index Cards that has 0 verified playable episodes in storage."""
+    index_ch = SERIES_INDEX_CHANNEL or load_all_channels_from_db().get("series_index", 0)
+    if not index_ch:
+        return "⚠️ Series Index channel is not configured."
+    await _sync_existing_index_cards_from_channel(index_ch)
+    conn = sqlite3.connect("storage_index.db")
+    rows = conn.execute("SELECT slug_key, public_title, index_message_id FROM series_index_cards").fetchall()
+    removed = []
+    for sk, pub, mid in rows:
+        has_any = conn.execute(
+            "SELECT 1 FROM indexed_files_v4 WHERE slug_key=? AND ep_tag LIKE 'S%E%' AND message_id > 0 LIMIT 1",
+            (sk,)
+        ).fetchone()
+        if not has_any:
+            _hydrate_slug_from_mirror(sk)
+            has_any = conn.execute(
+                "SELECT 1 FROM indexed_files_v4 WHERE slug_key=? AND ep_tag LIKE 'S%E%' AND message_id > 0 LIMIT 1",
+                (sk,)
+            ).fetchone()
+        if not has_any:
+            try:
+                await client.delete_messages(index_ch, [mid])
+            except Exception:
+                pass
+            conn.execute("DELETE FROM series_index_cards WHERE slug_key=?", (sk,))
+            conn.execute("DELETE FROM series_bot_assignments WHERE slug_key=?", (sk,))
+            removed.append(pub or sk)
+    conn.commit()
+    conn.close()
+    if not removed:
+        return "✅ <b>All Series Index Cards have verified files.</b> Zero empty cards found."
+    return f"🧹 <b>Purged <code>{len(removed)}</code> Empty Card(s):</b> {', '.join(f'<code>{x}</code>' for x in removed[:15])}"
+
+
+async def delete_series_complete(raw_arg: str) -> str:
+    """Deletes a full series (files + card + crawl state + arcs) OR specific seasons/episodes and refreshes the card."""
+    parsed = _parse_advanced_target_args(raw_arg)
+    title = parsed["title"]
+    if not title:
+        return "⚠️ Usage: <code>.delseries &lt;title&gt;</code> or <code>.delseries &lt;title&gt; s2</code>"
+
+    seasons = parsed["seasons"]
+    eps = parsed["episodes"]
+    reports = []
+
+    if seasons:
+        for sn in seasons:
+            reports.append(await delete_targeted_media(title, season=sn, episodes=eps))
+        meta = await fetch_meta(title, force_type="series")
+        pub = meta.get("public_title") or title.title()
+        ct = normalize_title_key(pub)
+        rem_map = get_indexed_seasons_and_eps(ct)
+        rem_tags = [f"S{s:02d}E{e:02d}" for s, el in rem_map.items() for e in el]
+        if rem_tags:
+            await update_series_index_card({**meta, "is_series": True}, sorted(rem_tags)[0], alias_titles=[title])
+            reports.append(f"🔄 Refreshed Series Index card for <code>{pub}</code>.")
+        else:
+            reports.append(await delete_series_card_only(title))
+    else:
+        reports.append(await delete_targeted_media(title, season=None, episodes=None))
+        reports.append(await delete_series_card_only(title))
+        nq = normalize_title_key(title)
+        slug = make_slug_key(nq)
+        conn = sqlite3.connect("storage_index.db")
+        conn.execute("DELETE FROM series_episode_arcs WHERE slug_key=?", (slug,))
+        conn.execute("DELETE FROM delivery_cb_tokens WHERE slug_key=?", (slug,))
+        conn.execute("DELETE FROM channel_crawl_state WHERE lower(title) LIKE ?", (f"%{nq}%",))
+        conn.commit()
+        conn.close()
+
+    return "\n\n".join(reports)
+
+
+async def run_trending_via_channels(raw_arg: str = ""):
+    """Fetches Top Trending Series/Anime from TMDB and crawls missing ones from TV_Series_Index / TVSeries_Home / All_Anime_Home."""
+    global CHCRAWL_RUNNING, CHCRAWL_STOP
+    if CHCRAWL_RUNNING:
+        await client.send_message("me", "⏳ Channel crawler is already running. Send <code>.chstop</code> first.", parse_mode="HTML")
+        return
+    parts = (raw_arg or "").lower().split()
+    media_kind = "anime" if "anime" in parts else "tv"
+    src_kind = "anime" if media_kind == "anime" else "all"
+    yr = next((int(p) for p in parts if re.fullmatch(r"20[1-3]\d", p)), None)
+    lim = next((int(p) for p in parts if p.isdigit() and 1 <= int(p) <= 25), 10)
+
+    trending = await tmdb_discover_or_trending(media_type=media_kind, year=yr, limit=lim)
+    if not trending:
+        await client.send_message("me", "⚠️ Could not fetch TMDB trending list (check TMDB_API_KEY).", parse_mode="HTML")
+        return
+
+    await client.send_message(
+        "me",
+        f"🔥 <b>Top Trending ({'ANIME' if media_kind == 'anime' else 'SERIES'}{f' • {yr}' if yr else ''}) via Channel Resources</b>\n"
+        + "\n".join(f"  {i}. <code>{t['title']}</code> ({t.get('year') or 'N/A'}) ⭐ {t.get('rating') or '-'}" for i, t in enumerate(trending, 1))
+        + "\n\n<i>Searching TV_Series_Index / TVSeries_Home / All_Anime_Home...</i>",
+        parse_mode="HTML"
+    )
+
+    CHCRAWL_RUNNING, CHCRAWL_STOP = True, False
+    matched_n, copied_n, skipped_n, not_in_ch = 0, 0, 0, []
+    stop_note = ""
+    try:
+        for t in trending:
+            if CHCRAWL_STOP:
+                stop_note = "🛑 Stopped by <code>.chstop</code>."
+                break
+            tn = t["title"]
+            entries = await _chcrawl_collect_catalog(source_kind=src_kind, title_filter=tn)
+            if not entries:
+                not_in_ch.append(tn)
+                continue
+            matched_n += 1
+            res = await _chcrawl_crawl_single_show(entries[0], force_recheck=False)
+            copied_n += res.get("copied", 0)
+            skipped_n += res.get("skipped", 0)
+            st = res.get("status", "")
+            if st == "DAILY_JOIN_LIMIT":
+                stop_note = f"🛡️ Reached safe daily cap ({CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY} private joins/day)."
+                break
+            if st.startswith("FLOOD_LONG:") or st == "STOPPED":
+                stop_note = f"⏸️ Paused ({st})."
+                break
+            await asyncio.sleep(1.5)
+
+        await client.send_message(
+            "me",
+            f"🏁 <b>Trending Channel Crawl Done</b>\n"
+            f"• <b>Matched in Channels:</b> <code>{matched_n}/{len(trending)}</code>\n"
+            f"• <b>Episodes Copied:</b> <code>+{copied_n}</code> | <b>Already Stored:</b> <code>{skipped_n}</code>\n"
+            + (f"• <b>Not in Channels (try <code>.bottrend</code>):</b> {', '.join(f'<code>{x}</code>' for x in not_in_ch[:8])}\n" if not_in_ch else "")
+            + (f"\n{stop_note}" if stop_note else ""),
+            parse_mode="HTML"
+        )
+    finally:
+        CHCRAWL_RUNNING = False
+
+
+async def run_trending_via_bots(raw_arg: str = ""):
+    """Fetches Top Trending Series/Movies/Anime from TMDB and queues missing ones directly to Resource Search Bots."""
+    parts = (raw_arg or "").lower().split()
+    if "movie" in parts or "movies" in parts:
+        mtype = "movie"
+    elif "anime" in parts:
+        mtype = "anime"
+    else:
+        mtype = "tv"
+    yr = next((int(p) for p in parts if re.fullmatch(r"20[1-3]\d", p)), None)
+    lim = next((int(p) for p in parts if p.isdigit() and 1 <= int(p) <= 25), 10)
+
+    trending = await tmdb_discover_or_trending(media_type=mtype, year=yr, limit=lim)
+    if not trending:
+        await client.send_message("me", "⚠️ Could not fetch TMDB trending list.", parse_mode="HTML")
+        return
+
+    queued = []
+    for t in trending:
+        tn = t["title"]
+        TITLE_QUEUE.append((
+            {
+                "raw": tn, "title": tn, "year": t.get("year") or yr,
+                "media_type": "movie" if mtype == "movie" else "series",
+                "all_qualities": True, "manual": True
+            }, True
+        ))
+        queued.append(f"{tn} ({t.get('year') or 'N/A'})")
+
+    if queued:
+        asyncio.create_task(process_queue())
+
+    await client.send_message(
+        "me",
+        f"🤖 <b>Queued Top Trending ({mtype.upper()}) to Resource Bots:</b>\n"
+        + "\n".join(f"  {i}. <code>{q}</code>" for i, q in enumerate(queued, 1)),
+        parse_mode="HTML"
+    )
+
+
+ADV_CMD_HELP = (
+    "📖 <b>Advanced Manual Commands</b>\n\n"
+    "<b>📡 Channel Resources (TV_Series_Index / TVSeries_Home / All_Anime_Home)</b>\n"
+    "• <code>.chget &lt;title&gt;</code> — Crawl full series\n"
+    "• <code>.chget &lt;title&gt; s1</code> / <code>s1-s3</code> / <code>s2 e1-e6</code> — Crawl by season/eps\n"
+    "• <code>.chrefill &lt;title&gt; [s1]</code> — Refill missing eps from channels only\n"
+    "• <code>.chtrend [series|anime] [year] [count]</code> — Crawl TMDB Top Trending from channels\n"
+    "• <code>.chsearch &lt;title&gt;</code> — Preview matching channel links without joining\n"
+    "• <code>.chstatus</code> / <code>.chstop</code> — Crawler status or pause\n\n"
+    "<b>🤖 Resource Search Bots</b>\n"
+    "• <code>.botget &lt;title&gt; [s1|s1-s2] [1080p]</code> — Download directly from bots\n"
+    "• <code>.botrefill &lt;title|all&gt; [s1]</code> — Refill using bots only\n"
+    "• <code>.bottrend [series|movies|anime] [year] [count]</code> — Queue TMDB Top Trending to bots\n"
+    "• <code>.bots</code> — View active search & delivery bots\n\n"
+    "<b>🔁 3-Tier Refill &amp; 16:9 Landscape Index Rebuild</b>\n"
+    "• <code>.refill &lt;title&gt; [s1|s1-s3]</code> — Storage -&gt; Channels -&gt; Bots refill\n"
+    "• <code>.refill all</code> — Audit &amp; refill every incomplete series\n"
+    "• <code>.rebuild</code> — Rebuild 16:9 Landscape cards + 3-tier auto-refill\n"
+    "• <code>.rebuild cards</code> — Upgrade cards to 16:9 Landscape only (no refill)\n"
+    "• <code>.rebuild fresh</code> — Wipe &amp; recreate all cards in 16:9 Landscape + refill\n\n"
+    "<b>🗑️ Fully Functional Delete Commands</b>\n"
+    "• <code>.delcard &lt;title&gt;</code> — Delete Series Index card only (keep storage files)\n"
+    "• <code>.delcards empty</code> — Purge any card with 0 verified files\n"
+    "• <code>.delseries &lt;title&gt;</code> — Delete full series (all storage files + card + state)\n"
+    "• <code>.delseries &lt;title&gt; s2 [e1-e4]</code> — Delete specific season/eps &amp; refresh card"
+)
+
+
+@client.on(events.NewMessage(chats="me"))
+async def _advanced_manual_commands_router(event):
+    raw = (event.raw_text or "").strip()
+    if not raw.startswith("."):
+        return
+    parts = raw.split(None, 1)
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd == ".cmdhelp":
+        await client.send_message("me", ADV_CMD_HELP, parse_mode="HTML")
+        raise events.StopPropagation
+
+    if cmd == ".chget":
+        if not arg:
+            await client.send_message("me", "Usage: <code>.chget ozark</code> or <code>.chget accused s1</code> or <code>.chget accused s1-s2</code>", parse_mode="HTML")
+            raise events.StopPropagation
+        p = _parse_advanced_target_args(arg)
+        await client.send_message("me", f"🔎 <b>Channel Crawl:</b> <code>{p['title']}</code>" + (f" ({', '.join(f'S{s:02d}' for s in p['seasons'])})" if p["seasons"] else ""), parse_mode="HTML")
+        asyncio.create_task(run_channel_crawler("all", title_filter=p["title"], force_recheck=True, target_seasons=p["seasons"], target_eps=p["episodes"]))
+        raise events.StopPropagation
+
+    if cmd == ".chrefill":
+        if not arg:
+            await client.send_message("me", "Usage: <code>.chrefill accused</code> or <code>.chrefill accused s2</code>", parse_mode="HTML")
+            raise events.StopPropagation
+        p = _parse_advanced_target_args(arg)
+        await client.send_message("me", f"🔁 <b>Channel-Only Refill Started:</b> <code>{p['title']}</code>...", parse_mode="HTML")
+        async def _run_chrefill():
+            res = await refill_series_advanced(
+                target_title=None if p["title"].lower() == "all" else p["title"],
+                target_seasons=p["seasons"], target_eps=p["episodes"],
+                scan_first=True, use_channel_resources=True, use_bot_resources=False
+            )
+            await client.send_message("me", res["summary"], parse_mode="HTML")
+        asyncio.create_task(_run_chrefill())
+        raise events.StopPropagation
+
+    if cmd == ".chtrend":
+        asyncio.create_task(run_trending_via_channels(arg))
+        raise events.StopPropagation
+
+    if cmd == ".chsearch":
+        if not arg:
+            await client.send_message("me", "Usage: <code>.chsearch ozark</code>", parse_mode="HTML")
+            raise events.StopPropagation
+        hits = await _chcrawl_collect_catalog("all", title_filter=arg)
+        if not hits:
+            await client.send_message("me", f"⚠️ No links found in channel resources for <code>{arg}</code>.", parse_mode="HTML")
+        else:
+            msg_lines = [f"🔍 <b>Channel Matches for <code>{arg}</code> ({len(hits)}):</b>"] + [
+                f"• <b>{h['title']}</b> [{h['source_kind']}] — <code>{h['url']}</code>" for h in hits[:12]
+            ]
+            await client.send_message("me", "\n".join(msg_lines), parse_mode="HTML")
+        raise events.StopPropagation
+
+    if cmd == ".chstatus":
+        await client.send_message("me", get_chcrawl_status_text(), parse_mode="HTML")
+        raise events.StopPropagation
+
+    if cmd == ".chstop":
+        global CHCRAWL_STOP
+        CHCRAWL_STOP = True
+        await client.send_message("me", "🛑 Stopping channel crawler after current step.", parse_mode="HTML")
+        raise events.StopPropagation
+
+    if cmd == ".botget":
+        if not arg:
+            await client.send_message("me", "Usage: <code>.botget accused s1 1080p</code>", parse_mode="HTML")
+            raise events.StopPropagation
+        p = _parse_advanced_target_args(arg)
+        TITLE_QUEUE.append((
+            {
+                "raw": arg, "title": p["title"], "year": extract_year_from_text(arg),
+                "media_type": "series" if (p["seasons"] or p["episodes"]) else None,
+                "seasons": p["seasons"], "season": p["season"], "episodes": p["episodes"],
+                "quality_pref": p["quality_pref"], "all_qualities": not bool(p["quality_pref"]), "manual": True
+            }, True
+        ))
+        asyncio.create_task(process_queue())
+        await client.send_message("me", f"🤖 <b>Queued to Resource Bots:</b> <code>{p['title']}</code>", parse_mode="HTML")
+        raise events.StopPropagation
+
+    if cmd == ".botrefill":
+        if not arg:
+            await client.send_message("me", "Usage: <code>.botrefill accused s2</code> or <code>.botrefill all</code>", parse_mode="HTML")
+            raise events.StopPropagation
+        p = _parse_advanced_target_args(arg)
+        await client.send_message("me", f"🤖 <b>Bot-Only Refill Started:</b> <code>{p['title']}</code>...", parse_mode="HTML")
+        async def _run_botrefill():
+            res = await refill_series_advanced(
+                target_title=None if p["title"].lower() == "all" else p["title"],
+                target_seasons=p["seasons"], target_eps=p["episodes"],
+                scan_first=True, use_channel_resources=False, use_bot_resources=True
+            )
+            await client.send_message("me", res["summary"], parse_mode="HTML")
+        asyncio.create_task(_run_botrefill())
+        raise events.StopPropagation
+
+    if cmd == ".bottrend":
+        asyncio.create_task(run_trending_via_bots(arg))
+        raise events.StopPropagation
+
+    if cmd == ".bots":
+        sb = get_configured_search_bots()
+        db = [f"@{b['username']}" for b in BOT_POOL if b.get("username")]
+        await client.send_message(
+            "me",
+            f"🤖 <b>Active Bot Resources</b>\n"
+            f"• <b>Delivery Bots:</b> {', '.join(db) or 'None'}\n"
+            f"• <b>Search Bot Pool:</b> {', '.join(f'@{x}' for x in sb) or 'None'}\n"
+            f"• <b>Channel Sources:</b> <code>TV_Series_Index</code>, <code>TVSeries_Home</code>, <code>All_Anime_Home</code>",
+            parse_mode="HTML"
+        )
+        raise events.StopPropagation
+
+    if cmd == ".refill":
+        target_arg = arg or "all"
+        p = _parse_advanced_target_args(target_arg)
+        is_all = p["title"].lower() in ("all", "*", "")
+        await client.send_message(
+            "me",
+            f"🔁 <b>3-Tier Advanced Refill Started:</b> <code>{'ALL SERIES' if is_all else p['title']}</code>\n"
+            f"<i>Order: Storage Consolidation → Channel Resources → Resource Search Bots</i>",
+            parse_mode="HTML"
+        )
+        async def _run_full_refill():
+            res = await refill_series_advanced(
+                target_title=None if is_all else p["title"],
+                target_seasons=p["seasons"], target_eps=p["episodes"],
+                scan_first=True, use_channel_resources=True, use_bot_resources=True
+            )
+            await client.send_message("me", res["summary"], parse_mode="HTML")
+        asyncio.create_task(_run_full_refill())
+        raise events.StopPropagation
+
+    if cmd == ".rebuild":
+        low_a = arg.lower()
+        fresh = "fresh" in low_a or "reset" in low_a
+        cards_only = "card" in low_a or "norefill" in low_a
+        await client.send_message(
+            "me",
+            f"📺 <b>Rebuilding Series Index Cards (16:9 Landscape)...</b>"
+            + (" <i>(Cards only)</i>" if cards_only else " <i>(Cards + 3-Tier Auto-Refill)</i>"),
+            parse_mode="HTML"
+        )
+        async def _run_rebuild():
+            res = await rebuild_series_index_channel(refill_missing=not cards_only, force_recreate_all=fresh)
+            await client.send_message("me", res["summary"], parse_mode="HTML")
+        asyncio.create_task(_run_rebuild())
+        raise events.StopPropagation
+
+    if cmd == ".delcard":
+        if not arg:
+            await client.send_message("me", "Usage: <code>.delcard one piece</code>", parse_mode="HTML")
+            raise events.StopPropagation
+        await client.send_message("me", await delete_series_card_only(arg), parse_mode="HTML")
+        raise events.StopPropagation
+
+    if cmd == ".delcards":
+        if arg.lower() in ("empty", "clean", "broken"):
+            await client.send_message("me", await purge_empty_series_cards(), parse_mode="HTML")
+        else:
+            await client.send_message("me", "Usage: <code>.delcards empty</code>", parse_mode="HTML")
+        raise events.StopPropagation
+
+    if cmd == ".delseries":
+        if not arg:
+            await client.send_message("me", "Usage: <code>.delseries accused</code> or <code>.delseries accused s2</code>", parse_mode="HTML")
+            raise events.StopPropagation
+        await client.send_message("me", await delete_series_complete(arg), parse_mode="HTML")
+        raise events.StopPropagation
 
 def get_chcrawl_status_text() -> str:
     conn = sqlite3.connect("storage_index.db")
