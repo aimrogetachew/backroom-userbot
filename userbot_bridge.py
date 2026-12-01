@@ -240,24 +240,27 @@ def clean_for_movie_lookup(raw_name: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 def normalize_title_key(title: str) -> str:
-    s = AMHARIC_JUNK_RE.sub(" ", strip_emojis_and_diacritics(strip_uploader_and_junk(title)))
+    raw = re.sub(r"<[^>]+>", " ", str(title or ""))
+    raw = re.sub(r"[`*_]+", "", raw).strip()
+    s = AMHARIC_JUNK_RE.sub(" ", strip_emojis_and_diacritics(strip_uploader_and_junk(raw)))
     s = re.sub(r"\(\s*unknown\s*\)", " ", s, flags=re.I)
-    s = re.sub(r"^\s*0*\d{1,4}\.\s+", "", s).strip()
-    s = re.sub(r"['’`]", "", s)
+    s = re.sub(r"^\s*0*\d{1,4}\.\s+(?!S\d{1,2}E\d{1,4}\b)", "", s, flags=re.I).strip()
+    s = re.sub(r"['’]", "", s)
     s = re.sub(r"\s*&\s*", " and ", s)
     s = re.sub(r"[\[\]\(\)\{\}._\-·•|:]+", " ", s).strip()
     s = re.sub(r"^[^\w\u1200-\u137F]+", "", s).strip()
-    s = re.sub(r"^(?:S\d{1,2}E\d{1,3}|E\d{1,3})\s+", "", s, flags=re.I).strip()
+    s = re.sub(r"^(?:S\d{1,2}\s*E\d{1,4}|Episode\s*0*\d{1,4}|Ep\.?\s*0*\d{1,4}|E0*\d{1,4})\s+", "", s, flags=re.I).strip()
+    s = re.sub(r"^0\d{1,3}\s+(?=[A-Za-z\u1200-\u137F])", "", s).strip()
     s = re.sub(r"\b\d{1,2}\s*Seasons?\b.*$", "", s, flags=re.I).strip()
     cut_m = re.search(
         r"^(.{2,}?)\s+\b(?:19[5-9]\d|20[0-3]\d|S\d{1,2}E\d{1,4}|S\d{1,2}M\d{1,2}|M0*\d+|S\d{1,2}|"
         r"Season\s*\d+|E\d{1,4}|EP\.?\s*\d+|144p|240p|360p|480p|540p|576p|720p|1080p|1440p|2160p|4K|8K|"
-        r"Dual|Multi|Sub(?:bed)?|Dub(?:bed)?|ESub|MSub|x264|x265|HEVC|H\.?26[45]|10bit|AV1|"
+        r"Dual|Multi|Sub(?:bed)?|Dub(?:bed)?|ESub|MSub|x264|x265|HEVC|H[\.\s]?26[45]|10bit|AV1|"
         r"BluRay|WEB-?DL|WEBRip|HDRip|DVDRip|CAMRip|HDTS|Series)\b",
         s,
         flags=re.I,
     )
-    if cut_m and not re.fullmatch(r"\d{4}", cut_m.group(1).strip()):
+    if cut_m:
         s = cut_m.group(1)
     s = re.sub(r"^(.{2,}?)\s+0\d{1,3}\b.*$", r"\1", s).strip()
     out_s = re.sub(r"[^a-zA-Z0-9\u1200-\u137F]+", " ", JUNK_TOKENS_RE.sub("", s)).strip().lower()
@@ -271,17 +274,19 @@ def normalize_title_key(title: str) -> str:
 
 
 def _strip_ep_from_title(clean_t: str, ep_tag: str) -> str:
-    """Removes a trailing episode number when it matches ep_tag (e.g. 'black clover 165' + 'S01E165' -> 'black clover')."""
+    """Removes leading or trailing episode numbers matching ep_tag (e.g. '1001 one piece' or 'black clover 165')."""
     if not clean_t or clean_t == "unknown" or not ep_tag or ep_tag == "MOVIE":
         return clean_t
     m = re.match(r"^S\d{2}E0*(\d{1,4})$", (ep_tag or "").upper().strip())
     if not m:
         return clean_t
     ep_num = int(m.group(1))
-    s = re.sub(rf"\s+0*{ep_num}$", "", clean_t).strip()
-    if s and len(s) >= 2 and not s.isdigit():
+    s = re.sub(rf"^0*{ep_num}\s+", "", clean_t).strip()
+    s = re.sub(rf"\s+0*{ep_num}$", "", s).strip()
+    if s and len(s) >= 2 and not s.isdigit() and s not in {"the", "a", "an"}:
         return s
     return clean_t
+
 
 
 def _translit_key(s: str) -> str:
