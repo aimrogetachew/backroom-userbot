@@ -2513,6 +2513,15 @@ def _is_allowed_resolution(res_tag: str, explicit_pref: str = None) -> bool:
         return False
     return ru in ALLOWED_RESOLUTIONS
 
+BLOCKED_CODECS_RE = re.compile(r"(?:^|[^a-z0-9])(av1|vp9|xvid|divx)(?:$|[^a-z0-9])", re.I)
+
+
+def _is_allowed_codec(text: str, explicit_pref: str = None) -> bool:
+    """Allows x264/x265 (and untagged files); blocks AV1/VP9 everywhere unless explicitly requested."""
+    if explicit_pref and BLOCKED_CODECS_RE.search(explicit_pref):
+        return True
+    return not bool(BLOCKED_CODECS_RE.search(text or ""))
+
 
 def _register_bg_task(name: str, coro):
     """Tracks background tasks so .stop can cancel them immediately."""
