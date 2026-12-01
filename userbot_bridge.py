@@ -171,9 +171,15 @@ CHCRAWL_SOURCES = {
     "web": ["Tv Series Index", "Hislordship TV Series"],
     "anime": ["All_Anime_Home"],
 }
-CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY = 40
-CHCRAWL_JOIN_DELAY_RANGE = (25, 45)
+CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY = 15
+CHCRAWL_MAX_PRIVATE_JOINS_PER_HOUR = 4
+CHCRAWL_JOIN_DELAY_RANGE = (65, 120)
+CHCRAWL_SHOW_DELAY_RANGE = (8.0, 15.0)
 CHCRAWL_FILE_DELAY_RANGE = (2.5, 4.5)
+CHCRAWL_AUTO_LEAVE_SHOW = False
+CHCRAWL_MAX_SHOWS_PER_RUN = 15
+
+
 
 ME_USER_ID = None
 ACTIVE_QUALITY_OFFER = None
@@ -4516,6 +4522,17 @@ async def _chcrawl_collect_catalog(source_kind: str = "all", title_filter: str =
     return items
 
 
+CHCRAWL_ENTITY_CACHE = {}
+CHCRAWL_HOURLY_JOINS = deque()
+
+
+def _chcrawl_hourly_joins_count() -> int:
+    cutoff = time.time() - 3600.0
+    while CHCRAWL_HOURLY_JOINS and CHCRAWL_HOURLY_JOINS[0] < cutoff:
+        CHCRAWL_HOURLY_JOINS.popleft()
+    return len(CHCRAWL_HOURLY_JOINS)
+
+
 async def _chcrawl_open_channel_safe(url_or_parsed):
     """Public channels -> read/forward WITHOUT joining. Private invite -> join only if required."""
     from telethon.tl.functions.messages import CheckChatInviteRequest, ImportChatInviteRequest
@@ -4525,59 +4542,67 @@ async def _chcrawl_open_channel_safe(url_or_parsed):
     if not p:
         return None, False, "BAD_URL"
 
+    cache_key = p["url"].lower()
+    if cache_key in CHCRAWL_ENTITY_CACHE:
+        return CHCRAWL_ENTITY_CACHE[cache_key], False, ""
+
     if p["kind"] == "public":
         try:
+            await asyncio.sleep(random.uniform(2.5, 4.5))
             ent = await client.get_entity(p["username"])
+            CHCRAWL_ENTITY_CACHE[cache_key] = ent
             return ent, False, ""
+        except FloodWaitError as fw:
+            return None, False, f"FLOOD_LONG:{fw.seconds}"
         except Exception as e:
             return None, False, f"PUBLIC_ERR:{e}"
 
     if p["kind"] == "private_id":
         try:
             ent = await client.get_entity(p["channel_id"])
+            CHCRAWL_ENTITY_CACHE[cache_key] = ent
             return ent, False, ""
+        except FloodWaitError as fw:
+            return None, False, f"FLOOD_LONG:{fw.seconds}"
         except Exception as e:
             return None, False, f"PRIV_ID_ERR:{e}"
 
     if p["kind"] in ("invite", "private_invite"):
         inv_hash = p["hash"]
         try:
+            await asyncio.sleep(random.uniform(3.0, 6.0))
             chk = await client(CheckChatInviteRequest(inv_hash))
             if isinstance(chk, ChatInviteAlready):
+                CHCRAWL_ENTITY_CACHE[cache_key] = chk.chat
                 return chk.chat, False, ""
             if isinstance(chk, ChatInvitePeek):
-                try:
-                    return chk.chat, False, ""
-                except Exception:
-                    pass
+                CHCRAWL_ENTITY_CACHE[cache_key] = chk.chat
+                return chk.chat, False, ""
             if getattr(chk, "request_needed", False):
                 return None, False, "JOIN_APPROVAL_REQUIRED"
+        except FloodWaitError as fw:
+            return None, False, f"FLOOD_LONG:{fw.seconds}"
         except Exception as e:
             if "INVITE_HASH_EXPIRED" in str(e).upper():
                 return None, False, "INVITE_EXPIRED"
 
         if _chcrawl_get_daily_joins() >= CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY:
             return None, False, "DAILY_JOIN_LIMIT"
+        if _chcrawl_hourly_joins_count() >= CHCRAWL_MAX_PRIVATE_JOINS_PER_HOUR:
+            return None, False, "FLOOD_LONG:900"
 
         try:
             upd = await client(ImportChatInviteRequest(inv_hash))
             _chcrawl_inc_daily_joins()
+            CHCRAWL_HOURLY_JOINS.append(time.time())
             chats = getattr(upd, "chats", None) or []
             ent = chats[0] if chats else None
             await asyncio.sleep(random.uniform(*CHCRAWL_JOIN_DELAY_RANGE))
             if ent:
+                CHCRAWL_ENTITY_CACHE[cache_key] = ent
                 return ent, True, ""
             return None, True, "NO_CHAT_RETURNED"
         except FloodWaitError as fw:
-            if fw.seconds <= 120:
-                await asyncio.sleep(fw.seconds + 3)
-                try:
-                    upd = await client(ImportChatInviteRequest(inv_hash))
-                    _chcrawl_inc_daily_joins()
-                    chats = getattr(upd, "chats", None) or []
-                    return (chats[0] if chats else None), True, ""
-                except Exception as e2:
-                    return None, False, f"JOIN_ERR:{e2}"
             return None, False, f"FLOOD_LONG:{fw.seconds}"
         except Exception as e:
             msg_e = str(e).upper()
@@ -4587,12 +4612,14 @@ async def _chcrawl_open_channel_safe(url_or_parsed):
                 try:
                     chk = await client(CheckChatInviteRequest(inv_hash))
                     if getattr(chk, "chat", None):
+                        CHCRAWL_ENTITY_CACHE[cache_key] = chk.chat
                         return chk.chat, False, ""
                 except Exception:
                     pass
             return None, False, f"JOIN_ERR:{e}"
 
     return None, False, "UNSUPPORTED_URL"
+
 
 
 
@@ -5545,7 +5572,7 @@ async def _chcrawl_crawl_single_show(
 
         return {"status": stop_reason or "done", "title": pub_title, "copied": copied_now, "skipped": skipped_now}
     finally:
-        if joined_now and entity:
+        if CHCRAWL_AUTO_LEAVE_SHOW and joined_now and entity:
             try:
                 await asyncio.shield(_chcrawl_leave_channel_safe(entity))
             except Exception:
@@ -5572,8 +5599,7 @@ async def run_channel_crawler(
         return
     CHCRAWL_RUNNING, CHCRAWL_STOP = True, False
     LIVE_STATUS["chcrawl"] = f"Crawling {title_filter or source_kind}"
-    shows_done, shows_skipped, files_copied, files_skipped = 0, 0, 0, 0
-    stop_note = ""
+    shows_done, shows_skipped, shows_opened, files_copied, files_skipped = 0, 0, 0, 0, 0
     try:
         items = await _chcrawl_collect_catalog(source_kind=source_kind, title_filter=title_filter)
         if not items:
@@ -5622,6 +5648,7 @@ async def run_channel_crawler(
             if st == "skipped_done":
                 shows_skipped += 1
                 continue
+            shows_opened += 1
             if st == "DAILY_JOIN_LIMIT":
                 stop_note = f"🛡️ Reached safe daily cap (<code>{CHCRAWL_MAX_PRIVATE_JOINS_PER_DAY}</code> private joins/day). Resume tomorrow."
                 break
@@ -5640,7 +5667,10 @@ async def run_channel_crawler(
                         f"✅ <b>Crawled:</b> <code>{res['title']}</code> — <code>+{res['copied']}</code> copied, <code>{res['skipped']}</code> skipped",
                         parse_mode="HTML",
                     )
-            await asyncio.sleep(1.2)
+            if not title_filter and shows_opened >= CHCRAWL_MAX_SHOWS_PER_RUN:
+                stop_note = f"🛡️ Safe batch limit reached (<code>{CHCRAWL_MAX_SHOWS_PER_RUN}</code> shows this run). Wait 30–60 min and run again to continue."
+                break
+            await asyncio.sleep(random.uniform(*CHCRAWL_SHOW_DELAY_RANGE))
 
         await client.send_message(
             "me",
