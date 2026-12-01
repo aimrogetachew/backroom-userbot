@@ -5541,6 +5541,7 @@ async def _chcrawl_crawl_single_show(
     dest_ch = await get_or_create_genre_channel(cat)
 
     copied_now, skipped_now, last_ep_tag, stop_reason = 0, 0, "", ""
+    direct_files_seen, direct_seasons_seen = 0, set()
     cur_season = "S01"
     bot_buttons = []
     joined_fsub_entities = []
@@ -5607,6 +5608,12 @@ async def _chcrawl_crawl_single_show(
             vk = b_key if b_key != "STANDARD" else rt
             f_uid = str(getattr(getattr(m, "document", None), "id", "") or "")
 
+            direct_files_seen += 1
+            sm_seen = re.match(r"^S(\d{2})E\d{2,4}$", ep_tag or "")
+            if sm_seen:
+                direct_seasons_seen.add(int(sm_seen.group(1)))
+
+          
             if await exists_live_in_storage(pub_title, ep_tag, vk, file_unique_id=f_uid, file_size=sz):
                 skipped_now += 1
                 last_msg_id = max(last_msg_id, m.id)
@@ -5666,6 +5673,14 @@ async def _chcrawl_crawl_single_show(
                     await asyncio.sleep(20.0)
                 else:
                     await asyncio.sleep(random.uniform(*CHCRAWL_FILE_DELAY_RANGE))
+
+                if direct_files_seen > 0 and bot_buttons:
+            # Files first: only fall back to bot links for seasons/movies NOT already in channel files
+            bot_buttons = [
+                b for b in bot_buttons
+                if (b.get("link_kind") == "movie")
+                or (b.get("season_num") is not None and b["season_num"] not in direct_seasons_seen)
+            ]
 
         if bot_buttons and not stop_reason:
             seen_btn_keys = set()
@@ -5785,10 +5800,22 @@ async def run_channel_crawler(
             )
             return
 
-        # Crawl public & already-cached channels first (zero private joins needed)
-        items.sort(key=lambda e: (
-            0 if (e["parsed"]["kind"] == "public" or _chcrawl_get_state(e["url"])["channel_id"]) else 1
-        ))
+        filt_key = normalize_title_key(title_filter) if title_filter else ""
+        if filt_key and filt_key != "unknown":
+            # If exact title match(es) exist (e.g. "Dark"), crawl ONLY those instead of "Darknet", etc.
+            exact_hits = [e for e in items if normalize_title_key(e["title"]) == filt_key]
+            if exact_hits:
+                items = exact_hits
+            # Prefer already-cached/joined direct-file channels first, then private, then public bot-link channels
+            items.sort(key=lambda e: (
+                0 if _chcrawl_get_state(e["url"])["channel_id"] else (1 if e["parsed"]["kind"] != "public" else 2),
+                len(e["title"]),
+            ))
+        else:
+            # Bulk ".webget all": crawl public & already-cached channels first (zero private joins needed)
+            items.sort(key=lambda e: (
+                0 if (e["parsed"]["kind"] == "public" or _chcrawl_get_state(e["url"])["channel_id"]) else 1
+            ))
 
         scope_bits = []
         if target_seasons:
