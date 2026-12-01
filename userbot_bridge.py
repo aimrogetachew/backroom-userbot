@@ -241,7 +241,7 @@ def clean_for_movie_lookup(raw_name: str) -> str:
 
 def normalize_title_key(title: str) -> str:
     raw = re.sub(r"<[^>]+>", " ", str(title or ""))
-    raw = re.sub(r"[`*_]+", "", raw).strip()
+    raw = re.sub(r"[`*]+", "", raw).strip()
     s = AMHARIC_JUNK_RE.sub(" ", strip_emojis_and_diacritics(strip_uploader_and_junk(raw)))
     s = re.sub(r"\(\s*unknown\s*\)", " ", s, flags=re.I)
     s = re.sub(r"^\s*0*\d{1,4}\.\s+(?!S\d{1,2}E\d{1,4}\b)", "", s, flags=re.I).strip()
