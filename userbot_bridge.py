@@ -4617,7 +4617,7 @@ def _chcrawl_extract_bot_buttons(msg) -> list:
     return out
 
 
-async def _chcrawl_visit_ad_url(ad_url: str, wait_sec: float = 7.0, use_playwright: bool = False) -> bool:
+async def _chcrawl_visit_ad_url(ad_url: str, wait_sec: float = 7.5, use_playwright: bool = True) -> dict:
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 "
@@ -4630,30 +4630,40 @@ async def _chcrawl_visit_ad_url(ad_url: str, wait_sec: float = 7.0, use_playwrig
         try:
             from playwright.async_api import async_playwright
             async with async_playwright() as p:
-                browser = await p.chromium.launch(headless=True, args=["--no-sandbox"])
+                browser = await p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
                 ctx = await browser.new_context(user_agent=headers["User-Agent"])
                 page = await ctx.new_page()
                 try:
-                    await page.goto(ad_url, wait_until="domcontentloaded", timeout=20000)
+                    await page.goto(ad_url, wait_until="networkidle", timeout=20000)
                 except Exception:
-                    pass
+                    try:
+                        await page.goto(ad_url, wait_until="domcontentloaded", timeout=15000)
+                    except Exception:
+                        pass
                 await asyncio.sleep(wait_sec)
                 await browser.close()
-            return True
+            return {"ok": True, "mode": "playwright"}
         except Exception as e:
-            print(f"⚠️ Playwright ad visit unavailable/failed: {redact_secrets(e)}")
-            return False
+            print(f"⚠️ Playwright ad visit fallback to HTTP: {redact_secrets(e)}")
 
     try:
         jar = aiohttp.CookieJar()
         async with aiohttp.ClientSession(headers=headers, cookie_jar=jar) as session:
             async with session.get(ad_url, allow_redirects=True, timeout=15) as resp:
-                await resp.text()
+                body = await resp.text()
+            m_ref = re.search(r'http-equiv=["\']refresh["\'][^>]*url=([^"\'>\s]+)', body or "", re.I)
+            if m_ref:
+                next_u = m_ref.group(1).strip()
+                if next_u.startswith("http"):
+                    await asyncio.sleep(2.0)
+                    async with session.get(next_u, allow_redirects=True, timeout=15) as r2:
+                        await r2.text()
         await asyncio.sleep(wait_sec)
-        return True
+        return {"ok": True, "mode": "http"}
     except Exception as e:
         print(f"⚠️ HTTP ad visit failed: {redact_secrets(e)}")
-        return False
+        return {"ok": False, "mode": "error"}
+
 
 
 def _chcrawl_find_ad_buttons(msg):
@@ -4778,7 +4788,12 @@ async def _chcrawl_collect_from_store_bot(
     last_msgs = await client.get_messages(bot_ent, limit=1)
     min_id = last_msgs[0].id if last_msgs else 0
 
-    await client.send_message(bot_ent, f"/start {start_payload}")
+    from telethon.tl.functions.messages import StartBotRequest
+    try:
+        await client(StartBotRequest(bot=bot_ent, peer=bot_ent, start_param=start_payload))
+    except Exception:
+        await client.send_message(bot_ent, f"/start {start_payload}")
+
 
     copied, skipped, last_ep, stop_reason = 0, 0, "", ""
     seen_ids, ad_attempts = set(), {}
@@ -4813,21 +4828,24 @@ async def _chcrawl_collect_from_store_bot(
                 attempts = ad_attempts.get(m.id, 0)
                 if attempts < 2:
                     ad_attempts[m.id] = attempts + 1
-                    use_pw = (attempts == 1)
-                    await _chcrawl_visit_ad_url(ad_url, wait_sec=7.0, use_playwright=use_pw)
+                    await client.send_message(
+                        "me",
+                        f"⏳ <b>5s Ad Gate on @{bot_username}:</b> opening ad &amp; waiting 7.5s...",
+                        parse_mode="HTML",
+                    )
+                    visit = await _chcrawl_visit_ad_url(ad_url, wait_sec=7.5, use_playwright=True)
                     try:
                         cb_res = await asyncio.wait_for(confirm_btn.click(), timeout=10.0)
-                        cb_msg = (getattr(cb_res, "message", "") or "").lower()
+                        cb_msg = (getattr(cb_res, "message", "") or "").strip()
                         last_activity = time.time()
-                        if any(k in cb_msg for k in ("ad", "wait", "click", "5s", "first")) and not use_pw:
-                            await _chcrawl_visit_ad_url(ad_url, wait_sec=7.5, use_playwright=True)
-                            try:
-                                await asyncio.wait_for(confirm_btn.click(), timeout=10.0)
-                            except Exception:
-                                pass
-                            last_activity = time.time()
-                    except Exception:
-                        pass
+                        if cb_msg:
+                            await client.send_message(
+                                "me",
+                                f"ℹ️ <b>@{bot_username} Ad Check ({visit['mode']}):</b> <code>{cb_msg[:180]}</code>",
+                                parse_mode="HTML",
+                            )
+                    except Exception as e:
+                        print(f"⚠️ Ad confirm click error: {redact_secrets(e)}")
                 continue
 
             if "choose options" in txt.lower() and getattr(m, "buttons", None):
