@@ -2475,9 +2475,17 @@ async def _sync_existing_index_cards_from_channel(index_ch: int) -> dict:
                 pass
     return found
 
-ALLOWED_RESOLUTIONS = {"480P", "720P", "1080P"}
-BLOCKED_RESOLUTIONS = {"144P", "240P", "360P", "540P", "576P", "1440P", "2160P", "4K", "8K"}
-TARGET_REFILL_RES = ("480P", "720P", "1080P")
+ALLOWED_RESOLUTIONS = {"360P", "480P", "720P", "1080P"}
+BLOCKED_RESOLUTIONS = {"144P", "240P", "540P", "576P", "1440P", "2160P", "4K", "8K"}
+TARGET_REFILL_RES = ("360P", "480P", "720P", "1080P")
+TARGET_REFILL_COMBOS = (
+    ("360P", "X264"),
+    ("480P", "X264"),
+    ("720P", "X264"),
+    ("720P", "X265"),
+    ("1080P", "X264"),
+    ("1080P", "X265"),
+)
 
 REBUILD_STOP = False
 REFILL_STOP = False
@@ -2808,7 +2816,7 @@ async def update_series_index_card(
             "WHERE slug_key=? AND ep_tag LIKE 'S%E%' AND message_id > 0",
             (slug,)
         ).fetchall()
-        if r[0] and re.fullmatch(r"S\d{2}", r[0].upper())
+        if r[0] and re.fullmatch(r"S(?:0[1-9]|[1-9]\d)", r[0].upper())
     ]
 
     s_list = sorted([
@@ -3035,12 +3043,76 @@ async def _consolidate_existing_series_files(
     }
 
 
-def _get_missing_target_resolutions(slug: str, season_num: int) -> list:
-    """Checks which of 480P / 720P / 1080P are still missing for a season (so refill fills resolutions too without duplicates)."""
+_JUNK_TITLE_ONLY_RE = re.compile(
+    r"^(?:144p|240p|360p|480p|540p|576p|720p|1080p|1440p|2160p|4k|x264|x265|hevc|dual|multi|"
+    r"hindi|tamil|telugu|malayalam|kannada|english|eng|sub|dub|esub|msub|web|dl|rip|bluray|hdrip|\d+|\s)+$",
+    re.I,
+)
+
+
+def _is_junk_series_title(clean_t: str) -> bool:
+    s = (clean_t or "").strip()
+    return (not s) or s == "unknown" or len(s) < 2 or bool(_JUNK_TITLE_ONLY_RE.fullmatch(s))
+
+
+def _get_missing_target_qualities(slug: str, season_num: int, expected_eps: int = 0) -> list:
+    """Checks 360p/480p/720p/1080p across x264 & x265 (even when episodes are full) so missing qualities refill with zero duplicates."""
     sc = f"S{int(season_num):02d}"
-    variants = get_available_season_variants(slug, sc)
-    have_res = {extract_resolution_tag(v.get("variant_key", ""), "") for v in variants}
-    return [r for r in TARGET_REFILL_RES if r not in have_res]
+    conn = sqlite3.connect("storage_index.db")
+    rows = conn.execute(
+        "SELECT ep_tag, variant_key, res_tag, file_name FROM indexed_files_v4 "
+        "WHERE slug_key=? AND ep_tag LIKE ? AND message_id > 0",
+        (slug, f"{sc}E%"),
+    ).fetchall()
+    conn.close()
+
+    bucket_eps, all_eps = {}, set()
+    for ep_tag, vk, rt, fn in rows:
+        ep_u = (ep_tag or "").upper()
+        if not re.match(r"^S\d{2}E\d{2,4}$", ep_u):
+            continue
+        comb = f"{vk or ''} {rt or ''} {fn or ''}"
+        res = extract_resolution_tag(comb, "")
+        if not res or not _is_allowed_resolution(res) or not _is_allowed_codec(comb):
+            continue
+        codec = "X265" if re.search(r"x265|h\.?265|hevc", comb, re.I) else "X264"
+        all_eps.add(ep_u)
+        bucket_eps.setdefault((res, codec), set()).add(ep_u)
+
+    need_cnt = max(expected_eps or 0, len(all_eps), 1)
+    return [
+        f"{res.lower()} {codec.lower()}"
+        for res, codec in TARGET_REFILL_COMBOS
+        if len(bucket_eps.get((res, codec), set())) < need_cnt
+    ]
+
+
+def _match_catalog_entries_for_show(catalog: list, pub_title: str, clean_t: str) -> list:
+    """Matches a series against pre-loaded TV_Series_Index / TVSeries_Home / All_Anime_Home entries."""
+    want_keys = {clean_t}
+    no_the = re.sub(r"^the\s+", "", clean_t).strip()
+    if no_the and no_the != "unknown":
+        want_keys.add(no_the)
+    pub_k = normalize_title_key(pub_title)
+    if pub_k and pub_k != "unknown":
+        want_keys.add(pub_k)
+        pub_nt = re.sub(r"^the\s+", "", pub_k).strip()
+        if pub_nt:
+            want_keys.add(pub_nt)
+
+    scored = []
+    for e in (catalog or []):
+        et = e.get("title") or ""
+        ek = normalize_title_key(et)
+        ek_nt = re.sub(r"^the\s+", "", ek).strip()
+        if ek in want_keys or (ek_nt and ek_nt in want_keys):
+            scored.append((100.0, e))
+            continue
+        sc = score_title_match(et, pub_title, expected_media_type="series")
+        if sc >= 72.0:
+            scored.append((sc, e))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [e for _, e in scored]
 
 
 async def _refill_series_from_channel_resources(
@@ -3048,28 +3120,25 @@ async def _refill_series_from_channel_resources(
     clean_t: str,
     meta: dict,
     target_seasons: list = None,
-    target_eps: set = None
+    target_eps: set = None,
+    cached_catalog: list = None
 ) -> dict:
-    """Pulls missing episodes & target resolutions from TV_Series_Index / TVSeries_Home / All_Anime_Home."""
+    """Pulls missing episodes & 360p/480p/720p/1080p x264/x265 qualities from TV_Series_Index / TVSeries_Home / All_Anime_Home."""
     global CHCRAWL_RUNNING, CHCRAWL_STOP
     if CHCRAWL_RUNNING:
         return {"copied": 0, "blocked": True, "note": "channel crawler busy (continuing via bots)"}
     CHCRAWL_RUNNING, CHCRAWL_STOP = True, False
     LIVE_STATUS["chcrawl"] = f"Refill crawling {pub_title}"
     try:
-        is_anime = detect_category(pub_title, "", {**meta, "is_series": True}) == "anime"
-        source_kind = "anime" if is_anime else "all"
-        entries = await _chcrawl_collect_catalog(source_kind=source_kind, title_filter=pub_title)
-        if not entries and is_anime:
-            entries = await _chcrawl_collect_catalog(source_kind="all", title_filter=pub_title)
-        if not entries:
-            return {"copied": 0, "blocked": False, "note": ""}
+        if cached_catalog is not None:
+            strict_entries = _match_catalog_entries_for_show(cached_catalog, pub_title, clean_t)
+        else:
+            is_anime = detect_category(pub_title, "", {**meta, "is_series": True}) == "anime"
+            entries = await _chcrawl_collect_catalog(source_kind="anime" if is_anime else "all", title_filter=pub_title)
+            if not entries:
+                entries = await _chcrawl_collect_catalog(source_kind="all", title_filter="")
+            strict_entries = _match_catalog_entries_for_show(entries, pub_title, clean_t)
 
-        strict_entries = [
-            e for e in entries
-            if normalize_title_key(e["title"]) == clean_t
-            or score_title_match(e["title"], pub_title, expected_media_type="series") >= 75.0
-        ]
         if not strict_entries:
             return {"copied": 0, "blocked": False, "note": ""}
 
@@ -3151,10 +3220,10 @@ async def refill_series_advanced(
     fill_resolutions: bool = True
 ) -> dict:
     """
-    3-Tier Advanced Refill Engine (1st to Last A-Z for All Series, or Single Series/Season):
+    3-Tier Advanced Refill Engine (Verified Series Only — Zero Movies):
     Tier 1: Storage Consolidation across ALL channels
-    Tier 2: Channel Resources (TV_Series_Index / TVSeries_Home / All_Anime_Home)
-    Tier 3: Resource Search Bot Pool (missing episodes + missing 480p/720p/1080p x264/x265 resolutions, zero duplicates)
+    Tier 2: Pre-loaded Channel Index Resources (TV_Series_Index / TVSeries_Home / All_Anime_Home)
+    Tier 3: Resource Search Bot Pool (missing episodes + 360p/480p/720p/1080p x264 & x265 even when episodes are full, zero duplicates)
     """
     global REFILL_RUNNING, REFILL_STOP
     if REFILL_RUNNING:
@@ -3182,46 +3251,47 @@ async def refill_series_advanced(
             targets.append((ct, pub, {**meta, "is_series": True}, [target_title, ct]))
         else:
             conn = sqlite3.connect("storage_index.db")
-            card_rows = conn.execute("SELECT slug_key, clean_title, public_title FROM series_index_cards ORDER BY lower(public_title) ASC").fetchall()
-            raw_rows = conn.execute(
-                "SELECT DISTINCT clean_title, ep_tag FROM media_mirror WHERE ep_tag LIKE 'S%E%' "
-                "UNION SELECT DISTINCT clean_title, ep_tag FROM indexed_files_v4 WHERE ep_tag LIKE 'S%E%' AND message_id>0"
+            card_rows = conn.execute(
+                "SELECT slug_key, clean_title, public_title FROM series_index_cards ORDER BY index_message_id ASC"
             ).fetchall()
             conn.close()
 
-            merged = {}
-            for sk, ct, pub in card_rows:
-                if ct and ct != "unknown":
-                    merged[sk] = {"ct": ct, "pub": pub or ct.title(), "aliases": {ct}}
-            for ct, ep in raw_rows:
-                if not ct or ct == "unknown" or not re.match(r"^S\d{2}E\d{2,4}$", (ep or "").upper()):
-                    continue
-                base_k = re.sub(r"^the\s+", "", ct).strip() or ct
-                sk = make_slug_key(ct)
-                sk_nt = make_slug_key(base_k)
-                hit_sk = sk if sk in merged else (sk_nt if sk_nt in merged else sk)
-                ent = merged.setdefault(hit_sk, {"ct": ct, "pub": ct.title(), "aliases": set()})
-                ent["aliases"].add(ct)
-
             sem = asyncio.Semaphore(6)
-            async def _prep_target(ent):
+            async def _prep_card(row):
+                sk, ct, pub_db = row
+                if _is_junk_series_title(ct):
+                    return None
                 async with sem:
                     if REFILL_STOP:
                         return None
-                    m = await fetch_meta(ent["pub"], force_type="series")
-                    pub = m.get("public_title") or ent["pub"]
+                    m = await fetch_meta(pub_db or ct, force_type="series")
+                    pub = pub_db or m.get("public_title") or ct.title()
                     canon_ct = normalize_title_key(pub)
-                    if not canon_ct or canon_ct == "unknown":
-                        canon_ct = ent["ct"]
-                    return (canon_ct, pub, {**m, "is_series": True}, sorted(ent["aliases"] | {canon_ct}))
+                    if _is_junk_series_title(canon_ct):
+                        canon_ct = ct
+                    return (canon_ct, pub, {**m, "is_series": True}, sorted({ct, canon_ct}))
 
-            prepped = await asyncio.gather(*(_prep_target(e) for e in merged.values()))
+            prepped = await asyncio.gather(*(_prep_card(r) for r in card_rows))
             seen_ct = set()
             for item in prepped:
                 if item and item[0] not in seen_ct:
                     seen_ct.add(item[0])
                     targets.append(item)
-            targets.sort(key=lambda x: x[1].lower())  # 1st to Last (A -> Z)
+
+        cached_ch_catalog = None
+        if use_channel_resources and not REFILL_STOP:
+            LIVE_STATUS["refill"] = "Loading channel index resources..."
+            cached_ch_catalog = await _chcrawl_collect_catalog(source_kind="all", title_filter="")
+            await client.send_message(
+                "me",
+                f"📡 <b>Channel Index Resources Loaded:</b> <code>{len(cached_ch_catalog)}</code> show link(s) ready "
+                f"(TV_Series_Index / TVSeries_Home / All_Anime_Home)."
+                + (
+                    "\n⚠️ <i>0 links found — verify your account is joined to the source index channels.</i>"
+                    if not cached_ch_catalog else ""
+                ),
+                parse_mode="HTML"
+            )
 
         total_found, total_forwarded, total_ch_copied = 0, 0, 0
         queued_items, ch_blocked_note = [], ""
@@ -3230,7 +3300,7 @@ async def refill_series_advanced(
         scope_str = (
             f" — <code>{target_title}</code>"
             + (f" ({', '.join(f'S{s:02d}' for s in req_seasons_list)})" if req_seasons_list else " (Full Series)")
-            if target_title else f" — <code>ALL SERIES (1 to {len(targets)})</code>"
+            if target_title else f" — <code>VERIFIED SERIES (1 to {len(targets)})</code>"
         )
         lines = [f"🔁 <b>Advanced Series Refill Report</b>{scope_str}"]
 
@@ -3261,10 +3331,10 @@ async def refill_series_advanced(
             if req_seasons_list:
                 check_seasons = req_seasons_list
             else:
-                check_seasons = sorted(set(off_seasons.keys()) | set(have_map.keys())) or [1]
+                check_seasons = sorted(s for s in (set(off_seasons.keys()) | set(have_map.keys())) if s >= 1) or [1]
 
             def _compute_gaps(hmap: dict):
-                whole_s, partial_s, res_gap_s = [], {}, {}
+                whole_s, partial_s, qual_gap_s = [], {}, {}
                 for sn in check_seasons:
                     oeps = off_seasons.get(sn) or []
                     if req_eps_set:
@@ -3277,26 +3347,26 @@ async def refill_series_advanced(
                                 whole_s.append(sn)
                             else:
                                 partial_s[sn] = (miss, len(oeps))
-                            continue
                     elif not heps:
                         whole_s.append(sn)
-                        continue
-                    if fill_resolutions:
-                        m_res = _get_missing_target_resolutions(slug, sn)
-                        if m_res:
-                            res_gap_s[sn] = m_res
-                return whole_s, partial_s, res_gap_s
 
-            miss_whole, miss_partial, miss_res = _compute_gaps(have_map)
+                    if fill_resolutions and sn not in whole_s:
+                        m_quals = _get_missing_target_qualities(slug, sn, expected_eps=len(oeps))
+                        if m_quals:
+                            qual_gap_s[sn] = m_quals
+                return whole_s, partial_s, qual_gap_s
 
-            # Tier 2: Channel Resources FIRST (for missing episodes OR missing 480p/720p/1080p)
+            miss_whole, miss_partial, miss_qual = _compute_gaps(have_map)
+
+            # Tier 2: Channel Index Resources FIRST (for missing episodes AND missing 360p/480p/720p/1080p x264/x265)
             ch_copied_now = 0
-            if (miss_whole or miss_partial or miss_res) and not channel_crawl_blocked and not REFILL_STOP:
-                needed_seasons = sorted(set(miss_whole) | set(miss_partial.keys()) | set(miss_res.keys()))
+            if (miss_whole or miss_partial or miss_qual) and not channel_crawl_blocked and not REFILL_STOP:
+                needed_seasons = sorted(set(miss_whole) | set(miss_partial.keys()) | set(miss_qual.keys()))
                 ch_res = await _refill_series_from_channel_resources(
                     pub, ct, meta,
                     target_seasons=needed_seasons if req_seasons_list else None,
-                    target_eps=req_eps_set
+                    target_eps=req_eps_set,
+                    cached_catalog=cached_ch_catalog
                 )
                 ch_copied_now = ch_res.get("copied", 0)
                 total_ch_copied += ch_copied_now
@@ -3305,14 +3375,17 @@ async def refill_series_advanced(
                     ch_blocked_note = ch_res.get("note", "")
                 if ch_copied_now > 0:
                     have_map = get_indexed_seasons_and_eps(ct)
-                    miss_whole, miss_partial, miss_res = _compute_gaps(have_map)
+                    miss_whole, miss_partial, miss_qual = _compute_gaps(have_map)
 
-            # Refresh 16:9 Landscape card immediately
-            all_have_tags = [f"S{sn:02d}E{en:02d}" for sn, el in have_map.items() for en in el]
-            if all_have_tags:
-                await update_series_index_card({**meta, "is_series": True}, sorted(all_have_tags)[0], alias_titles=aliases)
+            # Refresh existing card ONLY if files were added (never spawns unverified text-only cards)
+            all_have_tags = [f"S{sn:02d}E{en:02d}" for sn, el in have_map.items() if sn >= 1 for en in el]
+            if all_have_tags and (cons["forwarded_files"] > 0 or ch_copied_now > 0 or target_title):
+                await update_series_index_card(
+                    {**meta, "is_series": True}, sorted(all_have_tags)[0],
+                    alias_titles=aliases, upgrade_to_landscape=False
+                )
 
-            # Tier 3: Queue remaining episode gaps AND missing target resolutions (480p/720p/1080p) to Resource Bots
+            # Tier 3: Queue remaining episode gaps + missing 360p/480p/720p/1080p x264/x265 variants to Resource Bots
             bot_notes = []
             if use_bot_resources and not REFILL_STOP:
                 for sn, (missing, total_o) in sorted(miss_partial.items()):
@@ -3338,18 +3411,18 @@ async def refill_series_advanced(
                     bot_notes.append(f"Full: {s_lbl}")
                     queued_items.append(f"{pub} [{s_lbl}]")
 
-                if miss_res:
-                    res_seasons = sorted(miss_res.keys())
+                qual_only_seasons = sorted(s for s in miss_qual if s not in miss_partial and s not in miss_whole)
+                if qual_only_seasons:
                     TITLE_QUEUE.append((
                         {
-                            "raw": f"{pub} S{res_seasons} resolutions", "title": pub, "year": meta.get("year"),
-                            "media_type": "series", "seasons": res_seasons, "season": res_seasons[0],
+                            "raw": f"{pub} S{qual_only_seasons} qualities", "title": pub, "year": meta.get("year"),
+                            "media_type": "series", "seasons": qual_only_seasons, "season": qual_only_seasons[0],
                             "episodes": None, "all_qualities": True, "manual": True
                         }, True
                     ))
-                    r_desc = ", ".join(f"S{s:02d}({'/'.join(r.lower() for r in rl)})" for s, rl in sorted(miss_res.items()))
-                    bot_notes.append(f"Res: {r_desc}")
-                    queued_items.append(f"{pub} [Res: {r_desc}]")
+                    q_lbl = ", ".join(f"S{s:02d}" for s in qual_only_seasons)
+                    bot_notes.append(f"Qualities(360-1080 x264/x265): {q_lbl}")
+                    queued_items.append(f"{pub} [Qualities: {q_lbl}]")
 
                 if queued_items and not CURRENT_PIPELINE_ACTIVE:
                     asyncio.create_task(process_queue())
@@ -3357,7 +3430,7 @@ async def refill_series_advanced(
             if target_title or cons["forwarded_files"] > 0 or ch_copied_now > 0 or bot_notes:
                 have_summary = ", ".join(
                     f"S{s:02d}:{len(e)}eps" for s, e in sorted(have_map.items())
-                    if (not seasons_filter or s in seasons_filter)
+                    if s >= 1 and (not seasons_filter or s in seasons_filter)
                 ) or "None yet"
                 lines.append(
                     f"📺 <b>{idx}. {pub}</b>\n"
@@ -3370,7 +3443,7 @@ async def refill_series_advanced(
             asyncio.create_task(process_queue())
 
         lines.append(
-            f"\n🏁 <b>Summary:</b> Audited <code>{len(targets)}</code> series (1st→Last) | "
+            f"\n🏁 <b>Summary:</b> Audited <code>{len(targets)}</code> verified series | "
             f"Consolidated: <code>+{total_forwarded}</code> | "
             f"Channels Filled: <code>+{total_ch_copied}</code> | "
             f"Bots Queued: <code>{len(queued_items)}</code> job(s)."
@@ -3388,6 +3461,7 @@ async def refill_series_advanced(
     finally:
         REFILL_RUNNING = False
         LIVE_STATUS["refill"] = "Idle"
+
 
 def _repair_stored_series_titles_in_db() -> int:
     """Re-normalizes existing episode titles in media_mirror & indexed_files_v4 so split episodes collapse into 1 series."""
@@ -3567,35 +3641,40 @@ async def rebuild_series_index_channel(refill_missing: bool = True, force_recrea
                 break
             pub_n = ent["meta"].get("public_title") or ent["clean_t"]
             LIVE_STATUS["rebuild"] = f"Cards {idx}/{len(sorted_verified)}: {pub_n}"
-            _unify_series_slug_in_db(ent["clean_t"], canon_slug, alias_titles=list(ent["aliases"]))
-            lm = _find_linked_movies_for_series(ent["clean_t"])
-            movies_linked += len(lm)
+            try:
+                _unify_series_slug_in_db(ent["clean_t"], canon_slug, alias_titles=list(ent["aliases"]))
+                lm = _find_linked_movies_for_series(ent["clean_t"])
+                movies_linked += len(lm)
 
-            need_fresh = force_recreate_all or (canon_slug not in existing_cards) or (not existing_cards[canon_slug].get("is_photo"))
-            st = await update_series_index_card(
-                ent["meta"], sorted(list(ent["eps"]))[0],
-                force_resend=need_fresh, linked_movies=lm, alias_titles=list(ent["aliases"]),
-                upgrade_to_landscape=True
-            )
-            if st in ("created", "updated"):
-                verified_slugs.add(canon_slug)
-            if st == "created":
-                created += 1
-                created_names.append(pub_n)
-                await asyncio.sleep(1.1)
-            elif st == "updated":
-                updated += 1
-                await asyncio.sleep(0.35)
-            else:
+                need_fresh = force_recreate_all or (canon_slug not in existing_cards) or (not existing_cards[canon_slug].get("is_photo"))
+                st = await update_series_index_card(
+                    ent["meta"], sorted(list(ent["eps"]))[0],
+                    force_resend=need_fresh, linked_movies=lm, alias_titles=list(ent["aliases"]),
+                    upgrade_to_landscape=need_fresh
+                )
+                if st in ("created", "updated"):
+                    verified_slugs.add(canon_slug)
+                if st == "created":
+                    created += 1
+                    created_names.append(pub_n)
+                    await asyncio.sleep(1.1)
+                elif st == "updated":
+                    updated += 1
+                    await asyncio.sleep(0.35)
+                else:
+                    failed_cards += 1
+            except Exception as card_err:
                 failed_cards += 1
+                print(f"⚠️ Rebuild card failed ({pub_n}): {redact_secrets(card_err)}")
 
             if idx % 25 == 0 and idx < len(sorted_verified):
                 await client.send_message(
                     "me",
                     f"🖼️ <b>Cards Progress:</b> <code>{idx}/{len(sorted_verified)}</code> "
-                    f"(New: <code>{created}</code> | Updated: <code>{updated}</code>)...",
+                    f"(New: <code>{created}</code> | Updated: <code>{updated}</code> | Failed: <code>{failed_cards}</code>)...",
                     parse_mode="HTML"
                 )
+
 
         if not REBUILD_STOP:
             stale_mids, stale_slugs = [], []
@@ -4713,7 +4792,7 @@ def _parse_advanced_target_args(raw_arg: str) -> dict:
     seasons, eps = [], set()
     q_pref = None
 
-    qm = re.search(r"\b(480p|720p|1080p|best)(?:\s+(x264|x265|hevc))?\b", s, re.I)
+    qm = re.search(r"\b(360p|480p|720p|1080p|best)(?:\s+(x264|x265|hevc))?\b", s, re.I)
     if qm:
         q_pref = qm.group(0).strip()
         s = (s[:qm.start()] + " " + s[qm.end():]).strip()
@@ -5240,8 +5319,11 @@ async def _advanced_manual_commands_router(event):
             parse_mode="HTML"
         )
         async def _run_rebuild():
-            res = await rebuild_series_index_channel(refill_missing=not cards_only, force_recreate_all=fresh)
-            await client.send_message("me", res["summary"], parse_mode="HTML")
+            try:
+                res = await rebuild_series_index_channel(refill_missing=not cards_only, force_recreate_all=fresh)
+                await client.send_message("me", res["summary"], parse_mode="HTML")
+            except Exception as e:
+                await client.send_message("me", f"⚠️ <b>Rebuild Crashed:</b> <code>{redact_secrets(e)[:300]}</code>", parse_mode="HTML")
         _register_bg_task("rebuild", _run_rebuild())
         raise events.StopPropagation
 
