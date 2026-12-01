@@ -517,9 +517,11 @@ def extract_season_ep_tag(text: str, default_season: str = "S01") -> str:
     em = re.search(r"\b(?:E|EP\.?|Episode\s*)0*(\d{1,4})\b", t, re.I)
     if em:
         return f"{(f'S{int(sm.group(1)):02d}' if sm else default_season.upper())}E{int(em.group(1)):02d}"
-    lead_m = re.match(r"^\s*0*(\d{1,4})\.\s+[A-Za-z]", t)
-    if lead_m and 1 <= int(lead_m.group(1)) <= 2500:
-        return f"{default_season.upper()}E{int(lead_m.group(1)):02d}"
+    lead_m = re.match(r"^\s*(?:0*(\d{1,4})\.\s+|0(\d{1,3})\s*[\-–—]\s+)[A-Za-z]", t)
+    if lead_m:
+        ln = int(lead_m.group(1) or lead_m.group(2))
+        if 1 <= ln <= 2500 and not (1950 <= ln <= 2039):
+            return f"{(f'S{int(sm.group(1)):02d}' if sm else default_season.upper())}E{ln:02d}"
     in_series_job = bool(ACTIVE_JOB and (ACTIVE_JOB.get("media_type") == "series" or ACTIVE_JOB.get("ep_tag", "").startswith("S")))
     if in_series_job or re.search(r"(?:[\-–]\s*0*\d{2,4}\b|\b0\d{2}\b)", t):
         lep = detect_loose_episode_num(t, allow_unpadded=in_series_job)
@@ -1267,11 +1269,34 @@ async def get_or_build_season_arcs(slug_key: str, season_code: str, title: str, 
     return [a for a in arcs if any(ep in avail_set for ep in range(a["start_ep"], a["end_ep"] + 1))]
 
   
-def get_season_messages_for_slug(slug_key: str, season_prefix: str, variant_filter: str = None, start_ep: int = 0, end_ep: int = 0) -> list:
+def lookup_episode_arc_label(slug_key: str, season_code: str, ep_num: int, arcs_cache: list = None) -> str:
+    if not ep_num or ep_num <= 0:
+        return ""
+    arcs = arcs_cache
+    if arcs is None:
+        conn = sqlite3.connect("storage_index.db")
+        rows = conn.execute(
+            "SELECT label, start_ep, end_ep FROM series_episode_arcs "
+            "WHERE slug_key=? AND season_code=? ORDER BY arc_idx ASC",
+            (slug_key, (season_code or "S01").upper())
+        ).fetchall()
+        conn.close()
+        arcs = [{"label": r[0], "start_ep": r[1], "end_ep": r[2]} for r in rows]
+    for a in arcs:
+        if int(a["start_ep"]) <= ep_num <= int(a["end_ep"]):
+            lbl = str(a["label"] or "").strip()
+            if lbl and lbl.lower() != "episodes":
+                if not re.search(r"\b(?:arc|saga)\b", lbl, re.I):
+                    lbl = re.sub(r"\s*(\(Pt\s*\d+\))$", r" Arc \1", lbl) if re.search(r"\(Pt\s*\d+\)$", lbl) else f"{lbl} Arc"
+                return lbl
+    return ""
+
+
+def get_season_messages_for_slug(slug_key: str, season_prefix: str, variant_filter: str = None, start_ep: int = 0, end_ep: int = 0, include_meta: bool = False) -> list:
     _hydrate_slug_from_mirror(slug_key, season_prefix)
     conn = sqlite3.connect("storage_index.db")
     rows = conn.execute(
-        "SELECT channel_id, message_id, ep_tag, upper(variant_key), upper(res_tag), audio_tier "
+        "SELECT channel_id, message_id, ep_tag, upper(variant_key), upper(res_tag), audio_tier, COALESCE(file_name, '') "
         "FROM indexed_files_v4 WHERE slug_key=? AND ep_tag LIKE ? AND message_id > 0 "
         "ORDER BY audio_tier DESC, id DESC",
         (slug_key, f"{season_prefix.upper()}%")
@@ -1279,7 +1304,7 @@ def get_season_messages_for_slug(slug_key: str, season_prefix: str, variant_filt
     conn.close()
     vf = (variant_filter or "ALL").upper().strip()
     picked = {}
-    for cid, mid, ep, vk, rt, _ in rows:
+    for cid, mid, ep, vk, rt, at, fn in rows:
         ep_n = episode_num_from_tag(ep)
         if start_ep and end_ep and not (start_ep <= ep_n <= end_ep):
             continue
@@ -1288,9 +1313,12 @@ def get_season_messages_for_slug(slug_key: str, season_prefix: str, variant_filt
             continue
         dedup_k = ep if vf != "ALL" else f"{ep}:{b_key}"
         if dedup_k not in picked:
-            picked[dedup_k] = (ep_n, cid, mid, ep, b_key, rt)
+            picked[dedup_k] = (ep_n, cid, mid, ep, b_key, rt, int(at or 1), fn or "")
     ordered = sorted(picked.values(), key=lambda x: (x[0], x[4]))
+    if include_meta:
+        return [(x[1], x[2], x[3], x[4], x[5], x[6], x[7]) for x in ordered]
     return [(x[1], x[2], x[3], x[4], x[5]) for x in ordered]
+
 
 
 def get_available_season_variants(slug_key: str, season_prefix: str, start_ep: int = 0, end_ep: int = 0) -> list:
@@ -2075,35 +2103,122 @@ def _get_live_caption_template() -> str:
         pass
     return ""
 
-def build_clean_episode_caption(pub_title: str, ep_tag: str, res_tag: str = "", codec: str = "", audio_tier: int = 1, raw_fn: str = "", is_anime: bool = False) -> str:
-    """Reference-style ultra-clean 1-line caption for Series & Anime episodes."""
+def _esc_html(val: str) -> str:
+    return str(val or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def extract_exact_episode_title(raw_fn: str, pub_title: str = "") -> str:
+    """Extracts the exact episode title from filenames like '01 - First Kiss.mkv' while stripping channel/tech junk."""
+    s = strip_uploader_and_junk(str(raw_fn or ""))
+    if not s:
+        return ""
+    s = re.sub(
+        r"[\[\(][^\]\)]*(?:144p|240p|360p|480p|540p|576p|720p|1080p|1440p|2160p|4k|x264|x265|hevc|h\.?26[45]|"
+        r"10bit|8bit|dual|multi|sub|dub|esub|msub|aac|ddp|bluray|web-?dl|webrip|hdrip|eng|jap|jpn|hin|mkv|mp4)[^\]\)]*[\]\)]",
+        " ", s, flags=re.I
+    )
+    s = re.sub(r"^\s*\[[^\]]{1,24}\]\s*", "", s)
+    s = re.sub(r"[\[\(]\s*[\]\)]", " ", s)
+    if s.count(".") >= 2 and " " not in s[:20]:
+        s = s.replace(".", " ")
+    s = re.sub(r"\s+", " ", s.replace("_", " ")).strip()
+
+    cand = ""
+    m_lead = re.match(r"^\s*0*\d{1,4}\s*(?:[\-–—:]|\.)\s+(.+)$", s)
+    if m_lead:
+        cand = m_lead.group(1).strip()
+    else:
+        m_after = re.search(
+            r"(?:\bS0*\d{1,2}\s*[\.\-_ ]*E0*\d{1,4}\b|\b(?:Episode|Ep\.?)\s*0*\d{1,4}\b|\s[\-–—]\s*0*\d{1,4}\b)\s*(?:[\-–—:·•]\s*|\s+)(.+)$",
+            s, re.I
+        )
+        if m_after:
+            cand = m_after.group(1).strip()
+    if not cand:
+        return ""
+
+    cand = re.sub(
+        r"\b(?:144p|240p|360p|480p|540p|576p|720p|1080p|1440p|2160p|4k|8k|"
+        r"x264|x265|hevc|h\.?26[45]|av1|vp9|10\s*-?bit|8\s*-?bit|"
+        r"dual(?:\s*aud(?:io)?)?|multi(?:\s*aud(?:io)?)?|esub|msub|sub(?:bed|titles?)?|dub(?:bed)?|"
+        r"blu-?ray|bdrip|brrip|web-?dl|webrip|hdrip|dvdrip|aac\d*|ddp\d*|flac|6ch|2ch|"
+        r"uncensored|uncut|remastered|v\d)\b.*$",
+        "", cand, flags=re.I
+    )
+    cand = re.sub(r"[\[\(\{].*$", "", cand).strip(" -–—:·•.|_")
+    cand = re.sub(r"\s+", " ", cand).strip()
+    if not cand or len(cand) < 2 or cand.isdigit():
+        return ""
+    if pub_title:
+        nk_cand, nk_pub = normalize_title_key(cand), normalize_title_key(pub_title)
+        if nk_cand == nk_pub or (nk_cand and nk_pub and nk_cand in (nk_pub, re.sub(r"^the\s+", "", nk_pub))):
+            return ""
+        m_dup = re.match(rf"^{re.escape(pub_title)}\s*[\-–—:·•]\s*(.+)$", cand, re.I)
+        if m_dup:
+            cand = m_dup.group(1).strip()
+            if not cand or len(cand) < 2:
+                return ""
+    return cand
+
+
+def build_clean_episode_caption(
+    pub_title: str,
+    ep_tag: str,
+    res_tag: str = "",
+    codec: str = "",
+    audio_tier: int = 1,
+    raw_fn: str = "",
+    is_anime: bool = False,
+    arc_title: str = "",
+    raw_caption: str = ""
+) -> str:
+    """Structured card caption for Series & Anime episodes with exact episode title, arc title, and specs."""
     m = re.match(r"^S(\d{1,4})E(\d{1,4})$", (ep_tag or "").upper().strip())
     s_num, e_num = (int(m.group(1)), int(m.group(2))) if m else (1, 0)
     if s_num >= 1900:
         s_num = 1
-    ext_m = re.search(r"\.(mkv|mp4|avi|webm|m4v)$", (raw_fn or "").strip(), re.I)
-    ext = f".{ext_m.group(1).lower()}" if ext_m else ".mkv"
 
-    res_low = ("4K" if (res_tag or "").upper() == "2160P" else (res_tag or "").lower())
-    codec_tag = "x265" if "265" in (codec or "").lower() or "hevc" in (codec or "").lower() else (
-        "x264" if "264" in (codec or "").lower() else ""
-    )
-    aud_tag = "Multi" if audio_tier == 3 else ("Dual" if audio_tier == 2 else "")
+    ep_title = extract_exact_episode_title(raw_fn, pub_title)
+    if (arc_title or (is_anime and s_num == 1 and e_num > 99)) and e_num > 0:
+        ep_code = f"Ep {e_num}"
+    else:
+        ep_code = f"S{s_num:02d}E{e_num:02d}" if e_num > 0 else (ep_tag or "S01E01")
 
-    tags = []
-    if res_low and res_low not in ("std", "hd"):
-        tags.append(f"[{res_low}]")
-    if aud_tag:
-        tags.append(f"[{aud_tag}]")
-    elif codec_tag:
-        tags.append(f"[{codec_tag}]")
-    tag_str = (" " + " ".join(tags)) if tags else ""
+    header = f"{pub_title} — {ep_code}" + (f" • {ep_title}" if ep_title else "")
 
-    if is_anime and s_num == 1 and e_num > 0:
-        ep_pad = f"{e_num:03d}" if e_num < 1000 else str(e_num)
-        return f"<code>{ep_pad}. {pub_title}{tag_str}{ext}</code>"
-    ep_code = f"S{s_num:02d}E{e_num:02d}" if e_num > 0 else (ep_tag or "S01E01")
-    return f"<code>{ep_code} · {pub_title}{tag_str}{ext}</code>"
+    comb = f"{raw_fn or ''} {raw_caption or ''} {res_tag or ''} {codec or ''}"
+    res_raw = extract_resolution_tag(comb, "")
+    res_lbl = "4K" if res_raw == "2160P" else (res_raw.lower() if res_raw and res_raw not in ("STD", "HD") else "")
+
+    if re.search(r"\b(?:x265|h\.?265|hevc)\b", comb, re.I):
+        codec_lbl = "x265 10bit" if re.search(r"\b10\s*-?bit\b", comb, re.I) else "x265"
+    elif re.search(r"\b(?:x264|h\.?264|avc)\b", comb, re.I):
+        codec_lbl = "x264"
+    else:
+        codec_lbl = ""
+
+    tier = max(int(audio_tier or 1), extract_audio_tier(comb))
+    if re.search(r"በትርጉም|ትርጉም|amharic\s*dub", comb, re.I):
+        aud_lbl = "Amharic Dub"
+    elif tier >= 3:
+        aud_lbl = "Multi Audio"
+    elif tier == 2:
+        aud_lbl = "Dual Audio"
+    elif re.search(r"\b(?:eng(?:lish)?\s*dub|dubbed|dub)\b", comb, re.I):
+        aud_lbl = "Dub"
+    elif re.search(r"\b(?:esub|msub|subbed|subtitles?|sub)\b", comb, re.I) or is_anime:
+        aud_lbl = "Sub"
+    else:
+        aud_lbl = ""
+
+    specs_line = " • ".join(p for p in [res_lbl, codec_lbl, aud_lbl] if p)
+    lines = [f"<b>{_esc_html(header)}</b>"]
+    if arc_title:
+        lines.append(f"<i>{_esc_html(arc_title)}</i>")
+    if specs_line:
+        lines.append(f"<code>{_esc_html(specs_line)}</code>")
+    return "\n".join(lines)
+
 
 def build_final_caption(filename, caption, meta=None, file_size_bytes=0, ep_tag="MOVIE", amharic_dubbed: bool = False):
     """1-line clean reference format for Series/Anime episodes; full detailed card for Movies."""
@@ -4061,7 +4176,7 @@ async def _handle_delivery_callback(session: aiohttp.ClientSession, tok: str, bu
         rows = get_movie_messages_for_slug(slug, variant_filter=vf)
         scope_label = "Full Movie"
     else:
-        rows = get_season_messages_for_slug(slug, sc, variant_filter=vf, start_ep=start_ep, end_ep=end_ep)
+        rows = get_season_messages_for_slug(slug, sc, variant_filter=vf, start_ep=start_ep, end_ep=end_ep, include_meta=True)
         snum = int(sc[1:]) if sc[1:].isdigit() else 1
         scope_label = f"Season {snum:02d} • Eps {start_ep}–{end_ep}" if (start_ep and end_ep) else f"Season {snum:02d}"
 
@@ -4074,20 +4189,27 @@ async def _handle_delivery_callback(session: aiohttp.ClientSession, tok: str, bu
     sent_ids = []
     title_display = lookup_title_for_slug(slug)
     is_anime_dl = False
+    arcs_dl = []
     if sc != "MOVIE":
         dl_meta = await fetch_meta(title_display, force_type="series")
         is_anime_dl = detect_category(title_display, "", dl_meta) == "anime"
+        avail_dl_eps = get_season_episode_numbers(slug, sc)
+        if len(avail_dl_eps) > LONG_SEASON_EP_THRESHOLD or (start_ep and end_ep):
+            arcs_dl = await get_or_build_season_arcs(slug, sc, title_display, avail_dl_eps)
 
-    for sch, sm, ep_c, b_key_c, rt_c in rows:
+    for row in rows:
+        sch, sm, ep_c, b_key_c, rt_c = row[:5]
+        at_c = row[5] if len(row) > 5 else (2 if "DUAL" in (b_key_c or "") else (3 if "MULTI" in (b_key_c or "") else 1))
+        fn_c = row[6] if len(row) > 6 else ""
         copy_payload = {
             "chat_id": cid, "from_chat_id": sch, "message_id": sm,
             "reply_markup": json.dumps(GREEN_BOT_API_MARKUP)
         }
         if sc != "MOVIE":
+            ep_arc = lookup_episode_arc_label(slug, sc, episode_num_from_tag(ep_c), arcs_cache=arcs_dl)
             copy_payload["caption"] = build_clean_episode_caption(
                 title_display, ep_c, res_tag=rt_c, codec=b_key_c,
-                audio_tier=2 if "DUAL" in (b_key_c or "") else (3 if "MULTI" in (b_key_c or "") else 1),
-                is_anime=is_anime_dl
+                audio_tier=at_c, raw_fn=fn_c, is_anime=is_anime_dl, arc_title=ep_arc
             )
             copy_payload["parse_mode"] = "HTML"
         cp = await _bot_api_post(session, tok, "copyMessage", copy_payload)
@@ -5274,9 +5396,13 @@ async def _chcrawl_ingest_single_media(
             if m_dot:
                 ep_tag = f"S{int(m_dot.group(1)):02d}E{int(m_dot.group(2)):02d}"
             else:
-                lep = detect_loose_episode_num(comb, allow_unpadded=True)
-                if lep is not None:
-                    ep_tag = f"{cur_season}E{lep:02d}"
+                m_lead = re.match(r"^\s*0*(\d{1,4})\s*[\.\-–—:]\s+", (raw_fn or rfn).strip())
+                if m_lead and 1 <= int(m_lead.group(1)) <= 2500 and not (1950 <= int(m_lead.group(1)) <= 2039):
+                    ep_tag = f"{cur_season}E{int(m_lead.group(1)):02d}"
+                else:
+                    lep = detect_loose_episode_num(comb, allow_unpadded=True)
+                    if lep is not None:
+                        ep_tag = f"{cur_season}E{lep:02d}"
 
     if season_filter or ep_filter:
         sm_f = re.match(r"^S(\d{2})E(\d{2,4})$", ep_tag or "")
@@ -5651,9 +5777,14 @@ async def _chcrawl_crawl_single_show(
                 if m_dot:
                     ep_tag = f"S{int(m_dot.group(1)):02d}E{int(m_dot.group(2)):02d}"
                 else:
-                    lep = detect_loose_episode_num(comb, allow_unpadded=True)
-                    if lep is not None:
-                        ep_tag = f"{cur_season}E{lep:02d}"
+                    m_lead = re.match(r"^\s*0*(\d{1,4})\s*[\.\-–—:]\s+", (raw_fn or rfn).strip())
+                    if m_lead and 1 <= int(m_lead.group(1)) <= 2500 and not (1950 <= int(m_lead.group(1)) <= 2039):
+                        ep_tag = f"{cur_season}E{int(m_lead.group(1)):02d}"
+                    else:
+                        lep = detect_loose_episode_num(comb, allow_unpadded=True)
+                        if lep is not None:
+                            ep_tag = f"{cur_season}E{lep:02d}"
+
 
             if is_partial_filter:
                 sm_f = re.match(r"^S(\d{2})E(\d{2,4})$", ep_tag or "")
@@ -9058,6 +9189,7 @@ async def startup_hydrate_index():
 @client.on(events.NewMessage(incoming=True))
 async def on_media_arrival(event):
     global LAST_DELIVERED_MEDIA
+    if CHCRAWL_RUNNING: return
     if not event.is_private: return
     sender = await event.get_sender()
     if not getattr(sender, "bot", False) or not (event.video or event.document): return
