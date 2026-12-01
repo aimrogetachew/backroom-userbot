@@ -5475,7 +5475,7 @@ async def _chcrawl_collect_from_store_bot(
                                 last_activity = time.time()
                             except Exception:
                                 pass
-                                if nested_triggered:
+                if nested_triggered:
                     return {"copied": copied, "skipped": skipped, "last_ep": last_ep, "stop": stop_reason}
                 continue
 
@@ -6479,62 +6479,6 @@ async def _advanced_manual_commands_router(event):
             await client.send_message("me", "\n".join(msg_lines), parse_mode="HTML")
         raise events.StopPropagation
 
-            raise events.StopPropagation
-        src_map = {
-            ".tvget": "tvhome",
-            ".webget": "web",
-            ".hlget": "web",
-            ".chget": "both",
-            ".bothget": "both",
-            ".animeget": "anime",
-        }
-        skind = src_map[cmd]
-        p = _parse_advanced_target_args(arg)
-        t_filt = "" if p["title"].lower() in ("all", "*") else p["title"]
-        await client.send_message(
-            "me",
-            f"🔎 <b>{skind.upper()} Crawl:</b> <code>{t_filt or 'ALL SHOWS'}</code>"
-            + (f" ({', '.join(f'S{s:02d}' for s in p['seasons'])})" if p["seasons"] else ""),
-            parse_mode="HTML",
-        )
-        _register_bg_task(
-            "chcrawl",
-            run_channel_crawler(
-                skind,
-                title_filter=t_filt,
-                force_recheck=bool(t_filt),
-                target_seasons=p["seasons"],
-                target_eps=p["episodes"],
-            ),
-        )
-        raise events.StopPropagation
-
-    if cmd in (".tvsearch", ".websearch", ".hlsearch", ".chsearch", ".bothsearch"):
-        if not arg:
-            await client.send_message("me", f"Usage: <code>{cmd} age 18</code>", parse_mode="HTML")
-            raise events.StopPropagation
-        skind = (
-            "tvhome" if cmd == ".tvsearch"
-            else "web" if cmd in (".websearch", ".hlsearch")
-            else "both"
-        )
-        hits = await _chcrawl_collect_catalog(skind, title_filter=arg)
-        if not hits:
-            await client.send_message(
-                "me",
-                f"⚠️ No links found in <code>{skind.upper()}</code> for <code>{arg}</code>.",
-                parse_mode="HTML",
-            )
-        else:
-            msg_lines = [f"🔍 <b>{skind.upper()} Matches for <code>{arg}</code> ({len(hits)}):</b>"] + [
-                f"• [{h.get('source_kind', '?').upper()}] <b>{h['title']}</b> — <code>{h['url']}</code>"
-                for h in hits[:15]
-            ]
-            await client.send_message("me", "\n".join(msg_lines), parse_mode="HTML")
-        raise events.StopPropagation
-
-
-     
     if cmd == ".chget":
         if not arg:
             await client.send_message("me", "Usage: <code>.chget ozark</code> or <code>.chget accused s1</code> or <code>.chget accused s1-s2</code>", parse_mode="HTML")
