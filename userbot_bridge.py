@@ -5674,7 +5674,7 @@ async def _chcrawl_crawl_single_show(
                 else:
                     await asyncio.sleep(random.uniform(*CHCRAWL_FILE_DELAY_RANGE))
 
-                if direct_files_seen > 0 and bot_buttons:
+        if direct_files_seen > 0 and bot_buttons:
             # Files first: only fall back to bot links for seasons/movies NOT already in channel files
             bot_buttons = [
                 b for b in bot_buttons
