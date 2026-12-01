@@ -499,7 +499,7 @@ def detect_loose_episode_num(text: str, allow_unpadded: bool = False):
 def extract_season_ep_tag(text: str, default_season: str = "S01") -> str:
     t = text or ""
     if re.search(r"\bS\d{1,2}M\d{1,2}\b", t, re.I): return "MOVIE"
-    se = re.search(r"\bS(?:eason)?\s*0*(\d{1,2})\s*[\.\-_ ]*\s*(?:E|EP\.?|Episode)\s*0*(\d{1,4})\b", t, re.I)
+    se = re.search(r"\bS(?:eason)?[\s\-]*0*(\d{1,2})\s*[\.\-_ ]*\s*(?:E|EP\.?|Episode)[\s\-]*0*(\d{1,4})\b", t, re.I)
     if se:
         return f"S{int(se.group(1)):02d}E{int(se.group(2)):02d}"
     xm = re.search(r"\b0*(\d{1,2})x0*(\d{1,4})\b", t, re.I)
@@ -5496,6 +5496,8 @@ def _build_draft_confirm_markup(draft_id: str, draft: dict) -> dict:
     ])
     return {"inline_keyboard": rows}
 
+import html
+
 def _format_draft_preview(draft: dict) -> str:
     m = draft["meta"]
     items = draft["items"]
@@ -5504,20 +5506,60 @@ def _format_draft_preview(draft: dict) -> str:
     tag_range = f"{tags[0]} → {tags[-1]}" if (draft["is_series"] and len(tags) >= 2) else (tags[0] if tags else "MOVIE")
     preview_lines = []
     for i, it in enumerate(items[:6], 1):
-        preview_lines.append(f"  {i}. <code>{it['ep_tag']}</code> — <code>{it['raw_fn'][:36]}</code>")
+        safe_fn = html.escape(str(it["raw_fn"])[:36])
+        preview_lines.append(f"  {i}. <code>{html.escape(it['ep_tag'])}</code> — <code>{safe_fn}</code>")
     if len(items) > 6:
         preview_lines.append(f"  <i>...and {len(items) - 6} more file(s)</i>")
+
+    safe_title = html.escape(str(m.get("public_title") or "Unknown"))
+    safe_genres = html.escape(str(m.get("genres") or "N/A"))
+    safe_rating = html.escape(str(m.get("rating") or "N/A"))
+    safe_cat = html.escape(str(draft.get("cat") or "other").upper())
+
     return (
         f"📥 <b>Confirm Before Forwarding to Channel</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"• <b>Detected:</b> <code>{mode_lbl}</code>\n"
-        f"• <b>Title:</b> <code>{m.get('public_title')}</code> ({m.get('year') or 'N/A'})\n"
-        f"• <b>Tags:</b> <code>{tag_range}</code>\n"
-        f"• <b>Genre:</b> <code>{m.get('genres') or 'N/A'}</code> | ⭐ <code>{m.get('rating') or 'N/A'}</code>\n"
-        f"• <b>Target Channel:</b> <code>{draft['cat'].upper()}</code>\n\n"
+        f"• <b>Title:</b> <code>{safe_title}</code> ({m.get('year') or 'N/A'})\n"
+        f"• <b>Tags:</b> <code>{html.escape(tag_range)}</code>\n"
+        f"• <b>Genre:</b> <code>{safe_genres}</code> | ⭐ <code>{safe_rating}</code>\n"
+        f"• <b>Target Channel:</b> <code>{safe_cat}</code>\n\n"
         f"<b>Files Queue:</b>\n" + "\n".join(preview_lines) + "\n\n"
         f"👇 <i>Nothing has been forwarded yet. Review or edit, then tap Confirm:</i>"
     )
+
+
+async def _send_draft_panel_safe(session: aiohttp.ClientSession, tok: str, chat_id: int, did: str, draft: dict, replace_mid: int = 0) -> dict:
+    """Sends (or replaces) the confirmation panel with automatic fallback if style/HTML fails."""
+    text = _format_draft_preview(draft)
+    markup = _build_draft_confirm_markup(did, draft)
+
+    if replace_mid:
+        await _bot_api_post(session, tok, "deleteMessage", {"chat_id": chat_id, "message_id": replace_mid})
+
+    res = await _bot_api_post(session, tok, "sendMessage", {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "reply_markup": json.dumps(markup)
+    })
+    if not res.get("ok"):
+        plain_kb = [[{k: v for k, v in b.items() if k != "style"} for b in row] for row in markup["inline_keyboard"]]
+        res = await _bot_api_post(session, tok, "sendMessage", {
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "reply_markup": json.dumps({"inline_keyboard": plain_kb})
+        })
+    if not res.get("ok"):
+        err = html.escape(str(res.get("description") or "Unknown Bot API error")[:250])
+        await _bot_api_post(session, tok, "sendMessage", {
+            "chat_id": chat_id,
+            "text": f"⚠️ <b>Failed to render confirmation card:</b> <code>{err}</code>",
+            "parse_mode": "HTML"
+        })
+    return res
+
 
 
 def _is_store_owner(user_id: int) -> bool:
@@ -5634,75 +5676,90 @@ async def _refresh_draft_metadata(draft: dict, keep_title: bool = False):
         draft["dest_ch"] = await get_or_create_genre_channel(cat)
 
 async def _process_storebot_burst(session: aiohttp.ClientSession, tok: str, chat_id: int):
-    """Collects forwarded files, detects 2+ files as Series automatically, and asks for confirmation before forwarding."""
-    await asyncio.sleep(4.0)
-    entry = STOREBOT_BURST_BUFFER.pop(chat_id, None)
-    if not entry or not entry["items"]:
-        return
+    """Collects forwarded files, shows immediate feedback, and safely posts the confirmation card."""
+    try:
+        await asyncio.sleep(3.5)
+        entry = STOREBOT_BURST_BUFFER.pop(chat_id, None)
+        if not entry or not entry["items"]:
+            return
 
-    new_items = [_extract_item_info(m) for m in entry["items"] if (m.get("video") or m.get("document"))]
-    new_items = [x for x in new_items if x["file_id"]]
-    if not new_items:
-        return
+        new_items = [_extract_item_info(m) for m in entry["items"] if (m.get("video") or m.get("document"))]
+        new_items = [x for x in new_items if x["file_id"]]
+        if not new_items:
+            return
 
-    # Merge into an open unconfirmed draft if more files arrive before you confirm
-    existing_did = STOREBOT_ACTIVE_DRAFT.get(chat_id)
-    if existing_did and existing_did in STOREBOT_PENDING_DRAFTS:
-        draft = STOREBOT_PENDING_DRAFTS[existing_did]
-        seen_mids = {x["msg_id"] for x in draft["items"]}
+        wait_res = await _bot_api_post(session, tok, "sendMessage", {
+            "chat_id": chat_id,
+            "text": f"⏳ <b>Received <code>{len(new_items)}</code> file(s).</b> Fetching metadata...",
+            "parse_mode": "HTML"
+        })
+        wait_mid = (wait_res.get("result") or {}).get("message_id", 0)
+
+        existing_did = STOREBOT_ACTIVE_DRAFT.get(chat_id)
+        if existing_did and existing_did in STOREBOT_PENDING_DRAFTS:
+            draft = STOREBOT_PENDING_DRAFTS[existing_did]
+            seen_mids = {x["msg_id"] for x in draft["items"]}
+            for x in new_items:
+                if x["msg_id"] not in seen_mids:
+                    draft["items"].append(x)
+                    seen_mids.add(x["msg_id"])
+            if len(draft["items"]) >= 2 and not draft.get("mode_locked"):
+                draft["is_series"] = True
+                await _refresh_draft_metadata(draft, keep_title=draft.get("title_locked", False))
+            _assign_draft_episodes(draft)
+
+            old_mid = draft.get("panel_mid", 0)
+            if old_mid:
+                await _bot_api_post(session, tok, "deleteMessage", {"chat_id": chat_id, "message_id": old_mid})
+            sent = await _send_draft_panel_safe(session, tok, chat_id, existing_did, draft, replace_mid=wait_mid)
+            if sent.get("ok"):
+                draft["panel_mid"] = sent["result"]["message_id"]
+            else:
+                STOREBOT_PENDING_DRAFTS.pop(existing_did, None)
+                STOREBOT_ACTIVE_DRAFT.pop(chat_id, None)
+            return
+
+        any_ep_sig = any(
+            extract_season_ep_tag(x["comb"], "S01") != "MOVIE"
+            or detect_loose_episode_num(x["comb"], allow_unpadded=True) is not None
+            for x in new_items
+        )
+        first_season = 1
         for x in new_items:
-            if x["msg_id"] not in seen_mids:
-                draft["items"].append(x)
-                seen_mids.add(x["msg_id"])
-        if len(draft["items"]) >= 2 and not draft.get("mode_locked"):
-            draft["is_series"] = True
-            await _refresh_draft_metadata(draft, keep_title=draft.get("title_locked", False))
+            sm = re.search(r"\bS(?:eason)?[\s\-]*0*(\d{1,2})\b", x["comb"], re.I)
+            if sm:
+                first_season = int(sm.group(1))
+                break
+
+        is_series = bool(len(new_items) >= 2 or any_ep_sig)
+        did = hashlib.sha1(f"draft:{chat_id}:{time.time()}".encode()).hexdigest()[:10]
+        draft = {
+            "draft_id": did, "chat_id": chat_id, "items": new_items,
+            "is_series": is_series, "season": first_season, "start_ep": 1,
+            "manual_seq": False, "mode_locked": False, "title_locked": False, "channel_locked": False,
+            "meta": {"public_title": "", "title": "", "year": None, "genres": "", "rating": "", "language": "", "runtime": ""},
+            "cat": "series" if is_series else "other", "dest_ch": 0, "panel_mid": 0,
+            "amharic_dubbed": False, "hindi_dubbed": False, "amharic_raw": False,
+        }
+        await _refresh_draft_metadata(draft, keep_title=False)
         _assign_draft_episodes(draft)
-        if draft.get("panel_mid"):
-            await _bot_api_post(session, tok, "editMessageText", {
-                "chat_id": chat_id, "message_id": draft["panel_mid"],
-                "text": _format_draft_preview(draft), "parse_mode": "HTML",
-                "reply_markup": json.dumps(_build_draft_confirm_markup(existing_did, draft))
-            })
-        return
 
-    # Auto-detect 2+ files as Series (or single file with SxxExx / loose episode tag)
-    any_ep_sig = any(
-        extract_season_ep_tag(x["comb"], "S01") != "MOVIE"
-        or detect_loose_episode_num(x["comb"], allow_unpadded=True) is not None
-        for x in new_items
-    )
-    first_season = 1
-    for x in new_items:
-        sm = re.search(r"\bS(?:eason)?\s*0*(\d{1,2})\b", x["comb"], re.I)
-        if sm:
-            first_season = int(sm.group(1))
-            break
+        sent = await _send_draft_panel_safe(session, tok, chat_id, did, draft, replace_mid=wait_mid)
+        if sent.get("ok"):
+            draft["panel_mid"] = sent["result"]["message_id"]
+            STOREBOT_PENDING_DRAFTS[did] = draft
+            STOREBOT_ACTIVE_DRAFT[chat_id] = did
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        err_txt = html.escape(redact_secrets(str(e))[:300])
+        print(f"⚠️ _process_storebot_burst crashed: {err_txt}")
+        await _bot_api_post(session, tok, "sendMessage", {
+            "chat_id": chat_id,
+            "text": f"⚠️ <b>StoreBot batch error:</b>\n<code>{err_txt}</code>",
+            "parse_mode": "HTML"
+        })
 
-    is_series = bool(len(new_items) >= 2 or any_ep_sig)
-    did = hashlib.sha1(f"draft:{chat_id}:{time.time()}".encode()).hexdigest()[:10]
-    draft = {
-        "draft_id": did, "chat_id": chat_id, "items": new_items,
-        "is_series": is_series, "season": first_season, "start_ep": 1,
-        "manual_seq": False, "mode_locked": False, "title_locked": False, "channel_locked": False,
-        "meta": {"public_title": "", "title": "", "year": None, "genres": "", "rating": "", "language": "", "runtime": ""},
-        "cat": "series" if is_series else "other", "dest_ch": 0, "panel_mid": 0,
-        "amharic_dubbed": False, "hindi_dubbed": False, "amharic_raw": False,
-    }
-    await _refresh_draft_metadata(draft, keep_title=False)
-    _assign_draft_episodes(draft)
-
-    STOREBOT_PENDING_DRAFTS[did] = draft
-    STOREBOT_ACTIVE_DRAFT[chat_id] = did
-
-    sent = await _bot_api_post(session, tok, "sendMessage", {
-        "chat_id": chat_id,
-        "text": _format_draft_preview(draft),
-        "parse_mode": "HTML",
-        "reply_markup": json.dumps(_build_draft_confirm_markup(did, draft))
-    })
-    if sent.get("ok"):
-        draft["panel_mid"] = sent["result"]["message_id"]
 
 async def _execute_confirmed_storebot_draft(session: aiohttp.ClientSession, tok: str, chat_id: int, draft: dict):
     """Forwards/uploads ALL files in the confirmed draft into the target channel cleanly."""
@@ -6063,9 +6120,13 @@ async def poll_store_bot():
                                 await _send_season_or_arc_menu(session, tok, buname, cid, umid, slug, sc)
                                 continue
                             if _is_store_owner(uid):
+                                STOREBOT_EDIT_STATE.pop(cid, None)
+                                old_did = STOREBOT_ACTIVE_DRAFT.pop(cid, None)
+                                if old_did:
+                                    STOREBOT_PENDING_DRAFTS.pop(old_did, None)
                                 await _bot_api_post(session, tok, "sendMessage", {
                                     "chat_id": cid,
-                                    "text": "🎬 <b>@Backroomstorebot Studio Ready!</b>\n• Forward <b>1 or 50+ files at once</b> to auto-fetch metadata & upload.\n• Send <code>/edit &lt;title&gt;</code> to live-edit any file across all 10k+ channels.",
+                                    "text": "🎬 <b>@Backroomstorebot Studio Ready!</b>\n• Forward <b>1 or 50+ files at once</b> to auto-fetch metadata &amp; upload.\n• Send <code>/edit &lt;title&gt;</code> to live-edit any file across all 10k+ channels.",
                                     "parse_mode": "HTML"
                                 })
                             continue
@@ -6074,7 +6135,8 @@ async def poll_store_bot():
                             continue
 
                         # B. Pending Live Edit Reply (Single or Batch)
-                        if cid in STOREBOT_EDIT_STATE:
+                        if cid in STOREBOT_EDIT_STATE and not (msg.get("video") or msg.get("document")):
+
                             st = STOREBOT_EDIT_STATE.pop(cid)
                             f, val = st["field"], txt
                             if st["mode"] == "draft":
