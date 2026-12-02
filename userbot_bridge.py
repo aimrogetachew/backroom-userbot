@@ -1651,7 +1651,10 @@ async def scan_all_channels_detailed(target_filter: str = "all", force_full: boo
             if not silent and idx % 5 == 0 and idx < len(targets):
                 await client.send_message("me", f"📡 <b>Scan Progress:</b> <code>{idx}/{len(targets)}</code> channels | <code>{grand_total}</code> indexed...", parse_mode="HTML")
         lines.append(f"\n🏁 <b>Grand Total:</b> <code>{grand_total}</code> files indexed (<code>+{grand_added}</code> this run) across <code>{len(targets)}</code> channel(s).")
+        if WEBHOOK_SECRET and not SCAN_STOP:
+            _schedule_web_sync(delay_sec=3.0)
         return "\n".join(lines)
+
     finally:
         SCAN_RUNNING = False
 
@@ -1708,6 +1711,8 @@ def register_live_delta_listeners():
         conn.commit(); conn.close()
         if rec[7] and rec[7] != "unknown" and re.match(r"^S\d{2}E\d{2,4}$", (rec[8] or "").upper()):
             _schedule_auto_series_card(rec[7], rec[8])
+        _schedule_web_sync(delay_sec=12.0)
+
 
 
     @client.on(events.MessageEdited())
@@ -2657,9 +2662,9 @@ def _register_bg_task(name: str, coro):
 
 
 async def _stop_everything_now() -> str:
-    """Immediately halts Rebuild, Refill, Channel Crawler, Storage Scan, and Queue Worker."""
+    """Immediately halts Rebuild, Refill, Channel Crawler, Storage Scan, Web Sync, and Queue Worker."""
     global REBUILD_STOP, REFILL_STOP, SCAN_STOP, CHCRAWL_STOP, SKIP_CURRENT_TITLE
-    global SYNCBOT_STOP, SYNCTURSO_STOP
+    global SYNCBOT_STOP, SYNCTURSO_STOP, WEBSYNC_STOP, WEBSYNC_RUNNING, WEBSYNC_TIMER
     global REBUILD_RUNNING, REFILL_RUNNING, SCAN_RUNNING, CHCRAWL_RUNNING, CURRENT_PIPELINE_ACTIVE, ACTIVE_JOB
 
     REBUILD_STOP = True
@@ -2669,6 +2674,11 @@ async def _stop_everything_now() -> str:
     SKIP_CURRENT_TITLE = True
     SYNCBOT_STOP = True
     SYNCTURSO_STOP = True
+    WEBSYNC_STOP = True
+    if WEBSYNC_TIMER and not WEBSYNC_TIMER.done():
+        WEBSYNC_TIMER.cancel()
+    WEBSYNC_RUNNING = False
+
 
     cleared_q = len(TITLE_QUEUE)
     TITLE_QUEUE.clear()
@@ -2978,7 +2988,7 @@ async def _update_series_index_card_unlocked(
     if clean_t == "unknown":
         return "not_series"
 
-    ab = assign_bot_for_series(slug)
+    ab = {"username": WEBSITE_BOT_USERNAME} if WEBSITE_BOT_USERNAME else assign_bot_for_series(slug)
     if not ab or not ab.get("username"):
         return "no_bot"
 
@@ -6769,12 +6779,33 @@ async def _advanced_manual_commands_router(event):
             await client.send_message("me", "Usage: <code>.delcards empty</code>", parse_mode="HTML")
         raise events.StopPropagation
 
-    if cmd == ".delseries":
+        if cmd == ".delseries":
         if not arg:
             await client.send_message("me", "Usage: <code>.delseries accused</code> or <code>.delseries accused s2</code>", parse_mode="HTML")
             raise events.StopPropagation
         await client.send_message("me", await delete_series_complete(arg), parse_mode="HTML")
         raise events.StopPropagation
+
+    if cmd == ".syncweb":
+        global WEBSYNC_STOP
+        low_arg = arg.lower().strip()
+        if low_arg == "stop":
+            WEBSYNC_STOP = True
+            await client.send_message("me", "🛑 Stopping web sync after current batch...", parse_mode="HTML")
+            raise events.StopPropagation
+        if low_arg == "arcs":
+            _register_bg_task("websync", sync_arcs_to_web(silent=False))
+            raise events.StopPropagation
+        do_reset = low_arg in ("reset", "all", "full")
+
+        async def _run_syncweb_and_arcs():
+            await sync_mirror_to_web(reset_first=do_reset, silent=False)
+            if not WEBSYNC_STOP:
+                await sync_arcs_to_web(silent=True)
+
+        _register_bg_task("websync", _run_syncweb_and_arcs())
+        raise events.StopPropagation
+
 
 
 def get_chcrawl_status_text() -> str:
@@ -8286,6 +8317,304 @@ async def check_latest_releases(media_kind: str = "all", year: int = None, limit
         return {"ok": True, "skipped": len(already_have), "queued": queued, "summary": "\n".join(lines)}
     finally:
         CHECKLATEST_RUNNING = False
+
+
+WEBSYNC_RUNNING = False
+WEBSYNC_STOP = False
+WEBSYNC_TIMER = None
+
+
+def _norm_web_title(title: str) -> str:
+    s = str(title or "").lower().replace("&", " and ").replace("'", "").replace("’", "")
+    s = re.sub(r"[^a-z0-9\u1200-\u137f\u0600-\u06ff\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _schedule_web_sync(delay_sec: float = 12.0):
+    global WEBSYNC_TIMER
+    if not WEBHOOK_SECRET:
+        return
+    if WEBSYNC_TIMER and not WEBSYNC_TIMER.done():
+        WEBSYNC_TIMER.cancel()
+
+    async def _delayed():
+        try:
+            await asyncio.sleep(delay_sec)
+            await sync_mirror_to_web(silent=True)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            print(f"⚠️ Auto web sync error: {redact_secrets(e)}")
+
+    WEBSYNC_TIMER = asyncio.create_task(_delayed())
+
+
+async def sync_arcs_to_web(silent: bool = False) -> str:
+    """Pushes all cached anime/series episode arcs from SQLite to Cloudflare D1 episode_arcs."""
+    if not WEBHOOK_SECRET:
+        return "⚠️ <code>TELEGRAM_WEBHOOK_SECRET</code> is not set."
+    conn = sqlite3.connect("storage_index.db", timeout=30)
+    rows = conn.execute(
+        "SELECT slug_key, season_code, arc_idx, label, start_ep, end_ep, COALESCE(is_filler, 0) "
+        "FROM series_episode_arcs ORDER BY slug_key ASC, season_code ASC, arc_idx ASC"
+    ).fetchall()
+    conn.close()
+    if not rows:
+        return "ℹ️ No cached episode arcs in <code>series_episode_arcs</code> yet."
+
+    payload_arcs = []
+    for slug_k, sc, a_idx, lbl, s_ep, e_ep, is_f in rows:
+        m_s = re.search(r"(\d+)", str(sc or "1"))
+        payload_arcs.append({
+            "slug_key": slug_k,
+            "season_num": int(m_s.group(1)) if m_s else 1,
+            "arc_idx": int(a_idx),
+            "label": str(lbl),
+            "start_ep": int(s_ep),
+            "end_ep": int(e_ep),
+            "is_filler": bool(is_f),
+        })
+
+    base_url = (WEB_API_URL or "https://thebackroom.lol").rstrip("/")
+    endpoint = f"{base_url}/api/v1/admin/bulk-sync"
+    headers = {
+        "X-Sync-Secret": WEBHOOK_SECRET,
+        "X-Requested-With": "XMLHttpRequest",
+        "Content-Type": "application/json",
+    }
+    pushed = 0
+    async with aiohttp.ClientSession() as session:
+        for i in range(0, len(payload_arcs), 40):
+            chunk = payload_arcs[i:i + 40]
+            try:
+                async with session.post(
+                    endpoint,
+                    headers=headers,
+                    json={"items": [], "arcs": chunk, "finalize": False},
+                    timeout=25,
+                ) as resp:
+                    data = await resp.json(content_type=None)
+                    if resp.status == 200 and data and data.get("success"):
+                        pushed += len(chunk)
+                    else:
+                        print(f"⚠️ arc-sync HTTP {resp.status}: {str(data)[:180]}")
+            except Exception as exc:
+                print(f"⚠️ arc sync error: {redact_secrets(exc)}")
+            await asyncio.sleep(0.25)
+
+    summary = f"🗂️ <b>Arcs Synced to Cloudflare:</b> <code>{pushed}/{len(payload_arcs)}</code>"
+    if not silent:
+        await client.send_message("me", summary, parse_mode="HTML")
+    return summary
+
+
+async def sync_mirror_to_web(reset_first: bool = False, silent: bool = False) -> str:
+    """Pushes all unsynced files from local media_mirror across all enabled storage channels to Web.js /api/v1/admin/bulk-sync."""
+    global WEBSYNC_RUNNING, WEBSYNC_STOP
+    if not WEBHOOK_SECRET:
+        return "⚠️ <code>TELEGRAM_WEBHOOK_SECRET</code> is not set in Render environment variables."
+    if WEBSYNC_RUNNING:
+        return "⏳ Web sync is already running. Send <code>.syncweb stop</code> to pause."
+
+    WEBSYNC_RUNNING = True
+    WEBSYNC_STOP = False
+    try:
+        if reset_first:
+            reset_synced_to_web()
+
+        conn = sqlite3.connect("storage_index.db", timeout=30)
+        rows = conn.execute(
+            "SELECT m.channel_id, m.msg_id, m.file_size, m.media_type, m.raw_filename, "
+            "m.caption, m.clean_title, m.ep_tag, m.res_tag, m.variant_key "
+            "FROM media_mirror m "
+            "INNER JOIN storage_channels sc ON sc.channel_id = m.channel_id AND sc.enabled = 1 "
+            "WHERE m.clean_title IS NOT NULL AND m.clean_title != '' AND m.clean_title != 'unknown' "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM synced_to_web_bot s "
+            "  WHERE s.channel_id = m.channel_id AND s.message_id = m.msg_id"
+            ") "
+            "ORDER BY m.clean_title ASC, m.ep_tag ASC, m.msg_id ASC"
+        ).fetchall()
+        conn.close()
+
+        total_due = len(rows)
+        if total_due == 0:
+            return "✅ <b>Website is already 100% synced</b> with all storage channels (<code>0</code> pending files)."
+
+        if not silent:
+            await client.send_message(
+                "me",
+                f"🌐 <b>Web Sync Started</b>\n"
+                f"• <b>Pending Files:</b> <code>{total_due}</code> (from local mirror — 0 Telegram API calls)\n"
+                f"• <b>Target:</b> <code>{(WEB_API_URL or 'https://thebackroom.lol').rstrip('/')}/api/v1/admin/bulk-sync</code>",
+                parse_mode="HTML",
+            )
+
+        base_url = (WEB_API_URL or "https://thebackroom.lol").rstrip("/")
+        endpoint = f"{base_url}/api/v1/admin/bulk-sync"
+        headers = {
+            "X-Sync-Secret": WEBHOOK_SECRET,
+            "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/json",
+        }
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        meta_local = {}
+        batch_items = []
+        batch_keys = []
+        synced_ok = 0
+        failed_batches = 0
+        batch_size = 40
+
+        async with aiohttp.ClientSession() as session:
+            async def _flush_batch(finalize_flag: bool) -> bool:
+                nonlocal synced_ok, failed_batches
+                if not batch_items:
+                    return True
+                try:
+                    async with session.post(
+                        endpoint,
+                        headers=headers,
+                        json={"items": batch_items, "finalize": finalize_flag},
+                        timeout=30,
+                    ) as resp:
+                        data = await resp.json(content_type=None)
+                        ok = resp.status == 200 and bool(data and data.get("success"))
+                        if not ok:
+                            print(f"⚠️ bulk-sync HTTP {resp.status}: {str(data)[:180]}")
+                except Exception as exc:
+                    print(f"⚠️ bulk-sync batch error: {redact_secrets(exc)}")
+                    ok = False
+
+                if ok:
+                    c2 = sqlite3.connect("storage_index.db", timeout=30)
+                    c2.executemany(
+                        "INSERT OR IGNORE INTO synced_to_web_bot (channel_id, message_id) VALUES (?, ?)",
+                        batch_keys,
+                    )
+                    c2.commit()
+                    c2.close()
+                    synced_ok += len(batch_keys)
+                else:
+                    failed_batches += 1
+
+                batch_items.clear()
+                batch_keys.clear()
+                await asyncio.sleep(0.35)
+                return ok
+
+            for idx, r in enumerate(rows, 1):
+                if WEBSYNC_STOP:
+                    break
+                cid, mid, sz, mtype, raw_fn, cap, clean_t, ep_tag, res_tag, variant_key = r
+                ep_u = (ep_tag or "MOVIE").upper().strip()
+                se_m = re.match(r"^S(\d{2})E(\d{2,4})$", ep_u)
+                is_series = bool(se_m)
+                s_num = int(se_m.group(1)) if se_m else None
+                e_num = int(se_m.group(2)) if se_m else None
+
+                cap_first = re.sub(r"<[^>]+>", "", (cap or "").splitlines()[0] if cap else "").strip()
+                cap_ep_m = re.match(r"^(.+?)\s+[—–\-]\s+(?:S\d{1,2}\s*E\d{1,4}|Ep\.?\s*\d{1,4})\b", cap_first, re.I)
+                eff_clean = normalize_title_key(cap_ep_m.group(1)) if cap_ep_m else clean_t
+                if not eff_clean or eff_clean == "unknown":
+                    eff_clean = clean_t
+
+                yr_hint = extract_year_from_text(f"{raw_fn or ''} {cap or ''}")
+                mkey = f"{eff_clean}|{'tv' if is_series else 'mv'}"
+                if mkey not in meta_local:
+                    meta_local[mkey] = await fetch_meta(
+                        eff_clean,
+                        target_year=yr_hint,
+                        force_type="series" if is_series else "movie",
+                    )
+                meta = meta_local[mkey] or {}
+                pub_title = (meta.get("public_title") or eff_clean.title()).strip()
+                norm_pub = _norm_web_title(pub_title) or _norm_web_title(eff_clean)
+                if not norm_pub or norm_pub == "unknown":
+                    continue
+
+                raw_res = extract_resolution_tag(f"{res_tag or ''} {variant_key or ''} {raw_fn or ''}", "720P") or "720P"
+                res_lbl = "4K" if raw_res == "2160P" else raw_res.lower()
+                if is_series:
+                    qual_label = f"SEASON {s_num} · EP {e_num} ({res_lbl})"
+                else:
+                    qual_label = res_lbl
+
+                rating_clean = re.sub(r"/10$", "", str(meta.get("rating") or "")).strip() or None
+                lang_full = ORIG_LANG_MAP.get((meta.get("language") or "").lower(), "—")
+                raw_meta_obj = {
+                    "Type": "series" if is_series else "movie",
+                    "tmdbId": meta.get("tmdb_id"),
+                    "tmdbRating": rating_clean,
+                    "backdropUrl": meta.get("backdrop_url") or meta.get("poster_url"),
+                    "Runtime": meta.get("runtime") or "—",
+                    "Language": lang_full,
+                    "sourcesAttribution": ["TMDB"] if meta.get("tmdb_id") else ["Catalog"],
+                }
+
+                batch_items.append({
+                    "pub_title": pub_title,
+                    "norm_pub": norm_pub,
+                    "pk": _translit_key(pub_title),
+                    "final_yr": meta.get("year") or yr_hint,
+                    "genre": meta.get("genres") or None,
+                    "plot": meta.get("plot") or None,
+                    "tmdb_rating": rating_clean,
+                    "poster": meta.get("poster_url") or None,
+                    "content_type": "series" if is_series else "movie",
+                    "source": "TMDB" if meta.get("tmdb_id") else "Catalog",
+                    "now_iso": now_iso,
+                    "raw_meta": json.dumps(raw_meta_obj),
+                    "copy_uid": f"copy_{cid}_{mid}",
+                    "cid": int(cid),
+                    "mid": int(mid),
+                    "real_fn": raw_fn or pub_title,
+                    "sz": int(sz or 0),
+                    "media_type": mtype or "document",
+                    "mime": "video/x-matroska" if str(raw_fn or "").lower().endswith(".mkv") else "video/mp4",
+                    "qual_label": qual_label,
+                    "raw_caption": (cap or "")[:1500],
+                    "s_num": s_num,
+                    "e_num": e_num,
+                })
+                batch_keys.append((int(cid), int(mid)))
+
+                if len(batch_items) >= batch_size:
+                    is_last = idx == total_due
+                    ok = await _flush_batch(finalize_flag=is_last)
+                    if not ok and failed_batches >= 3:
+                        break
+                    if not silent and synced_ok > 0 and synced_ok % 600 == 0:
+                        await client.send_message(
+                            "me",
+                            f"🌐 <b>Web Sync Progress:</b> <code>{synced_ok}/{total_due}</code> files pushed...",
+                            parse_mode="HTML",
+                        )
+
+            if batch_items and failed_batches < 3:
+                await _flush_batch(finalize_flag=True)
+            elif synced_ok > 0 and failed_batches < 3:
+                try:
+                    async with session.post(
+                        endpoint,
+                        headers=headers,
+                        json={"items": [], "finalize": True},
+                        timeout=25,
+                    ) as _rfin:
+                        pass
+                except Exception:
+                    pass
+
+        summary = (
+            "🏁 <b>Web Sync Complete</b>"
+            + (" <i>(Stopped early)</i>" if WEBSYNC_STOP else "")
+            + f"\n• <b>Pushed to Website:</b> <code>{synced_ok}/{total_due}</code> file(s)"
+            + (f"\n• <b>Failed Batches:</b> <code>{failed_batches}</code> (run <code>.syncweb</code> again to resume)" if failed_batches else "")
+        )
+        if not silent:
+            await client.send_message("me", summary, parse_mode="HTML")
+        return summary
+    finally:
+        WEBSYNC_RUNNING = False
 
 
 def _turso_arg(v):
