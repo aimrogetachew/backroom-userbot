@@ -6779,7 +6779,7 @@ async def _advanced_manual_commands_router(event):
             await client.send_message("me", "Usage: <code>.delcards empty</code>", parse_mode="HTML")
         raise events.StopPropagation
 
-        if cmd == ".delseries":
+    if cmd == ".delseries":
         if not arg:
             await client.send_message("me", "Usage: <code>.delseries accused</code> or <code>.delseries accused s2</code>", parse_mode="HTML")
             raise events.StopPropagation
