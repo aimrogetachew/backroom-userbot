@@ -2481,11 +2481,16 @@ def build_final_caption(
     pub_year = meta.get("year") or extract_year_from_text(filename)
 
     if ep_tag and ep_tag != "MOVIE":
+        real_res = sp["raw_quality"] or extract_resolution_tag(f"{filename} {caption}", "")
+        real_codec = (
+            "x265" if re.search(r"\b(?:x265|h\.?265|hevc)\b", f"{filename} {caption}", re.I)
+            else ("x264" if re.search(r"\b(?:x264|h\.?264|avc)\b", f"{filename} {caption}", re.I) else "")
+        )
         return build_clean_episode_caption(
             pub_title=pub_title,
             ep_tag=ep_tag,
-            res_tag=sp["raw_quality"] or sp["quality"],
-            codec=sp["codec"],
+            res_tag=real_res,
+            codec=real_codec,
             audio_tier=sp["audio_tier"],
             raw_fn=filename or sp["real_filename"],
             raw_caption=caption or "",
@@ -5767,7 +5772,12 @@ async def _chcrawl_ingest_single_media(
         if ep_filter and int(sm_f.group(2)) not in ep_filter:
             return "skipped", ""
 
-    rt = extract_resolution_tag(comb, "") or "STD"
+    rt = extract_resolution_tag(comb, "")
+    if not rt and m.file and getattr(m.file, "height", None):
+        vh = int(m.file.height)
+        rt = "2160P" if vh >= 2000 else ("1080P" if vh >= 1000 else ("720P" if vh >= 680 else ("480P" if vh >= 440 else "360P")))
+        raw_txt = f"{raw_txt} {rt.lower()}".strip()
+    rt = rt or "STD"
     if not _is_allowed_resolution(rt) or not _is_allowed_codec(comb):
         return "skipped", ""
 
@@ -11330,15 +11340,33 @@ async def process_queue():
                         "all_qualities": not bool(cmd.get("quality_pref")),
                         "max_transitions": 60
                     }
-                    excl, forced = set(cmd.get("exclude_bots") or []), (cmd.get("bot_entity") or "").lstrip("@").strip() or None
-                    for att in range(max(1, len(get_configured_search_bots()) + (1 if forced else 0))):
+                    excl = {(b or "").lstrip("@").lower() for b in (cmd.get("exclude_bots") or [])}
+                    forced = (cmd.get("bot_entity") or "").lstrip("@").strip() or None
+                    is_anime_item = detect_category(pop, "", meta) == "anime"
+                    healthy_pool = get_all_healthy_search_bots(mtype, exclude_bots=excl)
+                    if not is_anime_item:
+                        healthy_pool.sort(key=lambda b: 1 if any(k in b.lower() for k in ("otaku", "anime")) else 0)
+                    ordered_bots = []
+                    if forced:
+                        ordered_bots.append(forced)
+                    for b in healthy_pool:
+                        if b.lower() not in {x.lower() for x in ordered_bots}:
+                            ordered_bots.append(b)
+
+                    slug_cur = make_slug_key(clean_t)
+                    target_movie_buckets = {"480P_X264", "720P_X264", "720P_X265", "1080P_X264", "1080P_X265"}
+
+                    for att, bu in enumerate(ordered_bots):
                         if SKIP_CURRENT_TITLE: break
-                        bu = forced if (att == 0 and forced) else select_eligible_search_bot(mtype, exclude_bots=excl)
                         if not bu: break
                         excl.add(bu.lower()); sources_used.append(f"@{bu}")
                         PINNED_ENTITIES["last_bot"], PINNED_ENTITIES["tried_bots"] = bu, list(excl)
                         if cmd.get("manual"):
-                            await client.send_message("me", f"🔎 <b>Searching @{bu}:</b> <code>{pop}{f' S{sn:02d}' if mtype=='series' else ''}{f' ({ty})' if ty else ''}</code>...", parse_mode="HTML")
+                            await client.send_message(
+                                "me",
+                                f"🔎 <b>Searching @{bu} ({att + 1}/{len(ordered_bots)}):</b> <code>{pop}{f' S{sn:02d}' if mtype=='series' else ''}{f' ({ty})' if ty else ''}</code>...",
+                                parse_mode="HTML",
+                            )
 
                         season_finished_here = False
                         for _resume in range(4):
@@ -11357,20 +11385,29 @@ async def process_queue():
                                 if mtype == "series":
                                     oe = set((cat.get("seasons") or {}).get(sn, []))
                                     he = set(get_indexed_seasons_and_eps(clean_t).get(sn, []))
-                                    if oe and oe.issubset(he):
-                                        done_seasons.update(out.get("completed_seasons") or [sn])
-                                        season_finished_here = True
-                                        break
-                                    if oe and len(he) > len(prev_have):
+                                    if oe and len(he) > len(prev_have) and not oe.issubset(he):
                                         tctx["episodes"] = sorted(list(oe - he))
                                         await asyncio.sleep(3.0)
                                         continue
-                                    if not oe:
+                                    if tctx["pick_best_only"]:
+                                        if (oe and oe.issubset(he)) or not oe:
+                                            done_seasons.update(out.get("completed_seasons") or [sn])
+                                            season_finished_here = True
+                                        break
+                                    missing_q = _get_missing_target_qualities(slug_cur, sn, expected_eps=len(oe))
+                                    if oe and oe.issubset(he) and not missing_q:
                                         done_seasons.update(out.get("completed_seasons") or [sn])
                                         season_finished_here = True
+                                    # Otherwise continue to next healthy resource bot for missing episodes/qualities
                                     break
                                 else:
-                                    season_finished_here = True
+                                    if tctx["pick_best_only"]:
+                                        season_finished_here = True
+                                        break
+                                    have_buckets = {v["variant_key"] for v in get_available_movie_variants(slug_cur)}
+                                    if target_movie_buckets.issubset(have_buckets):
+                                        season_finished_here = True
+                                    # Otherwise continue to next healthy resource bot for remaining qualities (480p, 720p x265, etc.)
                                     break
                             else:
                                 if _resume == 0:
