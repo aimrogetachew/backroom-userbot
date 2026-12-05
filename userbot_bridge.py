@@ -366,6 +366,120 @@ def score_title_match(candidate_text: str, target_title: str, target_year: int =
 def is_strict_title_and_year_match(candidate_text: str, target_title: str, target_year: int = None, expected_media_type: str = None) -> bool:
     return score_title_match(candidate_text, target_title, target_year, expected_media_type) >= 60.0
 
+MACRON_EXPAND_MAP = {
+    "ā": "aa", "Ā": "Aa", "ī": "ee", "Ī": "Ee", "ū": "oo", "Ū": "Oo",
+    "ō": "ou", "Ō": "Ou", "ē": "ee", "Ē": "Ee",
+}
+PURE_QUAL_STRIP_RE = re.compile(
+    r"\b(?:"
+    r"144p|240p|360p|480p|540p|576p|720p|1080p|1440p|2160p|4k|uhd|8k|"
+    r"web[\-\s]?dl|webrip|blu[\-\s]?ray|bdrip|brrip|hdrip|dvdrip|remux|camrip|hdts|"
+    r"hevc|x265|x264|h\.?265|h\.?264|avc|av1|vp9|10\s*bit|8\s*bit|hdr10\+?|hdr|dv|dolby\s*vision|"
+    r"dual(?:\s*aud(?:io)?)?|multi(?:\s*aud(?:io)?)?|esub|msub|sub(?:bed)?|dub(?:bed)?|"
+    r"hq|hd|sd|yts|psa|rarbg|bone|pahe|galaxyrg|cptn5dw|nf|amzn|dsnp|aac\d*(?:\.\d)?|ddp?\d*(?:\.\d)?|ac3|atmos|6ch|2ch|"
+    r"\d+(?:\.\d+)?\s*(?:gb|mb|kb)"
+    r")\b",
+    re.I,
+)
+
+def _to_ascii_bot_query(text: str, expand_macrons: bool = False) -> str:
+    """Converts titles like 'Bāhubali: The Epic' into bot-friendly ASCII ('Bahubali The Epic' / 'Baahubali The Epic')."""
+    s = str(text or "")
+    if expand_macrons:
+        for ch, rep in MACRON_EXPAND_MAP.items():
+            s = s.replace(ch, rep)
+    s = strip_emojis_and_diacritics(s)
+    s = re.sub(r"[:;|/\\]+", " ", s)
+    s = re.sub(r"[^\w\s'\-&]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+def _is_pure_quality_button(btn_text: str) -> bool:
+    """Correctly detects FiLE Ai quality-only buttons like '🎥 1080P WEB-DL • 3.01 GB' or '🎥 720P BLURAY H264 YTS • 2.02 GB'."""
+    s = strip_emojis_and_diacritics(btn_text or "").strip()
+    if not s:
+        return False
+    # Buttons starting directly with resolution (e.g. '1080P WEB-DL HEVC • 3.55 GB')
+    if re.match(r"^(?:144p|240p|360p|480p|540p|576p|720p|1080p|1440p|2160p|4k)\b", s, re.I):
+        return True
+    rem = PURE_QUAL_STRIP_RE.sub(" ", s)
+    rem = re.sub(r"[^A-Za-z0-9]+", " ", rem).strip()
+    return len(rem) <= 2
+
+def build_alt_title_variants(official_title: str, raw_query: str = "", meta: dict = None) -> list:
+    """Builds deduplicated official + macron-expanded + ASCII + TMDB alternative titles for matching & searching."""
+    meta = meta or {}
+    cands = []
+    def _add(t: str):
+        v = re.sub(r"\s+", " ", str(t or "")).strip()
+        if v and len(v) >= 2 and v.lower() not in {x.lower() for x in cands}:
+            cands.append(v)
+
+    # 1. Expanded macron form first (Bāhubali -> Baahubali) then folded ASCII (Bahubali)
+    if any(ch in (official_title or "") for ch in MACRON_EXPAND_MAP):
+        _add(_to_ascii_bot_query(official_title, expand_macrons=True))
+    _add(_to_ascii_bot_query(official_title, expand_macrons=False))
+    _add(official_title)
+
+    # 2. Double-vowel toggle for common Indian/Romanized titles (Baahubali <-> Bahubali)
+    ascii_off = _to_ascii_bot_query(official_title, expand_macrons=False)
+    if "aa" in ascii_off.lower():
+        _add(re.sub(r"aa", "a", ascii_off, flags=re.I))
+
+    # 3. Official TMDB alternative titles
+    for at in (meta.get("alt_titles") or []):
+        if any(ch in at for ch in MACRON_EXPAND_MAP):
+            _add(_to_ascii_bot_query(at, expand_macrons=True))
+        _add(_to_ascii_bot_query(at, expand_macrons=False))
+
+    # 4. User's original search text if distinct (e.g. 'Bahubali' when TMDB picked 'Bāhubali: The Epic')
+    rq_clean = _to_ascii_bot_query(raw_query, expand_macrons=False)
+    if rq_clean and len(rq_clean) >= 3:
+        _add(rq_clean)
+        if "aa" in rq_clean.lower():
+            _add(re.sub(r"aa", "a", rq_clean, flags=re.I))
+
+    return cands[:16]
+
+def build_bot_search_queries(official_title: str, raw_query: str = "", year=None, media_type: str = "movie", meta: dict = None) -> list:
+    """Ordered ASCII-safe search query ladder sent to Telegram bots (never sends raw Unicode macrons or colons)."""
+    alts = build_alt_title_variants(official_title, raw_query=raw_query, meta=meta)
+    queries = []
+    def _push(qs: str):
+        v = re.sub(r"\s+", " ", (qs or "").strip())
+        if v and v.lower() not in {x.lower() for x in queries}:
+            queries.append(v)
+
+    base_ascii = _to_ascii_bot_query(official_title, expand_macrons=False)
+    exp_ascii = _to_ascii_bot_query(official_title, expand_macrons=True)
+
+    if media_type == "movie" and year:
+        if exp_ascii != base_ascii:
+            _push(f"{exp_ascii} {year}")
+        _push(f"{base_ascii} {year}")
+    if exp_ascii != base_ascii:
+        _push(exp_ascii)
+    _push(base_ascii)
+
+    # Add up to 2 distinct TMDB alt titles / raw query as fallback queries
+    for at in alts:
+        at_ascii = _to_ascii_bot_query(at, expand_macrons=False)
+        if at_ascii and at_ascii.lower() not in {base_ascii.lower(), exp_ascii.lower()}:
+            _push(at_ascii)
+        if len(queries) >= 5:
+            break
+    return queries[:5]
+
+def score_title_match_any(candidate_text: str, title_variants: list, target_year: int = None, expected_media_type: str = None) -> float:
+    """Scores candidate against official title + all TMDB alt titles + transliteration variants."""
+    best = 0.0
+    for tv in (title_variants or []):
+        sc = score_title_match(candidate_text, tv, target_year=target_year, expected_media_type=expected_media_type)
+        if sc > best:
+            best = sc
+            if best >= 95.0:
+                break
+    return best
+
 def extract_resolution_tag(text: str, default_res: str = "") -> str:
     m = re.search(r"\b(144p|240p|360p|480p|540p|576p|720p|1080p|1440p|2160p|4K|UHD|8K)\b", text or "", re.I)
     if not m: return default_res.upper() if default_res else ""
@@ -698,6 +812,20 @@ def init_storage_db():
             pass
 
     conn.execute("INSERT OR IGNORE INTO crawler_state (id, current_year, current_page, media_kind) VALUES (1, ?, 1, 'movie')", (now_yr,))
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS tracked_franchises (
+            franchise_key TEXT PRIMARY KEY,
+            franchise_name TEXT NOT NULL,
+            collection_ids_json TEXT NOT NULL DEFAULT '[]',
+            query_seed TEXT NOT NULL DEFAULT '',
+            last_released_date TEXT DEFAULT '',
+            total_released INTEGER DEFAULT 0,
+            total_upcoming INTEGER DEFAULT 0,
+            auto_track INTEGER DEFAULT 1,
+            last_checked_at REAL DEFAULT 0,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
     for k, cid in DEFAULT_CHANNELS.items():
         conn.execute("INSERT OR IGNORE INTO dynamic_channels (cat_key, channel_id, title) VALUES (?, ?, ?)", (k, cid, k.upper()))
         if k != "series_index" and cid:
@@ -1274,18 +1402,83 @@ async def _fetch_jikan_filler_eps(title: str, max_pages: int = 12) -> set:
     return fillers
 
 
-async def get_or_build_season_arcs(slug_key: str, season_code: str, title: str, available_eps: list, force_rebuild: bool = False) -> list:
-    sc = season_code.upper()
+GENERIC_ARC_SKIP_RE = re.compile(r"^(?:episodes?|season\s*\d+|part\s*\d+|batch\s*\d+|s\d+|unknown)$", re.I)
+
+async def _fetch_tmdb_official_story_arcs(tmdb_id: int, season_num: int) -> list:
+    """Fetches official TMDB TV Episode Groups (/tv/{id}/episode_groups) for legit Story Arcs / Sagas."""
+    if not tmdb_id or not TMDB_API_KEY:
+        return []
+    async with aiohttp.ClientSession() as session:
+        eg_list = await _tmdb_api_get_json(session, f"/tv/{int(tmdb_id)}/episode_groups")
+        groups = (eg_list or {}).get("results") or []
+        if not groups:
+            return []
+        # Prefer Story Arc / Saga / Chapters groups over plain "Seasons" or "DVD Order"
+        def _grp_score(g):
+            name = (g.get("name") or "").lower()
+            gtype = int(g.get("type") or 0)
+            sc = 0
+            if any(k in name for k in ("arc", "saga", "chapter", "story")):
+                sc += 100
+            if gtype in (6, 7):  # Type 6 = TV / Story groupings on TMDB
+                sc += 25
+            if any(k in name for k in ("dvd", "blu-ray", "production", "absolute")):
+                sc -= 40
+            return sc
+
+        groups.sort(key=_grp_score, reverse=True)
+        for g in groups[:2]:
+            if _grp_score(g) < 20:
+                continue
+            gid = g.get("id")
+            if not gid:
+                continue
+            det = await _tmdb_api_get_json(session, f"/tv/episode_group/{gid}")
+            sub_groups = (det or {}).get("groups") or []
+            arcs = []
+            for sg in sub_groups:
+                sg_name = (sg.get("name") or "").strip()
+                if not sg_name or GENERIC_ARC_SKIP_RE.fullmatch(sg_name):
+                    continue
+                eps_in_s = [
+                    int(ep["episode_number"])
+                    for ep in (sg.get("episodes") or [])
+                    if int(ep.get("season_number") or 0) == int(season_num)
+                    and str(ep.get("episode_number") or "").isdigit()
+                ]
+                if not eps_in_s:
+                    continue
+                is_f = bool(re.search(r"\bfiller\b", sg_name, re.I))
+                arcs.append({
+                    "label": sg_name[:42],
+                    "start_ep": min(eps_in_s),
+                    "end_ep": max(eps_in_s),
+                    "is_filler": is_f,
+                })
+            if len(arcs) >= 2:
+                arcs.sort(key=lambda x: x["start_ep"])
+                return arcs
+    return []
+
+async def get_or_build_season_arcs(slug_key: str, season_code: str, title: str, available_eps: list, force_rebuild: bool = False, meta_override: dict = None) -> list:
+    """
+    3-Tier Legit Story Arc Builder (Anime & Longer TV Series):
+    1. Official TMDB Episode Groups (/tv/{id}/episode_groups)
+    2. Jikan v4 filler detection + Gemini verified chronological arc mapping (scoped to exact season)
+    3. Safe fallback chunks (marked generic so fake arc names are never printed in captions)
+    """
+    sc = (season_code or "S01").upper()
+    s_num = int(sc[1:]) if len(sc) >= 2 and sc[1:].isdigit() else 1
     if not available_eps:
         return []
-    min_ep, max_ep = available_eps[0], available_eps[-1]
+    min_ep, max_ep = min(available_eps), max(available_eps)
     avail_set = set(available_eps)
 
-    conn = sqlite3.connect("storage_index.db")
+    conn = sqlite3.connect("storage_index.db", timeout=30.0)
     cached = [] if force_rebuild else conn.execute(
         "SELECT arc_idx, label, start_ep, end_ep, is_filler FROM series_episode_arcs "
         "WHERE slug_key=? AND season_code=? ORDER BY arc_idx ASC",
-        (slug_key, sc)
+        (slug_key, sc),
     ).fetchall()
     conn.close()
 
@@ -1295,46 +1488,57 @@ async def get_or_build_season_arcs(slug_key: str, season_code: str, title: str, 
             for r in cached
         ]
     else:
-        meta = await fetch_meta(title, force_type="series")
-        is_anime = detect_category(title, "", meta) == "anime"
+        meta = meta_override or await fetch_meta(title, force_type="series")
+        pub_t = meta.get("public_title") or title
+        is_anime = detect_category(pub_t, "", meta) == "anime"
         raw_arcs = []
 
-        if is_anime and GEMINI_KEYS:
-            filler_eps = await _fetch_jikan_filler_eps(meta.get("public_title") or title)
-            filler_hint = sorted(list(filler_eps))[:180]
+        # Tier 1: Official TMDB Story Arc Episode Groups (works for both anime and long TV series)
+        if meta.get("tmdb_id"):
+            raw_arcs = await _fetch_tmdb_official_story_arcs(meta["tmdb_id"], s_num)
+
+        # Tier 2: Verified Anime / Long-Series Arcs via Jikan v4 + Gemini
+        if not raw_arcs and GEMINI_KEYS and (is_anime or max_ep >= 16):
+            filler_hint = []
+            if is_anime:
+                filler_eps = await _fetch_jikan_filler_eps(pub_t)
+                filler_hint = sorted(ep for ep in filler_eps if min_ep <= ep <= max_ep)[:180]
+            kind_str = "anime" if is_anime else "TV series"
             prompt = (
-                f'Break the anime "{meta.get("public_title") or title}" ({sc}, episodes {min_ep} to {max_ep}) '
-                f'into chronological story arcs and filler arcs with NO gaps and NO overlaps. '
-                f'Prefix pure filler arcs with "FILLER: ". Keep labels concise (max 28 chars). '
-                f'Known filler episode numbers: {filler_hint}. '
-                f'Return JSON array: [{{"label":"Arc Name","start_ep":1,"end_ep":20,"is_filler":false}}]'
+                f'Give the official, real chronological story arcs ONLY for {kind_str} "{pub_t}" '
+                f'Season {s_num} (episodes {min_ep} to {max_ep}). '
+                f'Use the exact well-known arc names matching this specific season (e.g. for Hajime no Ippo S3: "Kamogawa Flashback Arc", etc.). '
+                f'If this series/season does NOT have recognized story arcs, return []. '
+                f'No overlaps, concise names (max 34 chars), prefix pure filler arcs with "FILLER: ". '
+                + (f'Known MAL filler episodes: {filler_hint}. ' if filler_hint else '')
+                + 'Return JSON array ONLY: [{"label":"Arc Name","start_ep":1,"end_ep":12,"is_filler":false}]'
             )
-            ai_arcs = await ask_gemini_json(prompt, cache_key=None if force_rebuild else f"arcs:{slug_key}:{sc}:{max_ep}")
+            ai_arcs = await ask_gemini_json(prompt, cache_key=None if force_rebuild else f"legitarcs:{slug_key}:{sc}:{max_ep}")
             if isinstance(ai_arcs, list):
                 valid = [
                     a for a in ai_arcs
-                    if isinstance(a, dict) and a.get("label")
+                    if isinstance(a, dict)
+                    and a.get("label")
+                    and not GENERIC_ARC_SKIP_RE.fullmatch(str(a["label"]).strip())
                     and str(a.get("start_ep", "")).isdigit()
                     and str(a.get("end_ep", "")).isdigit()
-                    and int(a["start_ep"]) <= int(a["end_ep"])
+                    and min_ep <= int(a["start_ep"]) <= int(a["end_ep"]) <= max(max_ep + 10, 2500)
                 ]
                 if valid:
                     valid.sort(key=lambda x: int(x["start_ep"]))
                     raw_arcs = _split_oversized_arcs(valid)
-                    if raw_arcs and raw_arcs[-1]["end_ep"] < max_ep:
-                        raw_arcs.extend(_chunk_fallback_arcs(raw_arcs[-1]["end_ep"] + 1, max_ep, step=25))
 
         if not raw_arcs:
             raw_arcs = _chunk_fallback_arcs(min_ep, max_ep, step=25)
 
-        conn = sqlite3.connect("storage_index.db")
+        conn = sqlite3.connect("storage_index.db", timeout=30.0)
         conn.execute("DELETE FROM series_episode_arcs WHERE slug_key=? AND season_code=?", (slug_key, sc))
         arcs = []
         for idx, a in enumerate(raw_arcs, 1):
             conn.execute(
                 "INSERT INTO series_episode_arcs (slug_key, season_code, arc_idx, label, start_ep, end_ep, is_filler) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (slug_key, sc, idx, a["label"], a["start_ep"], a["end_ep"], int(a["is_filler"]))
+                (slug_key, sc, idx, a["label"], a["start_ep"], a["end_ep"], int(a.get("is_filler", False))),
             )
             arcs.append({"arc_idx": idx, **a})
         conn.commit()
@@ -1342,28 +1546,60 @@ async def get_or_build_season_arcs(slug_key: str, season_code: str, title: str, 
 
     return [a for a in arcs if any(ep in avail_set for ep in range(a["start_ep"], a["end_ep"] + 1))]
 
-  
 def lookup_episode_arc_label(slug_key: str, season_code: str, ep_num: int, arcs_cache: list = None) -> str:
     if not ep_num or ep_num <= 0:
         return ""
     arcs = arcs_cache
     if arcs is None:
-        conn = sqlite3.connect("storage_index.db")
+        conn = sqlite3.connect("storage_index.db", timeout=30.0)
         rows = conn.execute(
             "SELECT label, start_ep, end_ep FROM series_episode_arcs "
             "WHERE slug_key=? AND season_code=? ORDER BY arc_idx ASC",
-            (slug_key, (season_code or "S01").upper())
+            (slug_key, (season_code or "S01").upper()),
         ).fetchall()
         conn.close()
         arcs = [{"label": r[0], "start_ep": r[1], "end_ep": r[2]} for r in rows]
     for a in arcs:
         if int(a["start_ep"]) <= ep_num <= int(a["end_ep"]):
             lbl = str(a["label"] or "").strip()
-            if lbl and lbl.lower() != "episodes":
-                if not re.search(r"\b(?:arc|saga)\b", lbl, re.I):
-                    lbl = re.sub(r"\s*(\(Pt\s*\d+\))$", r" Arc \1", lbl) if re.search(r"\(Pt\s*\d+\)$", lbl) else f"{lbl} Arc"
-                return lbl
+            if lbl and not GENERIC_ARC_SKIP_RE.fullmatch(lbl):
+                clean_l = re.sub(r"\s*\(Pt\s*\d+\)$", "", lbl).strip()
+                if not re.search(r"\b(?:arc|saga|chapter|filler)\b", clean_l, re.I):
+                    clean_l = f"{clean_l} Arc"
+                return clean_l
     return ""
+
+async def resolve_legit_arc_for_episode(pub_title: str, ep_tag: str, meta: dict = None) -> str:
+    """Auto-resolves and caches the legit story arc title for anime and longer TV series."""
+    m = re.match(r"^(S\d{2})E(\d{1,4})$", (ep_tag or "").upper().strip())
+    if not m or not pub_title:
+        return ""
+    sc, ep_num = m.group(1), int(m.group(2))
+    slug = make_slug_key(normalize_title_key(pub_title))
+
+    # Fast SQLite cache hit (0 API calls)
+    cached_lbl = lookup_episode_arc_label(slug, sc, ep_num)
+    if cached_lbl:
+        return cached_lbl
+
+    meta = meta or await fetch_meta(pub_title, force_type="series")
+    is_anime = detect_category(pub_title, "", meta) == "anime"
+
+    # Determine official season episode count so we build the whole season's arcs once
+    cat = await fetch_official_catalog(pub_title)
+    s_num = int(sc[1:]) if sc[1:].isdigit() else 1
+    off_eps = (cat.get("seasons") or {}).get(s_num) or []
+    max_ep = max(ep_num, max(off_eps) if off_eps else ep_num)
+
+    # Only build arcs for anime OR longer series (>= 16 eps in season or >= 30 eps total)
+    total_series_eps = sum(len(v) for v in (cat.get("seasons") or {}).values())
+    if not is_anime and max_ep < 16 and total_series_eps < 30:
+        return ""
+
+    arcs = await get_or_build_season_arcs(
+        slug, sc, pub_title, list(range(1, max_ep + 1)), force_rebuild=False, meta_override=meta
+    )
+    return lookup_episode_arc_label(slug, sc, ep_num, arcs_cache=arcs)
 
 
 def get_season_messages_for_slug(slug_key: str, season_prefix: str, variant_filter: str = None, start_ep: int = 0, end_ep: int = 0, include_meta: bool = False) -> list:
@@ -2019,7 +2255,7 @@ async def fetch_meta(title: str, target_year: int = None, force_type: str = None
     dbc = get_db_cached_meta(ck)
     if dbc: META_CACHE[ck] = dbc; return dbc
 
-    pub, yr, genres, lang, runtime, rating, plot, poster_url, backdrop_url, tmdb_id = cleaned_lookup.title(), target_year, [], "", "", "", "", "", "", None
+    pub, yr, genres, lang, runtime, rating, plot, poster_url, backdrop_url, tmdb_id, alt_titles = cleaned_lookup.title(), target_year, [], "", "", "", "", "", "", None, []
     is_series = bool(force_type == "series" or re.search(r"\b(S\d{1,2}E\d{1,3}|S\d{1,2}|Season|E\d{1,3}|Episode)\b", title, re.I))
     today = current_utc_date_str()
     if OMDB_CALL_DAY != today: OMDB_CALL_DAY, OMDB_CALL_COUNT = today, 0
@@ -2044,6 +2280,25 @@ async def fetch_meta(title: str, target_year: int = None, force_type: str = None
                                 if hit.get("poster_path"): poster_url = f"https://image.tmdb.org/t/p/w500{hit['poster_path']}"
                                 if hit.get("vote_average"): rating = f"{float(hit['vote_average']):.1f}/10"
                                 genres = [TMDB_GENRE_MAP[g] for g in (hit.get("genre_ids") or []) if g in TMDB_GENRE_MAP]
+                                orig_t = (hit.get("original_title") or hit.get("original_name") or "").strip()
+                                if orig_t and orig_t.lower() != pub.lower():
+                                    alt_titles.append(orig_t)
+                                # Fetch official TMDB alternative titles (movies use 'titles', TV uses 'results')
+                                if tmdb_id:
+                                    mt_ep = "tv" if is_series else "movie"
+                                    try:
+                                        async with session.get(
+                                            f"https://api.themoviedb.org/3/{mt_ep}/{tmdb_id}/alternative_titles?api_key={TMDB_API_KEY}",
+                                            timeout=4,
+                                        ) as ar:
+                                            if ar.status == 200:
+                                                ad = await ar.json()
+                                                for item in (ad.get("titles") or ad.get("results") or [])[:25]:
+                                                    at = (item.get("title") or "").strip()
+                                                    if at and re.search(r"[A-Za-z]", at):
+                                                        alt_titles.append(at)
+                                    except Exception:
+                                        pass
                 except Exception: pass
         if OMDB_API_KEY and OMDB_CALL_COUNT < OMDB_DAILY_SAFE_LIMIT and clean != "unknown" and (not genres or not poster_url):
             try:
@@ -2081,7 +2336,14 @@ async def fetch_meta(title: str, target_year: int = None, force_type: str = None
                                 if h: poster_url, tmdb_id = f"https://image.tmdb.org/t/p/w500{h['poster_path']}", h.get("id")
                     except Exception: pass
 
-    res_d = {"title": normalize_title_key(pub), "public_title": pub, "year": yr, "genres": ", ".join(genres), "language": lang, "runtime": runtime, "rating": rating, "plot": plot, "poster_url": poster_url, "backdrop_url": backdrop_url, "tmdb_id": tmdb_id, "is_series": is_series}
+    dedup_alts = list(dict.fromkeys(a.strip() for a in alt_titles if a and a.strip()))[:18]
+    res_d = {
+        "title": normalize_title_key(pub), "public_title": pub, "year": yr,
+        "genres": ", ".join(genres), "language": lang, "runtime": runtime,
+        "rating": rating, "plot": plot, "poster_url": poster_url,
+        "backdrop_url": backdrop_url, "tmdb_id": tmdb_id, "is_series": is_series,
+        "alt_titles": dedup_alts,
+    }
     META_CACHE[ck] = res_d; save_db_cached_meta(ck, res_d); return res_d
 
 async def fetch_official_catalog(title: str) -> dict:
@@ -2247,7 +2509,9 @@ CHANNEL_PREFIX_RE = re.compile(
     re.I,
 )
 STRICT_SERIES_RE = re.compile(
-    r"\b(?:S0*(\d{1,2})\s*[\.\-_ ]*E0*(\d{1,4})(?!\d)|(\d{1,2})x0*(\d{1,4})(?!\d)|"
+    r"\b(?:S0*(\d{1,2})\s*[\.\-_ ]*E0*(\d{1,4})(?!\d)|"
+    r"S0*(\d{1,2})\s*[\-–—]\s*0*(\d{1,4})(?![0-9pP])(?=\D|$)|"
+    r"(\d{1,2})x0*(\d{1,4})(?!\d)|"
     r"Season\s*0*(\d{1,2})\s*(?:Episode|Ep\.?)\s*0*(\d{1,4}))\b",
     re.I,
 )
@@ -2286,8 +2550,8 @@ async def extract_verified_media_identity(
     ep_tag = "MOVIE"
     m_se = STRICT_SERIES_RE.search(comb)
     if m_se:
-        s_num = int(m_se.group(1) or m_se.group(3) or m_se.group(5))
-        e_num = int(m_se.group(2) or m_se.group(4) or m_se.group(6))
+        s_num = int(m_se.group(1) or m_se.group(3) or m_se.group(5) or m_se.group(7))
+        e_num = int(m_se.group(2) or m_se.group(4) or m_se.group(6) or m_se.group(8))
         ep_tag = f"S{s_num:02d}E{e_num:02d}"
     else:
         m_ep_word = re.search(r"\b(?:Episode|Ep\.?)\s*0*(\d{1,4})\b", comb, re.I)
@@ -2471,7 +2735,7 @@ def build_clean_episode_caption(
     arc_title: str = "",
     raw_caption: str = "",
 ) -> str:
-    """Exact reference format for Series/Anime: Game.of.Thrones.S03E09.720p.BluRay.x265.HEVC.mkv"""
+    """Exact reference format for Series/Anime + legit Story Arc line underneath when verified."""
     rel_fn = _build_release_filename(
         pub_title=pub_title,
         ep_tag=ep_tag,
@@ -2479,6 +2743,12 @@ def build_clean_episode_caption(
         raw_cap=f"{raw_caption} {res_tag} {codec}",
         sp={"raw_quality": res_tag},
     )
+    if not arc_title and pub_title and ep_tag and ep_tag != "MOVIE":
+        m_ep = re.match(r"^(S\d{2})E(\d{1,4})$", ep_tag.upper().strip())
+        if m_ep:
+            arc_title = lookup_episode_arc_label(make_slug_key(normalize_title_key(pub_title)), m_ep.group(1), int(m_ep.group(2)))
+    if arc_title:
+        return f"{_esc_html(rel_fn)}\n<b>Arc:</b> <i>{_esc_html(arc_title)}</i>"
     return _esc_html(rel_fn)
 
 def build_final_caption(
@@ -4559,8 +4829,8 @@ async def _handle_delivery_callback(session: aiohttp.ClientSession, tok: str, bu
         dl_meta = await fetch_meta(title_display, force_type="series")
         is_anime_dl = detect_category(title_display, "", dl_meta) == "anime"
         avail_dl_eps = get_season_episode_numbers(slug, sc)
-        if len(avail_dl_eps) > LONG_SEASON_EP_THRESHOLD or (start_ep and end_ep):
-            arcs_dl = await get_or_build_season_arcs(slug, sc, title_display, avail_dl_eps)
+        if is_anime_dl or len(avail_dl_eps) >= 16 or (start_ep and end_ep):
+            arcs_dl = await get_or_build_season_arcs(slug, sc, title_display, avail_dl_eps, meta_override=dl_meta)
 
     for row in rows:
         sch, sm, ep_c, b_key_c, rt_c = row[:5]
@@ -4885,19 +5155,144 @@ def _chcrawl_parse_tg_url(raw_url: str):
     return None
 
 
-def _chcrawl_title_matches(entry_title: str, filt: str) -> bool:
-    if not filt or filt == "unknown":
+BAD_MEDIA_TITLE_NOISE_RE = re.compile(
+    r"\b(?:manga|manhwa|webtoon|light\s*novel|making\s+of|behind\s+the\s+scenes|soundtrack|ost|trailer|teaser|preview)\b",
+    re.I,
+)
+
+def _clean_junk_title_suffix(title: str, raw_user_input: str = "") -> str:
+    """Strips accidental 'manga'/'soundtrack' pollution unless the user explicitly asked for it."""
+    t = re.sub(r"\s+", " ", str(title or "")).strip()
+    if not t:
+        return t
+    if not BAD_MEDIA_TITLE_NOISE_RE.search(raw_user_input or ""):
+        t = re.sub(r"\s+\b(?:manga|manhwa|webtoon|light\s*novel|ost|soundtrack)\b$", "", t, flags=re.I).strip()
+    return t
+
+async def resolve_corrected_title(raw_query: str, target_year: int = None, prefer_kind: str = None) -> dict:
+    """
+    Corrects typos & lookalikes (e.g. 'hajime no lppo' -> 'Hajime no Ippo', 'bluelock' -> 'Blue Lock')
+    via Jikan (anime), TMDB, and Gemini BEFORE searching bots or channels.
+    Never returns bogus 'manga' titles unless explicitly requested.
+    """
+    raw = re.sub(r"\s+", " ", str(raw_query or "").strip())
+    if not raw:
+        return {"official_title": "", "variants": [], "year": target_year, "media_type": prefer_kind, "meta": {}}
+
+    force_mt = "series" if prefer_kind in ("anime", "series", "tv", "tvhome", "web", "both") else ("movie" if prefer_kind == "movie" else None)
+    is_anime_hint = prefer_kind == "anime"
+
+    # Generate lookalike candidate for l/I confusion (e.g. 'hajime no lppo' -> 'hajime no ippo')
+    lookalike_i = re.sub(r"\bl([a-z]{2,})\b", r"i\1", raw)
+    seed_queries = list(dict.fromkeys(q for q in (raw, lookalike_i) if q and len(q) >= 2))
+
+    jikan_titles, jikan_best = [], ""
+    # 1. For anime (or when TMDB fails), check Jikan v4 (handles typos, Romaji & English titles cleanly)
+    async with aiohttp.ClientSession() as session:
+        if is_anime_hint or force_mt in ("series", None):
+            for sq in seed_queries:
+                try:
+                    async with session.get(
+                        f"https://api.jikan.moe/v4/anime?q={quote_plus(sq)}&limit=5&sfw=true",
+                        timeout=6,
+                    ) as r:
+                        if r.status == 200:
+                            data = (await r.json()).get("data") or []
+                            if data:
+                                top = data[0]
+                                main_t = (top.get("title") or "").strip()
+                                eng_t = (top.get("title_english") or "").strip()
+                                syns = [s.strip() for s in (top.get("title_synonyms") or []) if isinstance(s, str)]
+                                cand_all = [x for x in [main_t, eng_t] + syns if x and re.search(r"[A-Za-z]", x)]
+                                # Accept Jikan hit if fuzzy similarity to user input is strong (handles lppo -> Ippo, lpo -> Ippo)
+                                best_r = max(
+                                    (difflib.SequenceMatcher(None, normalize_title_key(sq), normalize_title_key(c)).ratio() for c in cand_all),
+                                    default=0.0,
+                                )
+                                if best_r >= 0.72 or is_anime_hint:
+                                    jikan_best = main_t or eng_t
+                                    jikan_titles.extend(cand_all)
+                                    break
+                except Exception:
+                    pass
+
+    # 2. Gemini fast spell/title correction when user input has typos or TMDB/Jikan didn't match strongly
+    corrected_seed = jikan_best or raw
+    best_sim_so_far = difflib.SequenceMatcher(None, normalize_title_key(raw), normalize_title_key(corrected_seed)).ratio()
+    if GEMINI_KEYS and (not jikan_best or best_sim_so_far < 0.78):
+        kind_hint = "anime series" if is_anime_hint else (force_mt or "movie or TV series")
+        ai = await ask_gemini_json(
+            f'Correct any spelling/typo/l-vs-I mistake in this {kind_hint} title query: "{raw}". '
+            f'Do NOT return manga, soundtrack, or making-of titles. '
+            f'Return JSON: {{"official_title":"","alt_titles":[],"year":null,"media_type":"movie|series"}}',
+            cache_key=f"corr:{normalize_title_key(raw)}:{prefer_kind or 'any'}",
+        )
+        if isinstance(ai, dict) and ai.get("official_title"):
+            ai_clean = _clean_junk_title_suffix(ai["official_title"], raw)
+            if ai_clean and not BAD_MEDIA_TITLE_NOISE_RE.search(ai_clean):
+                corrected_seed = ai_clean
+                for a in (ai.get("alt_titles") or []):
+                    if isinstance(a, str) and a.strip():
+                        jikan_titles.append(a.strip())
+                if not target_year and str(ai.get("year") or "").isdigit():
+                    target_year = int(ai["year"])
+                if not force_mt and ai.get("media_type") in ("movie", "series"):
+                    force_mt = ai["media_type"]
+
+    # 3. Verify against TMDB using the corrected seed (and reject any 'manga' pollution)
+    meta = await fetch_meta(corrected_seed, target_year=target_year, force_type=force_mt)
+    pub = _clean_junk_title_suffix(meta.get("public_title") or corrected_seed, raw)
+    if BAD_MEDIA_TITLE_NOISE_RE.search(pub) and not BAD_MEDIA_TITLE_NOISE_RE.search(raw):
+        pub = corrected_seed
+        meta = dict(meta)
+        meta["public_title"] = pub
+        meta["title"] = normalize_title_key(pub)
+
+    # Merge official + Jikan Romaji/English + TMDB alt titles into deduplicated variants
+    meta = dict(meta)
+    merged_alts = list(dict.fromkeys([t for t in (meta.get("alt_titles") or []) + jikan_titles if t and not BAD_MEDIA_TITLE_NOISE_RE.search(t)]))
+    meta["alt_titles"] = merged_alts[:18]
+    meta["public_title"] = pub
+    meta["title"] = normalize_title_key(pub)
+
+    variants = build_alt_title_variants(pub, raw_query=raw, meta=meta)
+    return {
+        "official_title": pub,
+        "variants": variants,
+        "year": target_year or meta.get("year"),
+        "media_type": force_mt or ("series" if meta.get("is_series") else "movie"),
+        "meta": meta,
+        "corrected": normalize_title_key(pub) != normalize_title_key(raw),
+    }
+
+def _chcrawl_title_matches(entry_title: str, filt) -> bool:
+    """Supports single string OR list of corrected/alt title variants with typo-tolerant fuzzy matching."""
+    if not filt:
+        return True
+    variants = [filt] if isinstance(filt, str) else list(filt)
+    norm_vars = [normalize_title_key(v) for v in variants if v]
+    norm_vars = [v for v in norm_vars if v and v != "unknown"]
+    if not norm_vars:
         return True
     nt = normalize_title_key(entry_title)
     if not nt or nt == "unknown":
         return False
-    if nt == filt:
-        return True
-    if len(filt) <= 3:
-        return filt in nt.split()
-    if filt in nt:
-        return True
-    return len(nt) >= 4 and re.search(rf"\b{re.escape(nt)}\b", filt) is not None
+    t_entry = _translit_key(nt)
+    for fv in norm_vars:
+        if nt == fv:
+            return True
+        if len(fv) <= 3:
+            if fv in nt.split():
+                return True
+            continue
+        if fv in nt or (len(nt) >= 4 and re.search(rf"\b{re.escape(nt)}\b", fv)):
+            return True
+        if difflib.SequenceMatcher(None, nt, fv).ratio() >= 0.84:
+            return True
+        tf = _translit_key(fv)
+        if tf and t_entry and len(tf) >= 5 and difflib.SequenceMatcher(None, t_entry, tf).ratio() >= 0.88:
+            return True
+    return False
 
 
 
@@ -5018,14 +5413,32 @@ async def _chcrawl_collect_catalog(source_kind: str = "all", title_filter: str =
 
     seen_urls = set()
     items = []
+    filt_variants = []
     filt = normalize_title_key(title_filter) if title_filter else ""
+    if title_filter and title_filter.strip():
+        corr = await resolve_corrected_title(title_filter, prefer_kind="anime" if source_kind == "anime" else "series")
+        if corr.get("official_title"):
+            if corr.get("corrected"):
+                await client.send_message(
+                    "me",
+                    f"✨ <b>Title Auto-Corrected:</b> <code>{_esc_html(title_filter)}</code> → <code>{_esc_html(corr['official_title'])}</code>",
+                    parse_mode="HTML",
+                )
+            filt = normalize_title_key(corr["official_title"])
+            filt_variants = corr.get("variants") or [corr["official_title"], title_filter]
+        else:
+            filt_variants = [title_filter]
     errors = []
     jumped_kinds = set()
 
-    # 1. Fast A-Z jump when searching a specific show
+    # 1. Fast A-Z jump across ALL first letters of official + alt titles (e.g. 'Hajime no Ippo' -> H, 'Fighting Spirit' -> F)
     if filt and filt != "unknown" and idx_sources:
-        first_ch = filt[0].upper()
-        letter = first_ch if first_ch.isalpha() else "0-9"
+        letters_set = set()
+        for fv in (filt_variants or [filt]):
+            nk_v = normalize_title_key(fv)
+            if nk_v and nk_v != "unknown":
+                fc = nk_v[0].upper()
+                letters_set.add(fc if fc.isalpha() else "0-9")
         for skind, idx_ch in idx_sources:
             try:
                 idx_ent = await _chcrawl_resolve_source(idx_ch)
@@ -5066,7 +5479,7 @@ async def _chcrawl_collect_catalog(source_kind: str = "all", title_filter: str =
                     for raw_lbl, burl in nav_pairs:
                         btxt = unicodedata.normalize("NFKC", raw_lbl)
                         btxt = re.sub(r"[^A-Za-z0-9-]+", "", btxt).strip().upper()
-                        if (btxt == letter or btxt.endswith(f"WITH{letter}")) and burl:
+                        if any(btxt == lt or btxt.endswith(f"WITH{lt}") for lt in letters_set) and burl:
                             p = _chcrawl_parse_tg_url(burl)
                             if p and p.get("msg_id"):
                                 if p["kind"] == "public":
@@ -5086,7 +5499,7 @@ async def _chcrawl_collect_catalog(source_kind: str = "all", title_filter: str =
                                     if not m:
                                         continue
                                     for entry in _chcrawl_extract_buttons(m):
-                                        if entry["url"] not in seen_urls and _chcrawl_title_matches(entry["title"], filt):
+                                        if entry["url"] not in seen_urls and _chcrawl_title_matches(entry["title"], filt_variants or filt):
                                             seen_urls.add(entry["url"])
                                             entry["source_kind"] = skind
                                             items.append(entry)
@@ -5112,7 +5525,7 @@ async def _chcrawl_collect_catalog(source_kind: str = "all", title_filter: str =
                     if entry["url"] in seen_urls:
                         continue
                     seen_urls.add(entry["url"])
-                    if filt and filt != "unknown" and not _chcrawl_title_matches(entry["title"], filt):
+                    if filt and filt != "unknown" and not _chcrawl_title_matches(entry["title"], filt_variants or filt):
                         continue
                     entry["source_kind"] = skind
                     items.append(entry)
@@ -5805,6 +6218,8 @@ async def _chcrawl_ingest_single_media(
     if await exists_live_in_storage(pub_title, ep_tag, vk, file_unique_id=f_uid, file_size=sz):
         return "skipped", ""
 
+    if ep_tag and ep_tag != "MOVIE":
+        await resolve_legit_arc_for_episode(pub_title, ep_tag, meta=meta)
     final_cap = build_final_caption(raw_fn or rfn, raw_txt, meta, sz, ep_tag, duration_seconds=dur_sec)
     try:
         sent = await publish_file_with_green_buttons(
@@ -7180,6 +7595,7 @@ async def release_checker_scheduler_loop():
             if cfg["enabled"] and not RELEASE_CHECK_RUNNING:
                 if cfg["active_run_id"] or time.time() >= cfg["next_run_at"]:
                     await run_release_checker_cycle(force_new_run=False)
+                    await check_tracked_franchises_for_new_releases(notify_if_none=False)
         except Exception as e:
             print(f"⚠️ release_checker_scheduler_loop error: {redact_secrets(e)}")
         await asyncio.sleep(60.0)
@@ -7766,6 +8182,96 @@ async def _advanced_manual_commands_router(event):
         await client.send_message("me", await delete_series_complete(arg), parse_mode="HTML")
         raise events.StopPropagation
 
+    if cmd in (".franchise", ".franchises", ".fran", ".collection"):
+        global FRANCHISE_STOP
+        low_a = arg.lower().strip()
+        if not low_a or low_a == "help":
+            await client.send_message(
+                "me",
+                "🏆 <b>Advanced Franchise Downloader</b>\n"
+                "• <code>.franchise &lt;name&gt;</code> — Download Part 1 → latest released date (all qualities) &amp; auto-track\n"
+                "• <code>.franchise &lt;name&gt; until 2025-12-31</code> — Download released entries up to a custom date\n"
+                "• <code>.franchise &lt;name&gt; preview</code> — Preview chronological list &amp; storage status without queueing\n"
+                "• <code>.franchise &lt;name&gt; 1080p</code> — Download specific quality only\n"
+                "• <code>.franchise auto [2024] [8]</code> — Auto-discover trending franchises &amp; queue all released parts\n"
+                "• <code>.franchise list</code> — Show tracked franchises &amp; last released date\n"
+                "• <code>.franchise check</code> — Re-check all tracked franchises for new releases right now\n"
+                "• <code>.franchise untrack &lt;name&gt;</code> — Stop auto-tracking a franchise",
+                parse_mode="HTML",
+            )
+            raise events.StopPropagation
+
+        if low_a == "stop":
+            FRANCHISE_STOP = True
+            await client.send_message("me", "🛑 Stopping franchise discovery.", parse_mode="HTML")
+            raise events.StopPropagation
+
+        if low_a == "list":
+            conn = sqlite3.connect("storage_index.db", timeout=30.0)
+            rows = conn.execute(
+                "SELECT franchise_name, last_released_date, total_released, total_upcoming, auto_track "
+                "FROM tracked_franchises ORDER BY franchise_name ASC"
+            ).fetchall()
+            conn.close()
+            if not rows:
+                await client.send_message("me", "ℹ️ No tracked franchises yet. Try <code>.franchise saw</code> or <code>.franchise mcu</code>.", parse_mode="HTML")
+            else:
+                lines = [f"🏆 <b>Tracked Franchises ({len(rows)}):</b>"] + [
+                    f"• {'🟢' if r[4] else '⚪'} <b>{_esc_html(r[0])}</b> — <code>{r[2]}</code> released (last: <code>{r[1] or '-'}</code>) | <code>{r[3]}</code> upcoming"
+                    for r in rows[:30]
+                ]
+                await client.send_message("me", "\n".join(lines), parse_mode="HTML")
+            raise events.StopPropagation
+
+        if low_a == "check":
+            await client.send_message("me", "🔎 <b>Checking all tracked franchises for new releases up to today...</b>", parse_mode="HTML")
+            async def _run_fchk():
+                rep = await check_tracked_franchises_for_new_releases(notify_if_none=True)
+                if rep and not rep.startswith("🏆"):
+                    await client.send_message("me", rep, parse_mode="HTML")
+            _register_bg_task("franchise_check", _run_fchk())
+            raise events.StopPropagation
+
+        if low_a.startswith("untrack "):
+            tgt = make_slug_key(arg.split(None, 1)[1].strip())
+            conn = sqlite3.connect("storage_index.db", timeout=30.0)
+            cur = conn.execute("UPDATE tracked_franchises SET auto_track=0 WHERE franchise_key=? OR lower(franchise_name) LIKE ?", (tgt, f"%{arg.split(None, 1)[1].strip().lower()}%"))
+            conn.commit()
+            conn.close()
+            await client.send_message("me", f"✅ Untracked <code>{cur.rowcount}</code> franchise(s).", parse_mode="HTML")
+            raise events.StopPropagation
+
+        if low_a.startswith(("auto", "trending")):
+            toks = low_a.split()
+            yr_from = next((int(t) for t in toks if re.fullmatch(r"20[1-3]\d", t)), 2024)
+            cnt = next((int(t) for t in toks if t.isdigit() and 1 <= int(t) <= 20), 8)
+            q_m = re.search(r"\b(480p|720p|1080p)\b", low_a, re.I)
+            await client.send_message("me", f"🏆 <b>Auto-Discovering Trending Movie Franchises ({yr_from}–{current_utc_date_str()})...</b>", parse_mode="HTML")
+            async def _run_fauto():
+                rep = await discover_and_queue_trending_franchises(from_year=yr_from, max_franchises=cnt, quality_pref=q_m.group(1) if q_m else None)
+                await client.send_message("me", rep, parse_mode="HTML")
+            _register_bg_task("franchise_auto", _run_fauto())
+            raise events.StopPropagation
+
+        # Parse optional: "until YYYY-MM-DD", "preview", quality ("480p"/"720p"/"1080p"), "notrack"
+        dry = bool(re.search(r"\b(?:preview|list|check)\b", low_a))
+        auto_tr = not bool(re.search(r"\b(?:notrack|no-track)\b", low_a))
+        m_until = re.search(r"\b(?:until|till|upto)\s+(\d{4}-\d{2}-\d{2})\b", arg, re.I)
+        cutoff = m_until.group(1) if m_until else current_utc_date_str()
+        m_qual = re.search(r"\b(480p|720p|1080p)\b", arg, re.I)
+        q_pref = m_qual.group(1) if m_qual else None
+
+        clean_fq = re.sub(r"\b(?:until|till|upto)\s+\d{4}-\d{2}-\d{2}\b", " ", arg, flags=re.I)
+        clean_fq = re.sub(r"\b(?:preview|notrack|no-track|480p|720p|1080p)\b", " ", clean_fq, flags=re.I)
+        clean_fq = re.sub(r"\s+", " ", clean_fq).strip()
+
+        await client.send_message("me", f"🔎 <b>Resolving Franchise:</b> <code>{_esc_html(clean_fq)}</code> (till <code>{cutoff}</code>)...", parse_mode="HTML")
+        async def _run_fran():
+            res = await queue_franchise_movies(clean_fq, cutoff_date=cutoff, quality_pref=q_pref, auto_track=auto_tr, dry_run=dry)
+            await client.send_message("me", res["summary"], parse_mode="HTML")
+        _register_bg_task("franchise", _run_fran())
+        raise events.StopPropagation
+
     if cmd == ".syncweb":
         global WEBSYNC_STOP
         low_arg = arg.lower().strip()
@@ -7787,6 +8293,336 @@ async def _advanced_manual_commands_router(event):
         raise events.StopPropagation
 
 
+
+FRANCHISE_STOP = False
+FRANCHISE_TARGET_BUCKETS = {"480P_X264", "720P_X264", "720P_X265", "1080P_X264", "1080P_X265"}
+
+# Multi-collection / studio-universe hubs (any other franchise resolves dynamically via TMDB /search/collection + belongs_to_collection)
+FRANCHISE_UNIVERSE_SPECS = {
+    "mcu": {"name": "Marvel Cinematic Universe", "companies": "420"},
+    "marvel": {"name": "Marvel Cinematic Universe", "companies": "420"},
+    "marvel cinematic universe": {"name": "Marvel Cinematic Universe", "companies": "420"},
+    "dcu": {"name": "DC Universe", "companies": "9993|128064|429"},
+    "dc": {"name": "DC Universe", "companies": "9993|128064|429"},
+    "dc universe": {"name": "DC Universe", "companies": "9993|128064|429"},
+    "middle earth": {"name": "Middle-earth (LOTR & The Hobbit)", "collections": [119, 121938]},
+    "lord of the rings": {"name": "Middle-earth (LOTR & The Hobbit)", "collections": [119, 121938]},
+    "conjuring": {"name": "The Conjuring Universe", "collections": [313086, 402074, 968052]},
+    "conjuring universe": {"name": "The Conjuring Universe", "collections": [313086, 402074, 968052]},
+    "spider-man": {"name": "Spider-Man (All Film Series)", "collections": [556, 125574, 531241, 573436]},
+    "spiderman": {"name": "Spider-Man (All Film Series)", "collections": [556, 125574, 531241, 573436]},
+    "monsterverse": {"name": "MonsterVerse (Godzilla & Kong)", "collections": [535313, 1280074]},
+    "wizarding world": {"name": "Wizarding World (Harry Potter & Fantastic Beasts)", "collections": [1241, 435259]},
+    "harry potter": {"name": "Wizarding World (Harry Potter & Fantastic Beasts)", "collections": [1241, 435259]},
+}
+
+async def _tmdb_api_get_json(session: aiohttp.ClientSession, path: str, timeout: int = 8):
+    """Supports both TMDB v3 api_key and v4 Bearer Read Access Token."""
+    if not TMDB_API_KEY:
+        return None
+    is_bearer = TMDB_API_KEY.startswith("eyJ") or len(TMDB_API_KEY) > 45
+    sep = "&" if "?" in path else "?"
+    url = f"https://api.themoviedb.org/3{path}" + ("" if is_bearer else f"{sep}api_key={quote_plus(TMDB_API_KEY)}")
+    headers = {"Accept": "application/json"}
+    if is_bearer:
+        headers["Authorization"] = f"Bearer {TMDB_API_KEY}"
+    async with TMDB_SEMAPHORE:
+        try:
+            async with session.get(url, headers=headers, timeout=timeout) as r:
+                if r.status == 200:
+                    return await r.json()
+        except Exception:
+            pass
+    return None
+
+async def resolve_franchise_catalog(query: str, cutoff_date: str = None) -> dict:
+    """
+    Resolves ANY movie franchise or universe dynamically via TMDB up to `cutoff_date` (default: today UTC).
+    Returns released movies sorted Part 1 -> latest released date, plus upcoming sequels separately.
+    """
+    q_raw = re.sub(r"\s+", " ", (query or "").strip())
+    cutoff = cutoff_date if (cutoff_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", cutoff_date)) else current_utc_date_str()
+    if not q_raw or not TMDB_API_KEY:
+        return {"ok": False, "error": "Missing query or TMDB_API_KEY", "released": [], "upcoming": []}
+
+    q_low = q_raw.lower().strip()
+    collection_ids = []
+    franchise_name = q_raw.title()
+    raw_parts = []
+
+    async with aiohttp.ClientSession() as session:
+        uni = FRANCHISE_UNIVERSE_SPECS.get(q_low)
+        if uni:
+            franchise_name = uni["name"]
+            if uni.get("collections"):
+                collection_ids.extend(uni["collections"])
+            if uni.get("companies"):
+                # Discover every released movie for the universe company chronologically (all pages)
+                for pg in range(1, 8):
+                    d = await _tmdb_api_get_json(
+                        session,
+                        f"/discover/movie?with_companies={quote_plus(uni['companies'])}"
+                        f"&sort_by=primary_release_date.asc&include_adult=false&vote_count.gte=15&page={pg}",
+                    )
+                    res_list = (d or {}).get("results") or []
+                    if not res_list:
+                        break
+                    raw_parts.extend(res_list)
+                    if pg >= int((d or {}).get("total_pages") or 1):
+                        break
+        else:
+            # 1. Search TMDB official collections directly (e.g., "Saw", "Scream", "Fast & Furious", "John Wick")
+            cs = await _tmdb_api_get_json(session, f"/search/collection?query={quote_plus(q_raw)}&include_adult=false&language=en-US")
+            c_hits = (cs or {}).get("results") or []
+            if c_hits:
+                best_c = max(c_hits, key=lambda x: score_title_match(x.get("name", ""), q_raw))
+                if score_title_match(best_c.get("name", ""), q_raw) >= 55.0 or len(c_hits) == 1:
+                    collection_ids.append(int(best_c["id"]))
+                    franchise_name = re.sub(r"\s*Collection$", "", best_c.get("name") or q_raw, flags=re.I).strip()
+
+            # 2. Also resolve via movie -> belongs_to_collection (handles single-entry queries like "Tokyo Drift" or "Iron Man")
+            if not collection_ids:
+                ms = await _tmdb_api_get_json(session, f"/search/movie?query={quote_plus(q_raw)}&include_adult=false&language=en-US")
+                for m_hit in ((ms or {}).get("results") or [])[:5]:
+                    mid = m_hit.get("id")
+                    if not mid:
+                        continue
+                    det = await _tmdb_api_get_json(session, f"/movie/{mid}?language=en-US")
+                    btc = (det or {}).get("belongs_to_collection")
+                    if isinstance(btc, dict) and btc.get("id"):
+                        collection_ids.append(int(btc["id"]))
+                        franchise_name = re.sub(r"\s*Collection$", "", btc.get("name") or q_raw, flags=re.I).strip()
+                        break
+
+        # Fetch all parts from every resolved collection_id
+        for cid in dict.fromkeys(collection_ids):
+            cd = await _tmdb_api_get_json(session, f"/collection/{cid}?language=en-US")
+            if cd and cd.get("parts"):
+                if len(collection_ids) == 1 and cd.get("name"):
+                    franchise_name = re.sub(r"\s*Collection$", "", cd["name"], flags=re.I).strip()
+                raw_parts.extend(cd["parts"])
+
+    if not raw_parts:
+        return {"ok": False, "error": f"No TMDB franchise/collection found for '{q_raw}'.", "released": [], "upcoming": []}
+
+    seen_tmdb, released, upcoming = set(), [], []
+    for p in raw_parts:
+        tid = p.get("id")
+        title = (p.get("title") or p.get("original_title") or "").strip()
+        if not tid or tid in seen_tmdb or not title:
+            continue
+        seen_tmdb.add(tid)
+        rel = (p.get("release_date") or "").strip()
+        yr = int(rel[:4]) if (len(rel) >= 4 and rel[:4].isdigit()) else None
+        entry = {
+            "tmdb_id": int(tid),
+            "title": title,
+            "year": yr,
+            "release_date": rel or "TBA",
+            "rating": round(float(p.get("vote_average") or 0), 1),
+        }
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", rel) and rel <= cutoff:
+            released.append(entry)
+        else:
+            upcoming.append(entry)
+
+    # TMDB collection parts are unsorted; sort strictly chronologically (Part 1 -> latest released date)
+    released.sort(key=lambda x: (x["release_date"], x["tmdb_id"]))
+    upcoming.sort(key=lambda x: (x["release_date"] if x["release_date"] != "TBA" else "9999-12-31", x["tmdb_id"]))
+
+    return {
+        "ok": True,
+        "franchise_key": make_slug_key(franchise_name),
+        "franchise_name": franchise_name,
+        "collection_ids": list(dict.fromkeys(collection_ids)),
+        "cutoff_date": cutoff,
+        "last_released_date": released[-1]["release_date"] if released else "",
+        "released": released,
+        "upcoming": upcoming,
+    }
+
+def _save_tracked_franchise(cat_data: dict, query_seed: str, auto_track: bool = True):
+    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+    conn.execute(
+        "INSERT OR REPLACE INTO tracked_franchises "
+        "(franchise_key, franchise_name, collection_ids_json, query_seed, last_released_date, "
+        "total_released, total_upcoming, auto_track, last_checked_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+        (
+            cat_data["franchise_key"],
+            cat_data["franchise_name"],
+            json.dumps(cat_data.get("collection_ids") or []),
+            query_seed,
+            cat_data.get("last_released_date") or "",
+            len(cat_data.get("released") or []),
+            len(cat_data.get("upcoming") or []),
+            1 if auto_track else 0,
+            time.time(),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+def _is_movie_already_queued(clean_t: str, year=None) -> bool:
+    for item in list(TITLE_QUEUE):
+        c = item[0] if isinstance(item, tuple) else item
+        if isinstance(c, dict):
+            if normalize_title_key(c.get("title", "")) == clean_t and (not year or not c.get("year") or int(c["year"]) == int(year)):
+                return True
+    return False
+
+async def queue_franchise_movies(
+    query: str,
+    cutoff_date: str = None,
+    quality_pref: str = None,
+    auto_track: bool = True,
+    dry_run: bool = False,
+) -> dict:
+    """Queues every released movie in a franchise chronologically up to `cutoff_date` (skipping complete ones in storage)."""
+    cat = await resolve_franchise_catalog(query, cutoff_date=cutoff_date)
+    if not cat.get("ok"):
+        return {"ok": False, "summary": f"⚠️ {cat.get('error', 'Franchise lookup failed.')}"}
+
+    _save_tracked_franchise(cat, query, auto_track=auto_track)
+
+    queued, complete_stored, partial_refill = [], [], []
+    want_res = extract_resolution_tag(quality_pref or "", "") if quality_pref else ""
+
+    for mv in cat["released"]:
+        ct = normalize_title_key(mv["title"])
+        slug = make_slug_key(ct)
+        have_b = {v["variant_key"] for v in get_available_movie_variants(slug)}
+        if want_res:
+            need_b = {b for b in FRANCHISE_TARGET_BUCKETS if b.startswith(f"{want_res}_")} - have_b
+        else:
+            need_b = FRANCHISE_TARGET_BUCKETS - have_b
+
+        if not need_b:
+            complete_stored.append(mv)
+            continue
+
+        if have_b:
+            partial_refill.append(mv)
+
+        if not dry_run and not _is_movie_already_queued(ct, mv["year"]):
+            TITLE_QUEUE.append((
+                {
+                    "raw": f"{mv['title']} {mv['year'] or ''}".strip(),
+                    "title": mv["title"],
+                    "year": mv["year"],
+                    "media_type": "movie",
+                    "quality_pref": quality_pref,
+                    "all_qualities": not bool(quality_pref),
+                    "franchise": cat["franchise_name"],
+                    "manual": True,
+                },
+                True,
+            ))
+            queued.append(mv)
+
+    if queued and not dry_run and not CURRENT_PIPELINE_ACTIVE:
+        asyncio.create_task(process_queue())
+
+    rel_lines = []
+    for i, mv in enumerate(cat["released"], 1):
+        st_ic = "✅" if mv in complete_stored else ("🔁" if mv in partial_refill else "⏳")
+        rel_lines.append(f"  {i}. {st_ic} <code>{_esc_html(mv['title'])}</code> ({mv['release_date']})")
+
+    up_lines = [
+        f"  • 🗓️ <code>{_esc_html(u['title'])}</code> ({u['release_date']})"
+        for u in cat["upcoming"][:5]
+    ]
+
+    summary = (
+        f"🏆 <b>Franchise: {_esc_html(cat['franchise_name'])}</b>\n"
+        f"• <b>Cutoff Date:</b> <code>{cat['cutoff_date']}</code> | <b>Last Released:</b> <code>{cat['last_released_date'] or 'None'}</code>\n"
+        f"• <b>Released:</b> <code>{len(cat['released'])}</code> | <b>Complete in Vault:</b> <code>{len(complete_stored)}</code> | "
+        f"<b>{'Would Queue' if dry_run else 'Queued'}:</b> <code>{len(queued) if not dry_run else len(cat['released']) - len(complete_stored)}</code>"
+        + (f" (<code>{len(partial_refill)}</code> quality refill)" if partial_refill else "")
+        + f"\n• <b>Auto-Track New Releases:</b> <code>{'ON' if auto_track else 'OFF'}</code>\n\n"
+        + "<b>Chronological Release Order:</b>\n" + "\n".join(rel_lines[:25])
+        + (f"\n<i>...and {len(rel_lines) - 25} more</i>" if len(rel_lines) > 25 else "")
+        + ("\n\n<b>Upcoming (Auto-Queued on Release Date):</b>\n" + "\n".join(up_lines) if up_lines else "")
+    )
+    return {"ok": True, "queued": len(queued), "complete": len(complete_stored), "upcoming": len(cat["upcoming"]), "summary": summary}
+
+async def discover_and_queue_trending_franchises(from_year: int = 2024, max_franchises: int = 8, quality_pref: str = None) -> str:
+    """Autonomously discovers trending/popular movie franchises (from_year..today) missing from storage and queues Part 1 -> latest released."""
+    global FRANCHISE_STOP
+    FRANCHISE_STOP = False
+    if not TMDB_API_KEY:
+        return "⚠️ TMDB_API_KEY is required for franchise discovery."
+
+    today = current_utc_date_str()
+    discovered_cols = {}
+    async with aiohttp.ClientSession() as session:
+        endpoints = [
+            "/trending/movie/week?language=en-US",
+            f"/discover/movie?primary_release_date.gte={int(from_year)}-01-01&primary_release_date.lte={today}&sort_by=popularity.desc&vote_count.gte=80&page=1",
+            f"/discover/movie?primary_release_date.gte={int(from_year)}-01-01&primary_release_date.lte={today}&sort_by=popularity.desc&vote_count.gte=80&page=2",
+        ]
+        seen_mids = set()
+        for ep in endpoints:
+            if FRANCHISE_STOP or len(discovered_cols) >= max_franchises * 2:
+                break
+            d = await _tmdb_api_get_json(session, ep)
+            for m in ((d or {}).get("results") or []):
+                mid = m.get("id")
+                if not mid or mid in seen_mids:
+                    continue
+                seen_mids.add(mid)
+                det = await _tmdb_api_get_json(session, f"/movie/{mid}?language=en-US")
+                btc = (det or {}).get("belongs_to_collection")
+                if isinstance(btc, dict) and btc.get("id") and int(btc["id"]) not in discovered_cols:
+                    cname = re.sub(r"\s*Collection$", "", btc.get("name") or "", flags=re.I).strip()
+                    if cname:
+                        discovered_cols[int(btc["id"])] = cname
+                if len(discovered_cols) >= max_franchises * 2:
+                    break
+
+    if not discovered_cols:
+        return "⚠️ No trending movie franchises discovered right now."
+
+    lines = [f"🏆 <b>Auto-Discovered Movie Franchises ({from_year}–{today})</b>"]
+    added_franchises, total_queued = 0, 0
+    for cid, cname in discovered_cols.items():
+        if FRANCHISE_STOP or added_franchises >= max_franchises:
+            break
+        res = await queue_franchise_movies(cname, cutoff_date=today, quality_pref=quality_pref, auto_track=True, dry_run=False)
+        if res.get("ok") and res.get("queued", 0) > 0:
+            added_franchises += 1
+            total_queued += res["queued"]
+            lines.append(f"• <b>{_esc_html(cname)}</b>: queued <code>{res['queued']}</code> missing | <code>{res['complete']}</code> already complete")
+        await asyncio.sleep(0.4)
+
+    lines.append(f"\n🏁 <b>Queued <code>{total_queued}</code> movie(s) across <code>{added_franchises}</code> franchise(s).</b>")
+    return "\n".join(lines)
+
+async def check_tracked_franchises_for_new_releases(notify_if_none: bool = False) -> str:
+    """Checks all auto-tracked franchises and queues any newly released movie (release_date <= today) missing from storage."""
+    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+    rows = conn.execute(
+        "SELECT franchise_key, franchise_name, query_seed FROM tracked_franchises WHERE auto_track=1 ORDER BY last_checked_at ASC"
+    ).fetchall()
+    conn.close()
+    if not rows:
+        return "ℹ️ No tracked franchises yet. Add one with <code>.franchise &lt;name&gt;</code>."
+
+    today = current_utc_date_str()
+    new_hits = []
+    for _fkey, fname, qseed in rows:
+        res = await queue_franchise_movies(qseed or fname, cutoff_date=today, auto_track=True, dry_run=False)
+        if res.get("ok") and res.get("queued", 0) > 0:
+            new_hits.append(f"• <b>{_esc_html(fname)}</b>: <code>+{res['queued']}</code> queued")
+        await asyncio.sleep(0.5)
+
+    if new_hits:
+        msg = f"🏆 <b>Tracked Franchise Update ({today})</b>\n" + "\n".join(new_hits)
+        await client.send_message("me", msg, parse_mode="HTML")
+        return msg
+    if notify_if_none:
+        return f"✅ All <code>{len(rows)}</code> tracked franchise(s) are up to date through <code>{today}</code>."
+    return ""
 
 def get_chcrawl_status_text() -> str:
     conn = sqlite3.connect("storage_index.db")
@@ -11316,9 +12152,17 @@ async def process_queue():
                 cmd, send_init = TITLE_QUEUE.popleft()
                 if isinstance(cmd, str): cmd = parse_smart_user_command(cmd)
                 q, ty = cmd["title"], cmd.get("year")
-                meta = await fetch_meta(q, ty, force_type=cmd.get("media_type"))
-                pop = meta.get("public_title") or q
-                mtype = cmd.get("media_type") or ("series" if (meta.get("is_series") or cmd.get("seasons") or cmd.get("season") or cmd.get("episodes")) else "movie")
+                corr = await resolve_corrected_title(q, target_year=ty, prefer_kind=cmd.get("media_type"))
+                meta = corr.get("meta") or await fetch_meta(q, ty, force_type=cmd.get("media_type"))
+                pop = corr.get("official_title") or meta.get("public_title") or q
+                ty = ty or corr.get("year")
+                if corr.get("corrected") and cmd.get("manual"):
+                    await client.send_message(
+                        "me",
+                        f"✨ <b>Title Auto-Corrected:</b> <code>{_esc_html(q)}</code> → <code>{_esc_html(pop)}</code>",
+                        parse_mode="HTML",
+                    )
+                mtype = cmd.get("media_type") or corr.get("media_type") or ("series" if (meta.get("is_series") or cmd.get("seasons") or cmd.get("season") or cmd.get("episodes")) else "movie")
                 clean_t = normalize_title_key(pop)
                 if clean_t == "unknown": continue
 
@@ -11402,8 +12246,23 @@ async def process_queue():
                             out_b = {b for b in out_b if not want_r or b.startswith(f"{want_r}_")}
                         return out_b
 
+                    alt_variants = build_alt_title_variants(pop, raw_query=q, meta=meta)
+                    match_year = ty or meta.get("year")
+                    bot_queries = build_bot_search_queries(pop, raw_query=q, year=match_year, media_type=mtype, meta=meta)
+
+                    def _count_stored_files_for_title() -> int:
+                        conn = sqlite3.connect("storage_index.db", timeout=30.0)
+                        try:
+                            r = conn.execute(
+                                "SELECT COUNT(*) FROM indexed_files_v4 WHERE slug_key=? AND message_id > 0",
+                                (slug_cur,),
+                            ).fetchone()
+                            return int(r[0] if r else 0)
+                        finally:
+                            conn.close()
+
                     async def _smart_needed_bot_sweep(bot_u: str, send_q: bool = True) -> dict:
-                        """Needed-only multi-page & resolution-tab navigator for FiLE Ai, Hislordship, and Ruaan Search."""
+                        """Needed-only multi-page, alt-title & resolution-tab navigator for FiLE Ai, Hislordship, Ruaan & Apple_moviebot."""
                         needed = _compute_needed_buckets()
                         if not needed and not cmd.get("show_qualities_only"):
                             return {"handled": True, "verified": 0, "done_all": True}
@@ -11413,41 +12272,12 @@ async def process_queue():
                         except Exception:
                             return {"handled": False, "verified": 0, "done_all": False}
 
-                        last_m = await client.get_messages(bot_ent, limit=1)
-                        min_id = last_m[0].id if last_m else 0
-                        search_str = f"{pop} {ty}".strip() if (mtype == "movie" and ty) else pop
-                        if send_q:
-                            await client.send_message(bot_ent, search_str)
-
-                        # Wait for reply with inline buttons
-                        resp_msg = None
-                        for _w in range(10):
-                            await asyncio.sleep(1.0)
-                            async for m in client.iter_messages(bot_ent, min_id=min_id, limit=6):
-                                if not m.out and getattr(m, "buttons", None):
-                                    resp_msg = m
-                                    break
-                            if resp_msg:
-                                break
-                        # Retry without year if bot returned no buttons for "<Title> <Year>"
-                        if not resp_msg and send_q and ty and mtype == "movie":
-                            last_m2 = await client.get_messages(bot_ent, limit=1)
-                            min_id = last_m2[0].id if last_m2 else min_id
-                            await client.send_message(bot_ent, pop)
-                            for _w in range(8):
-                                await asyncio.sleep(1.0)
-                                async for m in client.iter_messages(bot_ent, min_id=min_id, limit=6):
-                                    if not m.out and getattr(m, "buttons", None):
-                                        resp_msg = m
-                                        break
-                                if resp_msg:
-                                    break
-                        if not resp_msg:
-                            return {"handled": False, "verified": 0, "done_all": False}
-
                         res_tab_re = re.compile(r"^(?:360p|480p|540p|720p|1080p|2160p|4k|all)$", re.I)
                         next_re = re.compile(r"^(?:next(?:\s*page)?\s*[»>➡️⏩▶️]*|[»>➡️⏩▶️]+)$", re.I)
-                        nav_skip_re = re.compile(r"^(?:🔙?\s*back|❌?\s*close|prev(?:ious)?|⬅️|⏪|«|<|send\s*all\s*via\s*pm|home|menu|cancel|\.\.\.|…)$", re.I)
+                        nav_skip_re = re.compile(
+                            r"^(?:[<«⬅️⏪🔙]\s*back|back|❌?\s*close|prev(?:ious)?|⬅️|⏪|«|<|send\s*all\s*via\s*pm|home|menu|cancel|\.\.\.|…|\d{1,3}\s*/\s*\d{1,3})$",
+                            re.I,
+                        )
                         multipart_re = re.compile(r"\b\d+\s*parts?\b", re.I)
 
                         def _row_res_tabs(msg_obj) -> dict:
@@ -11512,39 +12342,81 @@ async def process_queue():
                             htxt = (getattr(msg_obj, "text", "") or "").strip()
                             if not htxt:
                                 return False
-                            for ln in htxt.splitlines()[:4]:
-                                clean_ln = re.sub(r"^(?:result\s*for|search(?:ing)?|🎬|🔍|📺|📝)\s*:?\s*", "", ln, flags=re.I).strip()
-                                if clean_ln and score_title_match(clean_ln, pop, target_year=ty, expected_media_type=mtype) >= 65.0:
+                            for ln in htxt.splitlines()[:5]:
+                                clean_ln = re.sub(r"^(?:movie|title|series|result\s*for|search(?:ing)?|🎬|🔍|📺|📝)\s*:?\s*", "", ln, flags=re.I).strip()
+                                if clean_ln and score_title_match_any(clean_ln, alt_variants, target_year=ty, expected_media_type=mtype) >= 65.0:
                                     return True
-                            return score_title_match(htxt[:220], pop, target_year=ty, expected_media_type=mtype) >= 65.0
+                            return score_title_match_any(htxt[:260], alt_variants, target_year=ty, expected_media_type=mtype) >= 65.0
 
-                        # Step 1: If bot returned a title-picker screen (e.g. FiLE Ai search list), open exact title first
-                        init_tabs = _row_res_tabs(resp_msg)
-                        if not init_tabs:
-                            has_any_qual_btn = any(
-                                parse_quality_descriptor(getattr(b, "text", "") or "") is not None
-                                for r in (resp_msg.buttons or []) for b in r
+                        async def _query_bot_once(q_text: str):
+                            lm = await client.get_messages(bot_ent, limit=1)
+                            mid0 = lm[0].id if lm else 0
+                            await client.send_message(bot_ent, q_text)
+                            for _w in range(9):
+                                await asyncio.sleep(1.0)
+                                async for m in client.iter_messages(bot_ent, min_id=mid0, limit=6):
+                                    if not m.out and getattr(m, "buttons", None):
+                                        return m
+                            return None
+
+                        # Try clean ASCII + Alt-Title query ladder until the bot returns buttons with a real match
+                        resp_msg = None
+                        winning_query = bot_queries[0] if bot_queries else _to_ascii_bot_query(pop)
+                        init_tabs = {}
+                        try_list = bot_queries[:4] if send_q else [""]
+
+                        for q_idx, q_try in enumerate(try_list):
+                            if SKIP_CURRENT_TITLE:
+                                break
+                            if q_try:
+                                cand_msg = await _query_bot_once(q_try)
+                            else:
+                                cand_msg = None
+                                async for m in client.iter_messages(bot_ent, limit=4):
+                                    if not m.out and getattr(m, "buttons", None):
+                                        cand_msg = m
+                                        break
+                            if not cand_msg:
+                                continue
+
+                            c_tabs = _row_res_tabs(cand_msg)
+                            # If title-picker menu (e.g., FiLE Ai search results list), open matching title button
+                            if not c_tabs:
+                                has_q_btn = any(
+                                    _is_pure_quality_button(getattr(b, "text", "") or "") or parse_quality_descriptor(getattr(b, "text", "") or "") is not None
+                                    for r in (cand_msg.buttons or []) for b in r
+                                )
+                                if not has_q_btn:
+                                    best_btn, best_sc = None, 0.0
+                                    for r in (cand_msg.buttons or []):
+                                        for b in r:
+                                            bt = (getattr(b, "text", "") or "").strip()
+                                            if not bt or any(ad in bt.lower() for ad in AD_PROMO_WORDS) or nav_skip_re.match(bt):
+                                                continue
+                                            sc_b = score_title_match_any(bt, alt_variants, target_year=ty, expected_media_type=mtype)
+                                            if sc_b > best_sc:
+                                                best_sc, best_btn = sc_b, b
+                                    if best_btn and best_sc >= 65.0:
+                                        opened = await _click_and_refresh(cand_msg, best_btn, wait_s=2.8)
+                                        if opened:
+                                            cand_msg = opened
+                                            c_tabs = _row_res_tabs(cand_msg)
+
+                            # Check whether this response actually has relevant quality/file buttons or tabs
+                            has_usable = bool(c_tabs) or _header_matches_target(cand_msg) or any(
+                                score_title_match_any(getattr(b, "text", "") or "", alt_variants, target_year=ty, expected_media_type=mtype) >= 65.0
+                                for r in (cand_msg.buttons or []) for b in r
                             )
-                            if not has_any_qual_btn:
-                                best_title_btn, best_sc = None, 0.0
-                                for r in (resp_msg.buttons or []):
-                                    for b in r:
-                                        bt = (getattr(b, "text", "") or "").strip()
-                                        if not bt or any(ad in bt.lower() for ad in AD_PROMO_WORDS) or nav_skip_re.match(bt):
-                                            continue
-                                        sc_b = score_title_match(bt, pop, target_year=ty, expected_media_type=mtype)
-                                        if sc_b > best_sc:
-                                            best_sc, best_title_btn = sc_b, b
-                                if best_title_btn and best_sc >= 65.0:
-                                    opened = await _click_and_refresh(resp_msg, best_title_btn, wait_s=2.8)
-                                    if opened:
-                                        resp_msg = opened
-                                        init_tabs = _row_res_tabs(resp_msg)
+                            if has_usable:
+                                resp_msg, init_tabs, winning_query = cand_msg, c_tabs, (q_try or winning_query)
+                                break
+                            await asyncio.sleep(1.0)
 
-                        # Verify if this bot layout is one of our 3 grid types (Tabs / Header-Quality / Direct File List)
-                        hdr_ok = _header_matches_target(resp_msg)
+                        if not resp_msg:
+                            return {"handled": False, "verified": 0, "done_all": False}
+
                         has_qual_rows = any(
-                            parse_quality_descriptor(getattr(b, "text", "") or "") is not None
+                            _is_pure_quality_button(getattr(b, "text", "") or "") or parse_quality_descriptor(getattr(b, "text", "") or "") is not None
                             for r in (resp_msg.buttons or []) for b in r
                             if not res_tab_re.fullmatch(re.sub(r"[^\w]", "", (getattr(b, "text", "") or "").strip()))
                         )
@@ -11563,9 +12435,9 @@ async def process_queue():
                             while cur_msg and cur_page <= max_pages and not SKIP_CURRENT_TITLE:
                                 needed_now = _compute_needed_buckets()
                                 if not needed_now:
-                                    return True  # All needed qualities satisfied!
+                                    return True
                                 if forced_res and not any(nb.startswith(f"{forced_res}_") for nb in needed_now):
-                                    return False  # This resolution tab is now satisfied
+                                    return False
 
                                 rows_now = getattr(cur_msg, "buttons", None) or []
                                 sig = hashlib.sha1(
@@ -11576,7 +12448,6 @@ async def process_queue():
                                 seen_sigs.add(sig)
 
                                 hdr_match_now = _header_matches_target(cur_msg)
-                                # If FiLE Ai header is in the message immediately above Page 1 of 2
                                 if not hdr_match_now and re.search(r"\bpage\s+\d+\s+of\s+\d+\b", cur_msg.text or "", re.I):
                                     try:
                                         prev_ms = await client.get_messages(bot_ent, max_id=cur_msg.id, limit=2)
@@ -11606,24 +12477,22 @@ async def process_queue():
                                             continue
 
                                         qd = parse_quality_descriptor(bt)
+                                        is_pure_qual_btn = _is_pure_quality_button(bt)
                                         if not qd:
-                                            continue
+                                            # Allow titled file buttons on @Apple_moviebot that show size/title without resolution text
+                                            if is_pure_qual_btn or not re.search(r"\b\d+(?:\.\d+)?\s*(?:GB|MB)\b", bt, re.I):
+                                                continue
+                                            qd = {"resolution": forced_res or "", "source": "", "codec": "", "audio_tier": extract_audio_tier(bt), "variant_key": forced_res or "STD", "rank": 200}
+
                                         res_b = qd.get("resolution") or forced_res
                                         if qd.get("source") in ("CAM", "HDTS") or not _is_allowed_resolution(res_b, cmd.get("quality_pref")) or not _is_allowed_codec(bt, cmd.get("quality_pref")):
                                             continue
 
-                                        # Title matching: pure quality buttons inherit verified header (FiLE Ai),
-                                        # titled/truncated buttons use strict score_title_match (Hislordship & Ruaan)
-                                        nt_btn = normalize_title_key(bt)
-                                        is_pure_qual_btn = (nt_btn == "unknown")
                                         if is_pure_qual_btn:
-                                            if not hdr_match_now:
-                                                continue
-                                            # Ensure we aren't on a noisy Ruaan Search page
-                                            if init_tabs:
+                                            if not hdr_match_now or init_tabs:
                                                 continue
                                         else:
-                                            if score_title_match(bt, pop, target_year=ty, expected_media_type=mtype) < 65.0:
+                                            if score_title_match_any(bt, alt_variants, target_year=ty, expected_media_type=mtype) < 65.0:
                                                 continue
 
                                         if mtype == "series":
@@ -11634,29 +12503,31 @@ async def process_queue():
                                                 continue
 
                                         b_key, _, _ = canonical_quality_bucket(qd.get("variant_key") or "", res_b)
-                                        # Check if this exact bucket OR (when codec truncated) any bucket for this resolution is needed
-                                        if qd.get("codec"):
+                                        if qd.get("codec") and "_" in b_key:
                                             is_needed = (b_key in needed_now) or (
                                                 mtype == "movie"
                                                 and qd.get("audio_tier", 1) >= 2
                                                 and not is_already_in_any_channel(clean_t, "MOVIE", b_key, min_audio_tier=qd["audio_tier"])
                                             )
-                                        else:
+                                        elif res_b:
                                             is_needed = any(nb.startswith(f"{res_b}_") for nb in needed_now)
+                                        else:
+                                            is_needed = bool(needed_now)
                                         if not is_needed:
                                             continue
 
                                         page_cands.append({
                                             "row": r_i, "col": c_i, "text": bt, "btn": b,
-                                            "b_key": b_key, "res": res_b,
+                                            "b_key": b_key, "res": res_b or "STD",
+                                            "has_codec": bool(qd.get("codec")),
                                             "audio_tier": qd.get("audio_tier", 1),
                                             "rank": qd.get("rank", 0),
                                         })
 
-                                # Deduplicate per bucket on this page, preferring DUAL/MULTI + highest rank
+                                # Deduplicate per bucket on this page: keep best per exact (res+codec) AND best untagged per res
                                 best_on_page = {}
                                 for c in page_cands:
-                                    k = c["b_key"] if "_" in c["b_key"] else c["res"]
+                                    k = c["b_key"] if c["has_codec"] else f"{c['res']}_UNTAGGED"
                                     score_k = (c["audio_tier"], c["rank"])
                                     if k not in best_on_page or score_k > best_on_page[k][0]:
                                         best_on_page[k] = (score_k, c)
@@ -11667,10 +12538,12 @@ async def process_queue():
                                     needed_chk = _compute_needed_buckets()
                                     if not needed_chk:
                                         return True
-                                    if "_" in c["b_key"] and c["b_key"] not in needed_chk and c["audio_tier"] < 2:
+                                    if c["has_codec"] and "_" in c["b_key"] and c["b_key"] not in needed_chk and c["audio_tier"] < 2:
                                         continue
-                                    # Re-fetch button reference in case message updated
-                                    live_btn = c["btn"]
+                                    if not c["has_codec"] and c["res"] != "STD" and not any(nb.startswith(f"{c['res']}_") for nb in needed_chk):
+                                        continue
+
+                                    live_btn = None
                                     try:
                                         fresh_m = await client.get_messages(bot_ent, ids=cur_msg.id)
                                         if fresh_m and getattr(fresh_m, "buttons", None):
@@ -11680,17 +12553,36 @@ async def process_queue():
                                                     if (getattr(bb, "text", "") or "").strip() == c["text"]:
                                                         live_btn = bb
                                                         break
+                                                if live_btn:
+                                                    break
                                     except Exception:
                                         pass
+                                    # If bot replaced/deleted menu after previous click, restore menu once
+                                    if live_btn is None and winning_query and cur_page == 1:
+                                        restored = await _query_bot_once(winning_query)
+                                        if restored and getattr(restored, "buttons", None):
+                                            cur_msg = restored
+                                            for rr in restored.buttons:
+                                                for bb in rr:
+                                                    if (getattr(bb, "text", "") or "").strip() == c["text"]:
+                                                        live_btn = bb
+                                                        break
+                                                if live_btn:
+                                                    break
+                                    if live_btn is None:
+                                        live_btn = c["btn"]
 
-                                    ACTIVE_JOB["res_tag"] = c["res"]
+                                    ACTIVE_JOB["res_tag"] = "" if c["res"] == "STD" else c["res"]
+                                    before_db = _count_stored_files_for_title()
                                     ts0 = time.time()
                                     rc = await smart_click_button(live_btn, bot_u)
                                     if rc and rc.get("external_url"):
                                         continue
-                                    got = await wait_for_media_burst(ts0, initial_wait=20.0, quiet_gap=7.0)
-                                    if got > 0:
-                                        verified_here += got
+                                    got = await wait_for_media_burst(ts0, initial_wait=22.0, quiet_gap=7.0)
+                                    after_db = _count_stored_files_for_title()
+                                    gained = max(got, max(0, after_db - before_db))
+                                    if gained > 0:
+                                        verified_here += gained
                                     await asyncio.sleep(1.2)
 
                                 if not _compute_needed_buckets():
@@ -11735,7 +12627,7 @@ async def process_queue():
                                         return {"handled": True, "verified": verified_here, "done_all": True}
                             return {"handled": True, "verified": verified_here, "done_all": not bool(_compute_needed_buckets())}
 
-                        # Step 3: Non-tab bots (FiLE Ai / Hislordship Movies) -> walk all pages cleanly
+                        # Step 3: Non-tab bots (FiLE Ai / Hislordship / Apple_moviebot) -> walk all pages cleanly
                         done_all = await _walk_all_pages_on_current_view(resp_msg, forced_res="")
                         return {"handled": True, "verified": verified_here, "done_all": done_all}
 
@@ -12095,6 +12987,7 @@ AGENT_TOOL_DECLARATIONS = [
     {"name": "scan_channels_resumable", "description": "Starts, resumes, or stops the resumable background scanner for 10k-100k+ file channels.", "parameters": {"type": "OBJECT", "properties": {"target": {"type": "STRING"}, "force_full": {"type": "BOOLEAN"}, "stop": {"type": "BOOLEAN"}}, "required": ["target"]}},
     {"name": "live_edit_storage_post", "description": "Live-edits, refreshes TMDB, moves to another category channel, or deletes an existing storage post and syncs SQLite + FTS5 + Series Index.", "parameters": {"type": "OBJECT", "properties": {"channel_id": {"type": "INTEGER"}, "msg_id": {"type": "INTEGER"}, "new_title": {"type": "STRING"}, "new_year": {"type": "INTEGER"}, "new_genres": {"type": "STRING"}, "new_rating": {"type": "STRING"}, "new_ep_tag": {"type": "STRING"}, "custom_caption": {"type": "STRING"}, "move_to_category": {"type": "STRING"}, "refetch_tmdb": {"type": "BOOLEAN"}, "delete_post": {"type": "BOOLEAN"}}, "required": ["channel_id", "msg_id"]}},
     {"name": "get_storage_overview", "description": "Returns live file counts across FTS5 mirror, indexed_files_v4, series cards, and per-channel totals.", "parameters": {"type": "OBJECT", "properties": {}}},
+    {"name": "download_franchise_movies", "description": "Resolves a movie franchise or universe (e.g. Saw, Scream, John Wick, Fast & Furious, MCU, DC, Conjuring) via TMDB, sorts chronologically from Part 1 up to the latest released date (skipping unreleased future films), skips already-complete vault titles, queues missing movies/qualities across all healthy bots, and auto-tracks future sequels. Set mode='auto' to discover trending missing franchises automatically.", "parameters": {"type": "OBJECT", "properties": {"franchise_name": {"type": "STRING"}, "mode": {"type": "STRING"}, "cutoff_date": {"type": "STRING"}, "quality_pref": {"type": "STRING"}, "from_year": {"type": "INTEGER"}, "max_franchises": {"type": "INTEGER"}}}},
 ]
 
 def build_dynamic_system_prompt() -> str:
@@ -12192,6 +13085,21 @@ async def dispatch_native_tool(name: str, args: dict, raw_req: str) -> str:
         )
     if name == "get_storage_overview":
         return ai_get_storage_overview()
+    if name == "download_franchise_movies":
+        if (args.get("mode") or "").lower() in ("auto", "trending"):
+            return await discover_and_queue_trending_franchises(
+                from_year=int(args.get("from_year") or 2024),
+                max_franchises=int(args.get("max_franchises") or 8),
+                quality_pref=args.get("quality_pref"),
+            )
+        res = await queue_franchise_movies(
+            query=str(args.get("franchise_name") or ""),
+            cutoff_date=args.get("cutoff_date"),
+            quality_pref=args.get("quality_pref"),
+            auto_track=True,
+            dry_run=False,
+        )
+        return res["summary"]
     if name == "scan_channels_resumable":
         if bool(args.get("stop", False)):
             set_scan_stop(True)
