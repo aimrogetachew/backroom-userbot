@@ -4043,12 +4043,35 @@ async def _update_series_index_card_unlocked(
                 })
                 if d.get("ok"):
                     sent_mid = d["result"]["message_id"]
-            if sent_mid:
+             if sent_mid:
                 _save_series_card_row(slug, clean_t, pub, index_ch, sent_mid, s_list, card_sig)
                 status = "created"
     except Exception as e:
         print(f"⚠️ update_series_index_card error ({pub}): {redact_secrets(e)}")
         status = "error"
+
+    if status in ("created", "updated"):
+        # Ensure real Head Arcs exist for any long season & sync series + arcs immediately to website DB
+        async def _sync_series_and_arcs_now():
+            try:
+                is_an = detect_category(pub, "", meta) == "anime"
+                built_arcs = False
+                for sc_i in s_list:
+                    eps_i = get_season_episode_numbers(slug, sc_i)
+                    if eps_i and (is_an or len(eps_i) >= 16):
+                        await get_or_build_season_arcs(
+                            slug, sc_i, pub, eps_i, force_rebuild=False, meta_override=meta, is_anime_hint=is_an
+                        )
+                        built_arcs = True
+                if "_schedule_web_sync" in globals():
+                    _schedule_web_sync(delay_sec=3.0)
+                if built_arcs and "sync_arcs_to_web" in globals():
+                    await asyncio.sleep(5.0)
+                    await sync_arcs_to_web(silent=True)
+            except Exception as sync_err:
+                print(f"⚠️ auto web/arc sync skipped ({pub}): {redact_secrets(sync_err)}")
+        asyncio.create_task(_sync_series_and_arcs_now())
+
     return status
 
 
@@ -4960,11 +4983,17 @@ def _build_arc_menu_markup(slug: str, sc: str, arcs: list, page: int = 1, canon_
     filtered = [a for a in arcs if not (canon_only and a["is_filler"])] or arcs
     total_pages = max(1, (len(filtered) + ARCS_PER_PAGE - 1) // ARCS_PER_PAGE)
     page = max(1, min(page, total_pages))
-    slice_arcs = filtered[(page - 1) * ARCS_PER_PAGE : page * ARCS_PER_PAGE]
+    start_idx = (page - 1) * ARCS_PER_PAGE
+    slice_arcs = filtered[start_idx : start_idx + ARCS_PER_PAGE]
 
     rows = []
-    for a in slice_arcs:
-        btn_lbl = f"{a['label']} [{a['start_ep']}–{a['end_ep']}]"
+    for offset, a in enumerate(slice_arcs, start_idx + 1):
+        head_lbl = str(a["label"] or "").strip()
+        if not head_lbl or GENERIC_ARC_SKIP_RE.fullmatch(head_lbl):
+            head_lbl = f"Episodes {a['start_ep']}–{a['end_ep']}"
+        elif not re.search(r"\b(?:arc|saga|chapter|filler)\b", head_lbl, re.I):
+            head_lbl = f"{head_lbl} Arc"
+        btn_lbl = f"{offset}. {head_lbl} [{a['start_ep']}–{a['end_ep']}]"
         rows.append([{
             "text": btn_lbl[:60],
             "callback_data": f"arco:{slug}:{sc}:{a['arc_idx']}:{page}:{int(canon_only)}",
@@ -8152,7 +8181,12 @@ async def _advanced_manual_commands_router(event):
                         if ok:
                             edited += 1
                         await asyncio.sleep(0.35)
-                await client.send_message("me", f"✅ <b>Updated <code>{edited}/{len(rows)}</code> captions</b> for <code>{_esc_html(pub)}</code> with mono font + legit Arc titles.", parse_mode="HTML")
+                if "sync_arcs_to_web" in globals():
+                    try:
+                        await sync_arcs_to_web(silent=True)
+                    except Exception:
+                        pass
+                await client.send_message("me", f"✅ <b>Updated <code>{edited}/{len(rows)}</code> captions</b> for <code>{_esc_html(pub)}</code> with mono font + legit Arc titles (and synced arcs to website).", parse_mode="HTML")
             except Exception as e:
                 await client.send_message("me", f"⚠️ <b>FixArcs Error:</b> <code>{_esc_html(redact_secrets(e)[:250])}</code>", parse_mode="HTML")
         _register_bg_task("fixarcs", _run_fixarcs())
@@ -12882,7 +12916,7 @@ async def process_queue():
                             return None
 
                         def _classify_bot_screen(msg_obj) -> str:
-                            """Explicitly distinguishes Category -> Title Picker -> Resolution Page -> File List."""
+                            """Explicitly distinguishes Category -> Title Picker -> Season Picker -> Resolution Page -> File List."""
                             txt_low = (getattr(msg_obj, "raw_text", None) or getattr(msg_obj, "text", "") or "").lower()
                             btns_flat = [
                                 (getattr(b, "text", "") or "").strip()
@@ -12893,17 +12927,37 @@ async def process_queue():
                                 return "EMPTY"
                             if _row_res_tabs(msg_obj):
                                 return "RES_TABS"
-                            # 1. Explicit Resolution / Quality selection page (e.g. FiLE Ai 'Select a quality for this title')
+
+                            # 1. Category Picker (matches FiLE Ai 'What are you looking for? Choose one option below:' + Movies / TV Shows / Series)
+                            has_mov_cat = any(re.search(r"\bmovies?\b", bt, re.I) and len(bt) <= 24 for bt in btns_flat)
+                            has_tv_cat = any(re.search(r"\b(?:tv\s*shows?|series)\b", bt, re.I) and len(bt) <= 28 for bt in btns_flat)
+                            if (has_mov_cat and has_tv_cat) or any(
+                                k in txt_low for k in ("what are you looking for", "choose one option", "choose a category", "select a category", "select category")
+                            ):
+                                return "CATEGORY_PICKER"
+
+                            # 2. Explicit Resolution / Quality selection page (FiLE Ai 'Select a quality for this title')
                             pure_q_cnt = sum(1 for bt in btns_flat if _is_pure_quality_button(bt))
                             if any(k in txt_low for k in ("select a quality", "choose quality", "choose options", "available qualities")) or pure_q_cnt >= 2:
                                 return "RESOLUTION_PAGE"
-                            # 2. Explicit Title Picker screen (e.g. FiLE Ai 'Please choose the correct title from the list below')
+
+                            # 3. Season Picker for Series (buttons like 'Season 1', 'Season 02', 'S01', 'Complete Season 1')
+                            season_btn_cnt = sum(
+                                1 for bt in btns_flat
+                                if re.search(r"^(?:[^\w]*)(?:complete\s+)?(?:season|s)\s*0*\d{1,2}\b", bt, re.I)
+                                and not re.search(r"\b(?:e|ep\.?|episode)\s*0*\d+\b", bt, re.I)
+                                and not re.search(r"\b(?:360p|480p|720p|1080p|2160p|4k)\b", bt, re.I)
+                            )
+                            if season_btn_cnt >= 1 and any(k in txt_low for k in ("select a season", "choose a season", "choose season", "seasons")):
+                                return "SEASON_PICKER"
+                            if season_btn_cnt >= 2:
+                                return "SEASON_PICKER"
+
+                            # 4. Explicit Title Picker (FiLE Ai 'Please choose the correct title from the list below')
                             if any(k in txt_low for k in ("choose the correct title", "select a title", "choose a title", "which title")):
                                 return "TITLE_PICKER"
-                            # 3. Category Picker screen (Movies / TV Shows / Series / Anime)
-                            if any(k in txt_low for k in ("choose a category", "select a category", "select category")):
-                                return "CATEGORY_PICKER"
-                            # 4. Check if buttons actually contain real resolution or file size (NEVER treat 'Hindi' in a title as quality!)
+
+                            # 5. Direct File List (buttons with resolution or file size — ignores 'Hindi' in titles)
                             real_file_cnt = sum(
                                 1 for bt in btns_flat
                                 if not nav_skip_re.match(bt)
@@ -12917,10 +12971,10 @@ async def process_queue():
                             return "TITLE_PICKER"
 
                         async def _advance_to_resolution_or_files(msg_obj):
-                            """Walks Category Picker -> Title Picker -> Resolution Page cleanly (up to 3 hops)."""
+                            """Walks Category -> Title Picker -> Season Picker -> Resolution Page / File List (up to 5 hops)."""
                             cur = msg_obj
                             verified_opened = False
-                            for _hop in range(3):
+                            for _hop in range(5):
                                 if not cur or not _is_usable_menu_msg(cur):
                                     break
                                 stype = _classify_bot_screen(cur)
@@ -12929,7 +12983,7 @@ async def process_queue():
 
                                 if stype == "CATEGORY_PICKER":
                                     cat_btn = None
-                                    want_kws = ("anime",) if is_anime_item else (("series", "tv", "show") if mtype == "series" else ("movie", "film"))
+                                    want_kws = ("tv", "series", "show") if (mtype == "series" or is_anime_item) else ("movie", "film")
                                     for r in (cur.buttons or []):
                                         for b in r:
                                             bt_l = (getattr(b, "text", "") or "").lower()
@@ -12940,7 +12994,7 @@ async def process_queue():
                                             break
                                     if not cat_btn:
                                         break
-                                    nxt = await _click_and_refresh(cur, cat_btn, max_wait_s=9.0)
+                                    nxt = await _click_and_refresh(cur, cat_btn, max_wait_s=10.0)
                                     if not nxt or _msg_sig(nxt) == _msg_sig(cur):
                                         break
                                     cur = nxt
@@ -12955,8 +13009,16 @@ async def process_queue():
                                             low_bt = bt.lower()
                                             if not bt or any(ad in low_bt for ad in AD_PROMO_WORDS) or nav_skip_re.match(bt) or "change category" in low_bt:
                                                 continue
-                                            sc_b = score_title_match_any(bt, alt_variants, target_year=ty, expected_media_type=mtype)
-                                            # Prefer main release over dubbed/regional version unless user explicitly asked for that language
+                                            # Strip '- 3 Seasons' suffix before title scoring so 'Blue Lock - 3 Seasons' matches 'Blue Lock' cleanly
+                                            bt_clean = re.sub(r"\s*[\-–—]\s*\d+\s*seasons?\b", "", bt, flags=re.I).strip()
+                                            sc_b = score_title_match_any(bt_clean, alt_variants, target_year=ty, expected_media_type=mtype)
+                                            # For series: prefer main entry with the most seasons (e.g. 'Blue Lock - 3 Seasons' over 'Bluelock - 2 Seasons')
+                                            if mtype == "series":
+                                                m_scnt = re.search(r"\b(\d{1,2})\s*seasons?\b", low_bt)
+                                                if m_scnt and sc_b >= 65.0:
+                                                    sc_b += min(10.0, int(m_scnt.group(1)) * 1.5)
+                                                if re.search(r"\bvs\.?\b|\bmovie\b|\bova\b|\bspecial\b", low_bt) and not re.search(r"\bvs\.?\b", pop.lower()):
+                                                    sc_b -= 18.0
                                             if re.search(r"\b(?:hindi|tamil|telugu|malayalam|kannada)\s+version\b", low_bt) and not (want_lang and want_lang in low_bt):
                                                 sc_b -= 15.0
                                             if sc_b > best_sc:
@@ -12969,6 +13031,27 @@ async def process_queue():
                                     cur = nxt
                                     verified_opened = True
                                     continue
+
+                                if stype == "SEASON_PICKER":
+                                    s_btn = None
+                                    for r in (cur.buttons or []):
+                                        for b in r:
+                                            bt = (getattr(b, "text", "") or "").strip()
+                                            m_sn = re.search(r"\b(?:season|s)\s*0*(\d{1,2})\b", bt, re.I)
+                                            if m_sn and int(m_sn.group(1)) == int(sn):
+                                                s_btn = b
+                                                break
+                                        if s_btn:
+                                            break
+                                    if not s_btn:
+                                        break
+                                    nxt = await _click_and_refresh(cur, s_btn, max_wait_s=10.0)
+                                    if not nxt or _msg_sig(nxt) == _msg_sig(cur):
+                                        break
+                                    cur = nxt
+                                    verified_opened = True
+                                    continue
+
                                 break
                             return cur, _classify_bot_screen(cur), verified_opened
 
