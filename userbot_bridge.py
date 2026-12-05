@@ -7001,8 +7001,6 @@ async def _rc_search_bot_all_pages(bot_username: str, title: str, year: int, max
                         continue
                 elif score_title_match(bt, title, target_year=year, expected_media_type="movie") < 65.0:
                     continue
-        if not next_btn and (page + 1) in num_page_btns:
-            next_btn = num_page_btns[page + 1]
                 qd = parse_quality_descriptor(bt)
                 if not qd:
                     continue
@@ -7023,6 +7021,8 @@ async def _rc_search_bot_all_pages(bot_username: str, title: str, year: int, max
                     "rank": qd.get("rank", 0),
                 })
 
+        if not next_btn and (page + 1) in num_page_btns:
+            next_btn = num_page_btns[page + 1]
         if not next_btn:
             break
         try:
