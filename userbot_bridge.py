@@ -12709,12 +12709,18 @@ async def process_queue():
                             ordered_bots.append(b)
 
                     slug_cur = make_slug_key(clean_t)
+                    alt_variants = build_alt_title_variants(pop, raw_query=q, meta=meta)
+                    alt_slugs = {slug_cur} | {make_slug_key(v) for v in alt_variants if v}
+                    match_year = ty or meta.get("year")
+                    bot_queries = build_bot_search_queries(pop, raw_query=q, year=match_year, media_type=mtype, meta=meta)
                     target_movie_buckets = {"480P_X264", "720P_X264", "720P_X265", "1080P_X264", "1080P_X265"}
 
                     def _compute_needed_buckets() -> set:
                         q_pref_u = (cmd.get("quality_pref") or "").upper()
                         if mtype == "movie":
-                            have_b = {v["variant_key"] for v in get_available_movie_variants(slug_cur)}
+                            have_b = set()
+                            for sk_i in alt_slugs:
+                                have_b.update(v["variant_key"] for v in get_available_movie_variants(sk_i))
                             if q_pref_u and q_pref_u != "BEST":
                                 want_r = extract_resolution_tag(q_pref_u, "")
                                 base = {b for b in target_movie_buckets if not want_r or b.startswith(f"{want_r}_")}
@@ -12722,22 +12728,20 @@ async def process_queue():
                             return target_movie_buckets - have_b
                         oe_local = (cat.get("seasons") or {}).get(sn, [])
                         miss_q = _get_missing_target_qualities(slug_cur, sn, expected_eps=len(oe_local))
-                        out_b = {q.upper().replace(" ", "_") for q in miss_q if not q.upper().startswith("360P")}
+                        out_b = {q_i.upper().replace(" ", "_") for q_i in miss_q if not q_i.upper().startswith("360P")}
                         if q_pref_u and q_pref_u != "BEST":
                             want_r = extract_resolution_tag(q_pref_u, "")
                             out_b = {b for b in out_b if not want_r or b.startswith(f"{want_r}_")}
                         return out_b
 
-                    alt_variants = build_alt_title_variants(pop, raw_query=q, meta=meta)
-                    match_year = ty or meta.get("year")
-                    bot_queries = build_bot_search_queries(pop, raw_query=q, year=match_year, media_type=mtype, meta=meta)
-
                     def _count_stored_files_for_title() -> int:
+                        slug_list = sorted(alt_slugs)
+                        ph = ",".join("?" for _ in slug_list)
                         conn = sqlite3.connect("storage_index.db", timeout=30.0)
                         try:
                             r = conn.execute(
-                                "SELECT COUNT(*) FROM indexed_files_v4 WHERE slug_key=? AND message_id > 0",
-                                (slug_cur,),
+                                f"SELECT COUNT(*) FROM indexed_files_v4 WHERE slug_key IN ({ph}) AND message_id > 0",
+                                slug_list,
                             ).fetchone()
                             return int(r[0] if r else 0)
                         finally:
@@ -12761,6 +12765,28 @@ async def process_queue():
                             re.I,
                         )
                         multipart_re = re.compile(r"\b\d+\s*parts?\b", re.I)
+
+                        def _msg_sig(msg_obj) -> str:
+                            if not msg_obj:
+                                return ""
+                            rows_s = getattr(msg_obj, "buttons", None) or []
+                            txt_s = (getattr(msg_obj, "raw_text", None) or getattr(msg_obj, "text", "") or "")
+                            return hashlib.sha1(
+                                (txt_s + "|" + "|".join((getattr(b, "text", "") or "") for r in rows_s for b in r)).encode()
+                            ).hexdigest()
+
+                        def _is_usable_menu_msg(msg_obj) -> bool:
+                            rows_m = getattr(msg_obj, "buttons", None) or []
+                            if not rows_m:
+                                return False
+                            real_btns = [
+                                (getattr(b, "text", "") or "").strip()
+                                for r in rows_m for b in r
+                                if (getattr(b, "text", "") or "").strip()
+                                and not AUTO_DELETE_BTN_RE.search(getattr(b, "text", "") or "")
+                                and not nav_skip_re.match((getattr(b, "text", "") or "").strip())
+                            ]
+                            return bool(real_btns)
 
                         def _row_res_tabs(msg_obj) -> dict:
                             tabs = {}
@@ -12801,47 +12827,48 @@ async def process_queue():
                                 return num_btns[higher[0]], higher[0]
                             return None, cur_page
 
-                        async def _click_and_refresh(msg_obj, btn_obj, wait_s: float = 2.4):
+                        async def _click_and_refresh(msg_obj, btn_obj, max_wait_s: float = 9.0):
+                            """Clicks inline button and polls until message actually edits or a new menu message arrives."""
+                            old_sig = _msg_sig(msg_obj)
                             try:
                                 await asyncio.wait_for(btn_obj.click(), timeout=8.0)
                             except FloodWaitError as fw:
                                 await asyncio.sleep(min(fw.seconds + 2, 30))
                             except Exception:
                                 return None
-                            await asyncio.sleep(wait_s)
+
+                            deadline = time.time() + max(2.5, max_wait_s)
+                            while time.time() < deadline:
+                                await asyncio.sleep(0.85)
+                                try:
+                                    upd = await client.get_messages(bot_ent, ids=msg_obj.id)
+                                    if upd and _is_usable_menu_msg(upd) and _msg_sig(upd) != old_sig:
+                                        return upd
+                                except Exception:
+                                    pass
+                                async for nm in client.iter_messages(bot_ent, min_id=msg_obj.id, limit=4):
+                                    if not nm.out and _is_usable_menu_msg(nm) and _msg_sig(nm) != old_sig:
+                                        return nm
                             try:
                                 upd = await client.get_messages(bot_ent, ids=msg_obj.id)
-                                if upd and getattr(upd, "buttons", None):
+                                if upd and _is_usable_menu_msg(upd):
                                     return upd
                             except Exception:
                                 pass
-                            async for nm in client.iter_messages(bot_ent, min_id=msg_obj.id, limit=3):
-                                if not nm.out and getattr(nm, "buttons", None):
-                                    return nm
                             return msg_obj
 
                         def _header_matches_target(msg_obj) -> bool:
-                            htxt = (getattr(msg_obj, "text", "") or "").strip()
+                            htxt = (getattr(msg_obj, "raw_text", None) or getattr(msg_obj, "text", "") or "").strip()
                             if not htxt:
                                 return False
-                            for ln in htxt.splitlines()[:5]:
-                                clean_ln = re.sub(r"^(?:movie|title|series|result\s*for|search(?:ing)?|🎬|🔍|📺|📝)\s*:?\s*", "", ln, flags=re.I).strip()
+                            for ln in htxt.splitlines()[:6]:
+                                clean_ln = re.sub(
+                                    r"^[\*\s_`]*(?:movie|title|series|result\s*for|search(?:ing)?|🎬|🔍|📺|📝)[\*\s_`:]*",
+                                    "", ln, flags=re.I,
+                                ).strip(" *_`")
                                 if clean_ln and score_title_match_any(clean_ln, alt_variants, target_year=ty, expected_media_type=mtype) >= 65.0:
                                     return True
                             return score_title_match_any(htxt[:260], alt_variants, target_year=ty, expected_media_type=mtype) >= 65.0
-
-                        def _is_usable_menu_msg(msg_obj) -> bool:
-                            rows_m = getattr(msg_obj, "buttons", None) or []
-                            if not rows_m:
-                                return False
-                            real_btns = [
-                                (getattr(b, "text", "") or "").strip()
-                                for r in rows_m for b in r
-                                if (getattr(b, "text", "") or "").strip()
-                                and not AUTO_DELETE_BTN_RE.search(getattr(b, "text", "") or "")
-                                and not nav_skip_re.match((getattr(b, "text", "") or "").strip())
-                            ]
-                            return bool(real_btns)
 
                         async def _query_bot_once(q_text: str):
                             lm = await client.get_messages(bot_ent, limit=1)
@@ -12854,13 +12881,14 @@ async def process_queue():
                                         return m
                             return None
 
-                        # Try clean ASCII + Alt-Title query ladder until the bot returns buttons with a real match
+                        # Step 1: Query bot using ASCII + Alt-Title ladder and wait cleanly for quality menu to load
                         resp_msg = None
                         winning_query = bot_queries[0] if bot_queries else _to_ascii_bot_query(pop)
                         init_tabs = {}
+                        opened_verified_title = False
                         try_list = bot_queries[:4] if send_q else [""]
 
-                        for q_idx, q_try in enumerate(try_list):
+                        for q_try in try_list:
                             if SKIP_CURRENT_TITLE:
                                 break
                             if q_try:
@@ -12879,10 +12907,11 @@ async def process_queue():
                                 continue
 
                             c_tabs = _row_res_tabs(cand_msg)
-                            # If title-picker menu (e.g., FiLE Ai search results list), open matching title button
+                            opened_here = False
                             if not c_tabs:
                                 has_q_btn = any(
-                                    _is_pure_quality_button(getattr(b, "text", "") or "") or parse_quality_descriptor(getattr(b, "text", "") or "") is not None
+                                    _is_pure_quality_button(getattr(b, "text", "") or "")
+                                    or parse_quality_descriptor(getattr(b, "text", "") or "") is not None
                                     for r in (cand_msg.buttons or []) for b in r
                                 )
                                 if not has_q_btn:
@@ -12896,18 +12925,21 @@ async def process_queue():
                                             if sc_b > best_sc:
                                                 best_sc, best_btn = sc_b, b
                                     if best_btn and best_sc >= 65.0:
-                                        opened = await _click_and_refresh(cand_msg, best_btn, wait_s=2.8)
+                                        opened = await _click_and_refresh(cand_msg, best_btn, max_wait_s=10.0)
                                         if opened:
                                             cand_msg = opened
                                             c_tabs = _row_res_tabs(cand_msg)
+                                            opened_here = True
 
-                            # Check whether this response actually has relevant quality/file buttons or tabs
-                            has_usable = bool(c_tabs) or _header_matches_target(cand_msg) or any(
+                            has_usable = bool(c_tabs) or opened_here or _header_matches_target(cand_msg) or any(
                                 score_title_match_any(getattr(b, "text", "") or "", alt_variants, target_year=ty, expected_media_type=mtype) >= 65.0
                                 for r in (cand_msg.buttons or []) for b in r
                             )
                             if has_usable:
-                                resp_msg, init_tabs, winning_query = cand_msg, c_tabs, (q_try or winning_query)
+                                resp_msg = cand_msg
+                                init_tabs = c_tabs
+                                winning_query = q_try or winning_query
+                                opened_verified_title = opened_here
                                 break
                             await asyncio.sleep(1.0)
 
@@ -12915,7 +12947,8 @@ async def process_queue():
                             return {"handled": False, "verified": 0, "done_all": False}
 
                         has_qual_rows = any(
-                            _is_pure_quality_button(getattr(b, "text", "") or "") or parse_quality_descriptor(getattr(b, "text", "") or "") is not None
+                            _is_pure_quality_button(getattr(b, "text", "") or "")
+                            or parse_quality_descriptor(getattr(b, "text", "") or "") is not None
                             for r in (resp_msg.buttons or []) for b in r
                             if not res_tab_re.fullmatch(re.sub(r"[^\w]", "", (getattr(b, "text", "") or "").strip()))
                         )
@@ -12924,10 +12957,9 @@ async def process_queue():
 
                         verified_here = 0
                         tried_btn_texts = set()
-                        skipped_res_on_bot = set()
+                        failed_bucket_counts = {}  # bucket_key -> fail count (max 2 per res+codec, never blocks other codecs/resolutions)
 
                         async def _restore_quality_menu():
-                            """Re-queries bot if a 1-min auto-delete removed the menu, and auto-reopens the title picker (FiLE Ai)."""
                             if not winning_query:
                                 return None
                             restored = await _query_bot_once(winning_query)
@@ -12936,12 +12968,12 @@ async def process_queue():
                             if _row_res_tabs(restored):
                                 return restored
                             has_q = any(
-                                _is_pure_quality_button(getattr(b, "text", "") or "") or parse_quality_descriptor(getattr(b, "text", "") or "") is not None
+                                _is_pure_quality_button(getattr(b, "text", "") or "")
+                                or parse_quality_descriptor(getattr(b, "text", "") or "") is not None
                                 for r in (restored.buttons or []) for b in r
                             )
                             if has_q:
                                 return restored
-                            # Landed on title-picker screen (e.g. FiLE Ai 'Saw' list) -> re-open matching title button
                             best_b, best_s = None, 0.0
                             for r in (restored.buttons or []):
                                 for b in r:
@@ -12952,12 +12984,12 @@ async def process_queue():
                                     if sc_b > best_s:
                                         best_s, best_b = sc_b, b
                             if best_b and best_s >= 65.0:
-                                opened = await _click_and_refresh(restored, best_b, wait_s=2.8)
+                                opened = await _click_and_refresh(restored, best_b, max_wait_s=10.0)
                                 if opened and getattr(opened, "buttons", None):
                                     return opened
                             return restored
 
-                        async def _walk_all_pages_on_current_view(start_msg, forced_res: str = ""):
+                        async def _walk_all_pages_on_current_view(start_msg, forced_res: str = "", trust_header: bool = False):
                             nonlocal verified_here
                             cur_msg = start_msg
                             cur_page = 1
@@ -12972,15 +13004,13 @@ async def process_queue():
                                     return False
 
                                 rows_now = getattr(cur_msg, "buttons", None) or []
-                                sig = hashlib.sha1(
-                                    ((cur_msg.text or "") + "|" + "|".join((getattr(b, "text", "") or "") for r in rows_now for b in r)).encode()
-                                ).hexdigest()
+                                sig = _msg_sig(cur_msg)
                                 if sig in seen_sigs:
                                     break
                                 seen_sigs.add(sig)
 
-                                hdr_match_now = _header_matches_target(cur_msg)
-                                if not hdr_match_now and re.search(r"\bpage\s+\d+\s+of\s+\d+\b", cur_msg.text or "", re.I):
+                                hdr_match_now = trust_header or _header_matches_target(cur_msg)
+                                if not hdr_match_now and re.search(r"\bpage\s+\d+\s+of\s+\d+\b", (getattr(cur_msg, "raw_text", None) or cur_msg.text or ""), re.I):
                                     try:
                                         prev_ms = await client.get_messages(bot_ent, max_id=cur_msg.id, limit=2)
                                         for pm in (prev_ms or []):
@@ -13018,8 +13048,6 @@ async def process_queue():
                                             qd = {"resolution": forced_res or "", "source": "", "codec": "", "audio_tier": extract_audio_tier(bt), "variant_key": forced_res or "STD", "rank": 200}
 
                                         res_b = qd.get("resolution") or forced_res
-                                        if res_b and res_b in skipped_res_on_bot:
-                                            continue
                                         if qd.get("source") in ("CAM", "HDTS") or not _is_allowed_resolution(res_b, cmd.get("quality_pref")) or not _is_allowed_codec(bt, cmd.get("quality_pref")):
                                             continue
 
@@ -13038,6 +13066,8 @@ async def process_queue():
                                                 continue
 
                                         b_key, _, _ = canonical_quality_bucket(qd.get("variant_key") or "", res_b)
+                                        if failed_bucket_counts.get(b_key, 0) >= 2:
+                                            continue
                                         if qd.get("codec") and "_" in b_key:
                                             is_needed = (b_key in needed_now) or (
                                                 mtype == "movie"
@@ -13057,82 +13087,98 @@ async def process_queue():
                                             "has_codec": bool(qd.get("codec")),
                                             "audio_tier": qd.get("audio_tier", 1),
                                             "rank": qd.get("rank", 0),
+                                            "size_b": _parse_size_bytes(bt),
                                         })
 
-                                # Keep best candidate per needed (res+codec); drop untagged fallback when that resolution already has a tagged option
-                                best_on_page = {}
+                                # Group by (res+codec); keep up to 2 candidates per bucket (best + 1 backup if #1 fails)
                                 tagged_res_present = {c["res"] for c in page_cands if c["has_codec"]}
+                                bucket_lists = {}
                                 for c in page_cands:
                                     if not c["has_codec"] and c["res"] in tagged_res_present:
                                         continue
                                     k = c["b_key"] if c["has_codec"] else f"{c['res']}_UNTAGGED"
-                                    score_k = (RESOLUTION_RANK.get(c["res"], 0), c["audio_tier"], c["rank"])
-                                    if k not in best_on_page or score_k > best_on_page[k][0]:
-                                        best_on_page[k] = (score_k, c)
+                                    bucket_lists.setdefault(k, []).append(c)
 
-                                for _, c in sorted(best_on_page.values(), key=lambda x: x[0], reverse=True):
+                                ordered_buckets = sorted(
+                                    bucket_lists.items(),
+                                    key=lambda kv: (
+                                        RESOLUTION_RANK.get(kv[1][0]["res"], 0),
+                                        max(x["audio_tier"] for x in kv[1]),
+                                        max(x["rank"] for x in kv[1]),
+                                    ),
+                                    reverse=True,
+                                )
+
+                                for b_grp, grp_cands in ordered_buckets:
                                     if SKIP_CURRENT_TITLE:
                                         break
-                                    if c["text"] in tried_btn_texts or c["res"] in skipped_res_on_bot:
-                                        continue
-                                    needed_chk = _compute_needed_buckets()
-                                    if not needed_chk:
-                                        return True
-                                    if c["has_codec"] and "_" in c["b_key"] and c["b_key"] not in needed_chk and c["audio_tier"] < 2:
-                                        continue
-                                    if not c["has_codec"] and c["res"] != "STD" and not any(nb.startswith(f"{c['res']}_") for nb in needed_chk):
-                                        continue
+                                    # Sort within bucket: prefer DUAL/MULTI, higher rank, and manageable size (<=2.5GB before >3GB)
+                                    grp_cands.sort(
+                                        key=lambda x: (
+                                            x["audio_tier"],
+                                            1 if (0 < x["size_b"] <= 2_500_000_000) else 0,
+                                            x["rank"],
+                                        ),
+                                        reverse=True,
+                                    )
+                                    for c in grp_cands[:2]:
+                                        if SKIP_CURRENT_TITLE or c["text"] in tried_btn_texts:
+                                            break
+                                        if failed_bucket_counts.get(c["b_key"], 0) >= 2:
+                                            break
+                                        needed_chk = _compute_needed_buckets()
+                                        if not needed_chk:
+                                            return True
+                                        if c["has_codec"] and "_" in c["b_key"] and c["b_key"] not in needed_chk and c["audio_tier"] < 2:
+                                            break
+                                        if not c["has_codec"] and c["res"] != "STD" and not any(nb.startswith(f"{c['res']}_") for nb in needed_chk):
+                                            break
 
-                                    tried_btn_texts.add(c["text"])
-                                    live_btn = None
-                                    try:
-                                        fresh_m = await client.get_messages(bot_ent, ids=cur_msg.id)
-                                        if fresh_m and getattr(fresh_m, "buttons", None):
-                                            cur_msg = fresh_m
-                                            for rr in fresh_m.buttons:
-                                                for bb in rr:
-                                                    if (getattr(bb, "text", "") or "").strip() == c["text"]:
-                                                        live_btn = bb
+                                        tried_btn_texts.add(c["text"])
+                                        live_btn = None
+                                        try:
+                                            fresh_m = await client.get_messages(bot_ent, ids=cur_msg.id)
+                                            if fresh_m and getattr(fresh_m, "buttons", None):
+                                                cur_msg = fresh_m
+                                                for rr in fresh_m.buttons:
+                                                    for bb in rr:
+                                                        if (getattr(bb, "text", "") or "").strip() == c["text"]:
+                                                            live_btn = bb
+                                                            break
+                                                    if live_btn:
                                                         break
-                                                if live_btn:
-                                                    break
-                                    except Exception:
-                                        pass
-                                    if live_btn is None and cur_page == 1:
-                                        restored = await _restore_quality_menu()
-                                        if restored and getattr(restored, "buttons", None):
-                                            cur_msg = restored
-                                            for rr in restored.buttons:
-                                                for bb in rr:
-                                                    if (getattr(bb, "text", "") or "").strip() == c["text"]:
-                                                        live_btn = bb
+                                        except Exception:
+                                            pass
+                                        if live_btn is None and cur_page == 1:
+                                            restored = await _restore_quality_menu()
+                                            if restored and getattr(restored, "buttons", None):
+                                                cur_msg = restored
+                                                for rr in restored.buttons:
+                                                    for bb in rr:
+                                                        if (getattr(bb, "text", "") or "").strip() == c["text"]:
+                                                            live_btn = bb
+                                                            break
+                                                    if live_btn:
                                                         break
-                                                if live_btn:
-                                                    break
-                                    if live_btn is None:
-                                        # Button no longer exists on this menu -> skip this resolution on this bot and move to 720p/480p
-                                        if c["res"] != "STD":
-                                            skipped_res_on_bot.add(c["res"])
-                                        continue
+                                        if live_btn is None:
+                                            failed_bucket_counts[c["b_key"]] = failed_bucket_counts.get(c["b_key"], 0) + 1
+                                            continue
 
-                                    ACTIVE_JOB["res_tag"] = "" if c["res"] == "STD" else c["res"]
-                                    before_db = _count_stored_files_for_title()
-                                    ts0 = time.time()
-                                    rc = await smart_click_button(live_btn, bot_u)
-                                    if rc and rc.get("external_url"):
-                                        if c["res"] != "STD":
-                                            skipped_res_on_bot.add(c["res"])
-                                        continue
-                                    got = await wait_for_media_burst(ts0, initial_wait=22.0, quiet_gap=7.0)
-                                    after_db = _count_stored_files_for_title()
-                                    gained = max(got, max(0, after_db - before_db))
-                                    if gained > 0:
-                                        verified_here += gained
-                                    else:
-                                        # Unsuitable/duplicate/no-file for this resolution -> immediately move to next resolution (e.g. 1080P -> 720P -> 480P)
-                                        if c["res"] != "STD":
-                                            skipped_res_on_bot.add(c["res"])
-                                    await asyncio.sleep(1.2)
+                                        ACTIVE_JOB["res_tag"] = "" if c["res"] == "STD" else c["res"]
+                                        before_db = _count_stored_files_for_title()
+                                        ts0 = time.time()
+                                        rc = await smart_click_button(live_btn, bot_u)
+                                        if rc and (rc.get("external_url") or rc.get("skipped_already_clicked") or rc.get("skipped_blocked")):
+                                            failed_bucket_counts[c["b_key"]] = failed_bucket_counts.get(c["b_key"], 0) + 1
+                                            continue
+                                        got = await wait_for_media_burst(ts0, initial_wait=24.0, quiet_gap=7.0)
+                                        after_db = _count_stored_files_for_title()
+                                        gained = max(got, max(0, after_db - before_db))
+                                        if gained > 0:
+                                            verified_here += gained
+                                            break  # Bucket filled -> immediately move to next bucket (e.g. 1080p x264 -> 1080p x265 -> 720p -> 480p)
+                                        failed_bucket_counts[c["b_key"]] = failed_bucket_counts.get(c["b_key"], 0) + 1
+                                        await asyncio.sleep(1.2)
 
                                 if not _compute_needed_buckets():
                                     return True
@@ -13142,7 +13188,7 @@ async def process_queue():
                                 nxt_btn, nxt_page = _find_next_btn(cur_msg, cur_page)
                                 if not nxt_btn:
                                     break
-                                next_msg = await _click_and_refresh(cur_msg, nxt_btn, wait_s=2.4)
+                                next_msg = await _click_and_refresh(cur_msg, nxt_btn, max_wait_s=7.0)
                                 if not next_msg:
                                     break
                                 cur_msg = next_msg
@@ -13166,18 +13212,20 @@ async def process_queue():
                                 tab_btn = live_tabs.get(r_tab)
                                 if not tab_btn:
                                     continue
-                                switched = await _click_and_refresh(resp_msg, tab_btn, wait_s=2.6)
+                                switched = await _click_and_refresh(resp_msg, tab_btn, max_wait_s=7.0)
                                 if switched:
                                     resp_msg = switched
                                     done_all = await _walk_all_pages_on_current_view(
-                                        resp_msg, forced_res="" if r_tab == "ALL" else r_tab
+                                        resp_msg, forced_res="" if r_tab == "ALL" else r_tab, trust_header=False
                                     )
                                     if done_all:
                                         return {"handled": True, "verified": verified_here, "done_all": True}
                             return {"handled": True, "verified": verified_here, "done_all": not bool(_compute_needed_buckets())}
 
                         # Step 3: Non-tab bots (FiLE Ai / Hislordship / Apple_moviebot) -> walk all pages cleanly
-                        done_all = await _walk_all_pages_on_current_view(resp_msg, forced_res="")
+                        done_all = await _walk_all_pages_on_current_view(
+                            resp_msg, forced_res="", trust_header=opened_verified_title
+                        )
                         return {"handled": True, "verified": verified_here, "done_all": done_all}
 
                     for att, bu in enumerate(ordered_bots):
