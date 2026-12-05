@@ -310,16 +310,31 @@ def detect_series_signal(text: str) -> bool:
     return bool("📺" in (text or "") or re.search(r"(?:·|\•|\||\-)\s*series\b|\b(?:s0*\d{1,2}\s*e0*\d{1,3}|s0*\d{1,2}\b|season\s*0*\d+|\d{1,2}\s*seasons?|complete\s*series|tv\s*series|web\s*series|eps?\b|episodes?)\b", t))
 
 def score_title_match(candidate_text: str, target_title: str, target_year: int = None, expected_media_type: str = None) -> float:
-    cand_years = [int(y) for y in re.findall(r"\b(19[5-9]\d|20[0-3]\d)\b", candidate_text or "")]
+    raw_cand = str(candidate_text or "")
+    cand_years = [int(y) for y in re.findall(r"\b(19[5-9]\d|20[0-3]\d)\b", raw_cand)]
     if target_year and cand_years and target_year not in cand_years: return 0.0
-    nt, nc = normalize_title_key(target_title), normalize_title_key(candidate_text)
+    nt, nc = normalize_title_key(target_title), normalize_title_key(raw_cand)
     if not nt or not nc or nt == "unknown" or nc == "unknown": return 0.0
+
+    # Handle ellipsized bot buttons like "The Man with... (2026)" / "The Man wi... (2026)"
+    trunc_m = re.search(r"^(.{5,}?)(?:\.\.\.|…)", strip_emojis_and_diacritics(raw_cand).strip())
+    trunc_prefix = normalize_title_key(trunc_m.group(1)) if trunc_m else ""
+    is_valid_trunc = bool(
+        trunc_prefix
+        and trunc_prefix != "unknown"
+        and len(trunc_prefix) >= min(6, max(4, len(nt) // 2))
+        and nt.startswith(trunc_prefix)
+        and (not target_year or not cand_years or target_year in cand_years)
+    )
+
     t_nums = re.findall(r"\b\d+\b", nt)
     c_nums = [n for n in re.findall(r"\b\d+\b", nc) if not (1950 <= int(n) <= 2039)]
-    if t_nums != c_nums: return 0.0
+    if not is_valid_trunc and t_nums != c_nums: return 0.0
     ct, cc, tt, tc = nt.replace(" ", ""), nc.replace(" ", ""), _translit_key(nt), _translit_key(nc)
     if ct == cc: score = 92.0
     elif tt == tc and len(tt) >= 4: score = 88.0
+    elif is_valid_trunc:
+        score = 84.0 if (target_year and target_year in cand_years) else 78.0
     else:
         br = max(difflib.SequenceMatcher(None, nt, nc).ratio(), difflib.SequenceMatcher(None, tt, tc).ratio())
         stop = {"the", "a", "an", "of", "and", "in", "to", "for", "part", "movie", "series"}
@@ -329,6 +344,7 @@ def score_title_match(candidate_text: str, target_title: str, target_year: int =
         if cov >= 1.0 and br >= 0.70: score = max(60.0, 86.0 - max(0, len(cws) - len(tws)) * 12.0)
         elif br >= 0.85 and abs(len(ct) - len(cc)) <= 3: score = br * 84.0
         else: return 0.0
+
     if target_year and target_year in cand_years: score += 8.0
     cis = detect_series_signal(candidate_text)
     has_movie_icon = "🎬" in (candidate_text or "")
@@ -6864,7 +6880,7 @@ ADV_CMD_HELP = (
 RELEASE_CHECK_RUNNING = False
 RELEASE_CHECK_STOP = False
 PENDING_WIPE_CONFIRM = None
-NEXT_PAGE_BTN_RE = re.compile(r"^(?:next|➡️|▶️|»|>|next\s*page|\d+\s*/\s*\d+\s*»)$", re.I)
+NEXT_PAGE_BTN_RE = re.compile(r"^(?:next(?:\s*page)?\s*[»>➡️⏩▶️]*|[»>➡️⏩▶️]+|\d+\s*/\s*\d+\s*[»⏩])$", re.I)
 
 def _rc_get_cfg() -> dict:
     conn = sqlite3.connect("storage_index.db", timeout=30.0)
@@ -6960,7 +6976,9 @@ async def _rc_search_bot_all_pages(bot_username: str, title: str, year: int, max
             break
         seen_page_sigs.add(page_sig)
 
+        hdr_ok = score_title_match((resp_msg.text or "")[:220], title, target_year=year, expected_media_type="movie") >= 65.0
         next_btn = None
+        num_page_btns = {}
         for row in raw_rows:
             for b in row:
                 bt = (getattr(b, "text", "") or "").strip()
@@ -6972,8 +6990,19 @@ async def _rc_search_bot_all_pages(bot_username: str, title: str, year: int, max
                 if NEXT_PAGE_BTN_RE.match(bt) or ("next" in low_bt and len(bt) <= 14):
                     next_btn = b
                     continue
-                if score_title_match(bt, title, target_year=year, expected_media_type="movie") < 65.0:
+                if re.fullmatch(r"\d{1,3}", bt):
+                    num_page_btns[int(bt)] = b
                     continue
+                if re.search(r"\b\d+\s*parts?\b", bt, re.I):
+                    continue
+                is_pure_qual = normalize_title_key(bt) == "unknown"
+                if is_pure_qual:
+                    if not hdr_ok:
+                        continue
+                elif score_title_match(bt, title, target_year=year, expected_media_type="movie") < 65.0:
+                    continue
+        if not next_btn and (page + 1) in num_page_btns:
+            next_btn = num_page_btns[page + 1]
                 qd = parse_quality_descriptor(bt)
                 if not qd:
                     continue
@@ -11356,18 +11385,394 @@ async def process_queue():
                     slug_cur = make_slug_key(clean_t)
                     target_movie_buckets = {"480P_X264", "720P_X264", "720P_X265", "1080P_X264", "1080P_X265"}
 
+                    def _compute_needed_buckets() -> set:
+                        q_pref_u = (cmd.get("quality_pref") or "").upper()
+                        if mtype == "movie":
+                            have_b = {v["variant_key"] for v in get_available_movie_variants(slug_cur)}
+                            if q_pref_u and q_pref_u != "BEST":
+                                want_r = extract_resolution_tag(q_pref_u, "")
+                                base = {b for b in target_movie_buckets if not want_r or b.startswith(f"{want_r}_")}
+                                return base - have_b
+                            return target_movie_buckets - have_b
+                        oe_local = (cat.get("seasons") or {}).get(sn, [])
+                        miss_q = _get_missing_target_qualities(slug_cur, sn, expected_eps=len(oe_local))
+                        out_b = {q.upper().replace(" ", "_") for q in miss_q if not q.upper().startswith("360P")}
+                        if q_pref_u and q_pref_u != "BEST":
+                            want_r = extract_resolution_tag(q_pref_u, "")
+                            out_b = {b for b in out_b if not want_r or b.startswith(f"{want_r}_")}
+                        return out_b
+
+                    async def _smart_needed_bot_sweep(bot_u: str, send_q: bool = True) -> dict:
+                        """Needed-only multi-page & resolution-tab navigator for FiLE Ai, Hislordship, and Ruaan Search."""
+                        needed = _compute_needed_buckets()
+                        if not needed and not cmd.get("show_qualities_only"):
+                            return {"handled": True, "verified": 0, "done_all": True}
+
+                        try:
+                            bot_ent = await client.get_entity(bot_u)
+                        except Exception:
+                            return {"handled": False, "verified": 0, "done_all": False}
+
+                        last_m = await client.get_messages(bot_ent, limit=1)
+                        min_id = last_m[0].id if last_m else 0
+                        search_str = f"{pop} {ty}".strip() if (mtype == "movie" and ty) else pop
+                        if send_q:
+                            await client.send_message(bot_ent, search_str)
+
+                        # Wait for reply with inline buttons
+                        resp_msg = None
+                        for _w in range(10):
+                            await asyncio.sleep(1.0)
+                            async for m in client.iter_messages(bot_ent, min_id=min_id, limit=6):
+                                if not m.out and getattr(m, "buttons", None):
+                                    resp_msg = m
+                                    break
+                            if resp_msg:
+                                break
+                        # Retry without year if bot returned no buttons for "<Title> <Year>"
+                        if not resp_msg and send_q and ty and mtype == "movie":
+                            last_m2 = await client.get_messages(bot_ent, limit=1)
+                            min_id = last_m2[0].id if last_m2 else min_id
+                            await client.send_message(bot_ent, pop)
+                            for _w in range(8):
+                                await asyncio.sleep(1.0)
+                                async for m in client.iter_messages(bot_ent, min_id=min_id, limit=6):
+                                    if not m.out and getattr(m, "buttons", None):
+                                        resp_msg = m
+                                        break
+                                if resp_msg:
+                                    break
+                        if not resp_msg:
+                            return {"handled": False, "verified": 0, "done_all": False}
+
+                        res_tab_re = re.compile(r"^(?:360p|480p|540p|720p|1080p|2160p|4k|all)$", re.I)
+                        next_re = re.compile(r"^(?:next(?:\s*page)?\s*[»>➡️⏩▶️]*|[»>➡️⏩▶️]+)$", re.I)
+                        nav_skip_re = re.compile(r"^(?:🔙?\s*back|❌?\s*close|prev(?:ious)?|⬅️|⏪|«|<|send\s*all\s*via\s*pm|home|menu|cancel|\.\.\.|…)$", re.I)
+                        multipart_re = re.compile(r"\b\d+\s*parts?\b", re.I)
+
+                        def _row_res_tabs(msg_obj) -> dict:
+                            tabs = {}
+                            for row in (getattr(msg_obj, "buttons", None) or []):
+                                row_hits = {}
+                                for b in row:
+                                    bt = re.sub(r"[^\w]", "", (getattr(b, "text", "") or "").strip()).upper()
+                                    if res_tab_re.fullmatch(bt):
+                                        row_hits[bt] = b
+                                if len(row_hits) >= 2:
+                                    tabs.update(row_hits)
+                                    break
+                            return tabs
+
+                        def _find_next_btn(msg_obj, cur_page: int):
+                            target_nxt = cur_page + 1
+                            num_btns = {}
+                            detected_cur = cur_page
+                            for row in (getattr(msg_obj, "buttons", None) or []):
+                                for b in row:
+                                    bt = (getattr(b, "text", "") or "").strip()
+                                    if not bt:
+                                        continue
+                                    if next_re.match(bt) or ("next" in bt.lower() and len(bt) <= 14):
+                                        return b, target_nxt
+                                    m_act = re.fullmatch(r"[·•\[\(«]\s*(\d{1,3})\s*[·•\]\)»]", bt)
+                                    if m_act:
+                                        detected_cur = int(m_act.group(1))
+                                        continue
+                                    m_num = re.fullmatch(r"(\d{1,3})", bt)
+                                    if m_num:
+                                        num_btns[int(m_num.group(1))] = b
+                            want = detected_cur + 1
+                            if want in num_btns:
+                                return num_btns[want], want
+                            higher = sorted(k for k in num_btns if k > detected_cur)
+                            if higher:
+                                return num_btns[higher[0]], higher[0]
+                            return None, cur_page
+
+                        async def _click_and_refresh(msg_obj, btn_obj, wait_s: float = 2.4):
+                            try:
+                                await asyncio.wait_for(btn_obj.click(), timeout=8.0)
+                            except FloodWaitError as fw:
+                                await asyncio.sleep(min(fw.seconds + 2, 30))
+                            except Exception:
+                                return None
+                            await asyncio.sleep(wait_s)
+                            try:
+                                upd = await client.get_messages(bot_ent, ids=msg_obj.id)
+                                if upd and getattr(upd, "buttons", None):
+                                    return upd
+                            except Exception:
+                                pass
+                            async for nm in client.iter_messages(bot_ent, min_id=msg_obj.id, limit=3):
+                                if not nm.out and getattr(nm, "buttons", None):
+                                    return nm
+                            return msg_obj
+
+                        def _header_matches_target(msg_obj) -> bool:
+                            htxt = (getattr(msg_obj, "text", "") or "").strip()
+                            if not htxt:
+                                return False
+                            for ln in htxt.splitlines()[:4]:
+                                clean_ln = re.sub(r"^(?:result\s*for|search(?:ing)?|🎬|🔍|📺|📝)\s*:?\s*", "", ln, flags=re.I).strip()
+                                if clean_ln and score_title_match(clean_ln, pop, target_year=ty, expected_media_type=mtype) >= 65.0:
+                                    return True
+                            return score_title_match(htxt[:220], pop, target_year=ty, expected_media_type=mtype) >= 65.0
+
+                        # Step 1: If bot returned a title-picker screen (e.g. FiLE Ai search list), open exact title first
+                        init_tabs = _row_res_tabs(resp_msg)
+                        if not init_tabs:
+                            has_any_qual_btn = any(
+                                parse_quality_descriptor(getattr(b, "text", "") or "") is not None
+                                for r in (resp_msg.buttons or []) for b in r
+                            )
+                            if not has_any_qual_btn:
+                                best_title_btn, best_sc = None, 0.0
+                                for r in (resp_msg.buttons or []):
+                                    for b in r:
+                                        bt = (getattr(b, "text", "") or "").strip()
+                                        if not bt or any(ad in bt.lower() for ad in AD_PROMO_WORDS) or nav_skip_re.match(bt):
+                                            continue
+                                        sc_b = score_title_match(bt, pop, target_year=ty, expected_media_type=mtype)
+                                        if sc_b > best_sc:
+                                            best_sc, best_title_btn = sc_b, b
+                                if best_title_btn and best_sc >= 65.0:
+                                    opened = await _click_and_refresh(resp_msg, best_title_btn, wait_s=2.8)
+                                    if opened:
+                                        resp_msg = opened
+                                        init_tabs = _row_res_tabs(resp_msg)
+
+                        # Verify if this bot layout is one of our 3 grid types (Tabs / Header-Quality / Direct File List)
+                        hdr_ok = _header_matches_target(resp_msg)
+                        has_qual_rows = any(
+                            parse_quality_descriptor(getattr(b, "text", "") or "") is not None
+                            for r in (resp_msg.buttons or []) for b in r
+                            if not res_tab_re.fullmatch(re.sub(r"[^\w]", "", (getattr(b, "text", "") or "").strip()))
+                        )
+                        if not init_tabs and not has_qual_rows:
+                            return {"handled": False, "verified": 0, "done_all": False}
+
+                        verified_here = 0
+
+                        async def _walk_all_pages_on_current_view(start_msg, forced_res: str = ""):
+                            nonlocal verified_here
+                            cur_msg = start_msg
+                            cur_page = 1
+                            seen_sigs = set()
+                            max_pages = 25
+
+                            while cur_msg and cur_page <= max_pages and not SKIP_CURRENT_TITLE:
+                                needed_now = _compute_needed_buckets()
+                                if not needed_now:
+                                    return True  # All needed qualities satisfied!
+                                if forced_res and not any(nb.startswith(f"{forced_res}_") for nb in needed_now):
+                                    return False  # This resolution tab is now satisfied
+
+                                rows_now = getattr(cur_msg, "buttons", None) or []
+                                sig = hashlib.sha1(
+                                    ((cur_msg.text or "") + "|" + "|".join((getattr(b, "text", "") or "") for r in rows_now for b in r)).encode()
+                                ).hexdigest()
+                                if sig in seen_sigs:
+                                    break
+                                seen_sigs.add(sig)
+
+                                hdr_match_now = _header_matches_target(cur_msg)
+                                # If FiLE Ai header is in the message immediately above Page 1 of 2
+                                if not hdr_match_now and re.search(r"\bpage\s+\d+\s+of\s+\d+\b", cur_msg.text or "", re.I):
+                                    try:
+                                        prev_ms = await client.get_messages(bot_ent, max_id=cur_msg.id, limit=2)
+                                        for pm in (prev_ms or []):
+                                            if not pm.out and _header_matches_target(pm):
+                                                hdr_match_now = True
+                                                break
+                                    except Exception:
+                                        pass
+
+                                page_cands = []
+                                for r_i, row in enumerate(rows_now):
+                                    for c_i, b in enumerate(row):
+                                        bt = (getattr(b, "text", "") or "").strip()
+                                        if not bt:
+                                            continue
+                                        low_bt = bt.lower()
+                                        if any(ad in low_bt for ad in AD_PROMO_WORDS):
+                                            continue
+                                        if nav_skip_re.match(bt) or next_re.match(bt):
+                                            continue
+                                        if re.fullmatch(r"[·•\[\(«]?\s*\d{1,3}\s*[·•\]\)»]?", bt):
+                                            continue
+                                        if res_tab_re.fullmatch(re.sub(r"[^\w]", "", bt)):
+                                            continue
+                                        if multipart_re.search(bt):
+                                            continue
+
+                                        qd = parse_quality_descriptor(bt)
+                                        if not qd:
+                                            continue
+                                        res_b = qd.get("resolution") or forced_res
+                                        if qd.get("source") in ("CAM", "HDTS") or not _is_allowed_resolution(res_b, cmd.get("quality_pref")) or not _is_allowed_codec(bt, cmd.get("quality_pref")):
+                                            continue
+
+                                        # Title matching: pure quality buttons inherit verified header (FiLE Ai),
+                                        # titled/truncated buttons use strict score_title_match (Hislordship & Ruaan)
+                                        nt_btn = normalize_title_key(bt)
+                                        is_pure_qual_btn = (nt_btn == "unknown")
+                                        if is_pure_qual_btn:
+                                            if not hdr_match_now:
+                                                continue
+                                            # Ensure we aren't on a noisy Ruaan Search page
+                                            if init_tabs:
+                                                continue
+                                        else:
+                                            if score_title_match(bt, pop, target_year=ty, expected_media_type=mtype) < 65.0:
+                                                continue
+
+                                        if mtype == "series":
+                                            ep_b = extract_season_ep_tag(bt, f"S{sn:02d}")
+                                            if ep_b == "MOVIE" or not ep_b.startswith(f"S{sn:02d}"):
+                                                continue
+                                            if missing_eps and episode_num_from_tag(ep_b) not in set(missing_eps):
+                                                continue
+
+                                        b_key, _, _ = canonical_quality_bucket(qd.get("variant_key") or "", res_b)
+                                        # Check if this exact bucket OR (when codec truncated) any bucket for this resolution is needed
+                                        if qd.get("codec"):
+                                            is_needed = (b_key in needed_now) or (
+                                                mtype == "movie"
+                                                and qd.get("audio_tier", 1) >= 2
+                                                and not is_already_in_any_channel(clean_t, "MOVIE", b_key, min_audio_tier=qd["audio_tier"])
+                                            )
+                                        else:
+                                            is_needed = any(nb.startswith(f"{res_b}_") for nb in needed_now)
+                                        if not is_needed:
+                                            continue
+
+                                        page_cands.append({
+                                            "row": r_i, "col": c_i, "text": bt, "btn": b,
+                                            "b_key": b_key, "res": res_b,
+                                            "audio_tier": qd.get("audio_tier", 1),
+                                            "rank": qd.get("rank", 0),
+                                        })
+
+                                # Deduplicate per bucket on this page, preferring DUAL/MULTI + highest rank
+                                best_on_page = {}
+                                for c in page_cands:
+                                    k = c["b_key"] if "_" in c["b_key"] else c["res"]
+                                    score_k = (c["audio_tier"], c["rank"])
+                                    if k not in best_on_page or score_k > best_on_page[k][0]:
+                                        best_on_page[k] = (score_k, c)
+
+                                for _, c in sorted(best_on_page.values(), key=lambda x: x[0], reverse=True):
+                                    if SKIP_CURRENT_TITLE:
+                                        break
+                                    needed_chk = _compute_needed_buckets()
+                                    if not needed_chk:
+                                        return True
+                                    if "_" in c["b_key"] and c["b_key"] not in needed_chk and c["audio_tier"] < 2:
+                                        continue
+                                    # Re-fetch button reference in case message updated
+                                    live_btn = c["btn"]
+                                    try:
+                                        fresh_m = await client.get_messages(bot_ent, ids=cur_msg.id)
+                                        if fresh_m and getattr(fresh_m, "buttons", None):
+                                            cur_msg = fresh_m
+                                            for rr in fresh_m.buttons:
+                                                for bb in rr:
+                                                    if (getattr(bb, "text", "") or "").strip() == c["text"]:
+                                                        live_btn = bb
+                                                        break
+                                    except Exception:
+                                        pass
+
+                                    ACTIVE_JOB["res_tag"] = c["res"]
+                                    ts0 = time.time()
+                                    rc = await smart_click_button(live_btn, bot_u)
+                                    if rc and rc.get("external_url"):
+                                        continue
+                                    got = await wait_for_media_burst(ts0, initial_wait=20.0, quiet_gap=7.0)
+                                    if got > 0:
+                                        verified_here += got
+                                    await asyncio.sleep(1.2)
+
+                                if not _compute_needed_buckets():
+                                    return True
+                                if forced_res and not any(nb.startswith(f"{forced_res}_") for nb in _compute_needed_buckets()):
+                                    return False
+
+                                nxt_btn, nxt_page = _find_next_btn(cur_msg, cur_page)
+                                if not nxt_btn:
+                                    break
+                                next_msg = await _click_and_refresh(cur_msg, nxt_btn, wait_s=2.4)
+                                if not next_msg:
+                                    break
+                                cur_msg = next_msg
+                                cur_page = nxt_page
+
+                            return not bool(_compute_needed_buckets())
+
+                        # Step 2: Resolution-tab bots (Ruaan Search) -> ONLY click tabs for STILL-NEEDED resolutions!
+                        if init_tabs:
+                            needed_res_order = []
+                            for r_want in ("480P", "720P", "1080P", "540P"):
+                                if any(nb.startswith(f"{r_want}_") for nb in _compute_needed_buckets()) and r_want in init_tabs:
+                                    needed_res_order.append(r_want)
+                            if not needed_res_order and "ALL" in init_tabs:
+                                needed_res_order = ["ALL"]
+
+                            for r_tab in needed_res_order:
+                                if SKIP_CURRENT_TITLE or not _compute_needed_buckets():
+                                    break
+                                live_tabs = _row_res_tabs(resp_msg)
+                                tab_btn = live_tabs.get(r_tab)
+                                if not tab_btn:
+                                    continue
+                                switched = await _click_and_refresh(resp_msg, tab_btn, wait_s=2.6)
+                                if switched:
+                                    resp_msg = switched
+                                    done_all = await _walk_all_pages_on_current_view(
+                                        resp_msg, forced_res="" if r_tab == "ALL" else r_tab
+                                    )
+                                    if done_all:
+                                        return {"handled": True, "verified": verified_here, "done_all": True}
+                            return {"handled": True, "verified": verified_here, "done_all": not bool(_compute_needed_buckets())}
+
+                        # Step 3: Non-tab bots (FiLE Ai / Hislordship Movies) -> walk all pages cleanly
+                        done_all = await _walk_all_pages_on_current_view(resp_msg, forced_res="")
+                        return {"handled": True, "verified": verified_here, "done_all": done_all}
+
                     for att, bu in enumerate(ordered_bots):
                         if SKIP_CURRENT_TITLE: break
                         if not bu: break
+                        if not cmd.get("show_qualities_only") and not _compute_needed_buckets():
+                            break
+
                         excl.add(bu.lower()); sources_used.append(f"@{bu}")
                         PINNED_ENTITIES["last_bot"], PINNED_ENTITIES["tried_bots"] = bu, list(excl)
                         if cmd.get("manual"):
+                            rem_res = sorted({b.split("_")[0].lower() for b in _compute_needed_buckets()})
+                            need_lbl = f" [Need: {', '.join(rem_res)}]" if rem_res else ""
                             await client.send_message(
                                 "me",
-                                f"🔎 <b>Searching @{bu} ({att + 1}/{len(ordered_bots)}):</b> <code>{pop}{f' S{sn:02d}' if mtype=='series' else ''}{f' ({ty})' if ty else ''}</code>...",
+                                f"🔎 <b>Searching @{bu} ({att + 1}/{len(ordered_bots)}):</b> <code>{pop}{f' S{sn:02d}' if mtype=='series' else ''}{f' ({ty})' if ty else ''}</code>{need_lbl}...",
                                 parse_mode="HTML",
                             )
 
+                        # Primary advanced sweep (handles FiLE Ai, Hislordship truncated titles, Ruaan needed-only tabs & all pages)
+                        if not cmd.get("show_qualities_only"):
+                            sw_res = await _smart_needed_bot_sweep(bu, send_q=(send_init if (si == 0 and att == 0) else True))
+                            if sw_res.get("handled"):
+                                if sw_res.get("verified", 0) > 0:
+                                    total_v += sw_res["verified"]
+                                    record_bot_outcome(bu, mtype, success=True)
+                                else:
+                                    record_bot_outcome(bu, mtype, success=False)
+                                if sw_res.get("done_all") or not _compute_needed_buckets():
+                                    if mtype == "series":
+                                        done_seasons.add(sn)
+                                    break
+                                await asyncio.sleep(1.5)
+                                continue
+
+                        # Fallback to existing autonomous session for specialized Store/Series menus
                         season_finished_here = False
                         for _resume in range(4):
                             if SKIP_CURRENT_TITLE: break
@@ -11389,25 +11794,13 @@ async def process_queue():
                                         tctx["episodes"] = sorted(list(oe - he))
                                         await asyncio.sleep(3.0)
                                         continue
-                                    if tctx["pick_best_only"]:
-                                        if (oe and oe.issubset(he)) or not oe:
-                                            done_seasons.update(out.get("completed_seasons") or [sn])
-                                            season_finished_here = True
-                                        break
-                                    missing_q = _get_missing_target_qualities(slug_cur, sn, expected_eps=len(oe))
-                                    if oe and oe.issubset(he) and not missing_q:
+                                    if tctx["pick_best_only"] or not _compute_needed_buckets():
                                         done_seasons.update(out.get("completed_seasons") or [sn])
                                         season_finished_here = True
-                                    # Otherwise continue to next healthy resource bot for missing episodes/qualities
                                     break
                                 else:
-                                    if tctx["pick_best_only"]:
+                                    if tctx["pick_best_only"] or not _compute_needed_buckets():
                                         season_finished_here = True
-                                        break
-                                    have_buckets = {v["variant_key"] for v in get_available_movie_variants(slug_cur)}
-                                    if target_movie_buckets.issubset(have_buckets):
-                                        season_finished_here = True
-                                    # Otherwise continue to next healthy resource bot for remaining qualities (480p, 720p x265, etc.)
                                     break
                             else:
                                 if _resume == 0:
