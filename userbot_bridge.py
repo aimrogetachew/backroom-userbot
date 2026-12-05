@@ -12881,11 +12881,103 @@ async def process_queue():
                                         return m
                             return None
 
-                        # Step 1: Query bot using ASCII + Alt-Title ladder and wait cleanly for quality menu to load
+                        def _classify_bot_screen(msg_obj) -> str:
+                            """Explicitly distinguishes Category -> Title Picker -> Resolution Page -> File List."""
+                            txt_low = (getattr(msg_obj, "raw_text", None) or getattr(msg_obj, "text", "") or "").lower()
+                            btns_flat = [
+                                (getattr(b, "text", "") or "").strip()
+                                for r in (getattr(msg_obj, "buttons", None) or []) for b in r
+                                if (getattr(b, "text", "") or "").strip()
+                            ]
+                            if not btns_flat:
+                                return "EMPTY"
+                            if _row_res_tabs(msg_obj):
+                                return "RES_TABS"
+                            # 1. Explicit Resolution / Quality selection page (e.g. FiLE Ai 'Select a quality for this title')
+                            pure_q_cnt = sum(1 for bt in btns_flat if _is_pure_quality_button(bt))
+                            if any(k in txt_low for k in ("select a quality", "choose quality", "choose options", "available qualities")) or pure_q_cnt >= 2:
+                                return "RESOLUTION_PAGE"
+                            # 2. Explicit Title Picker screen (e.g. FiLE Ai 'Please choose the correct title from the list below')
+                            if any(k in txt_low for k in ("choose the correct title", "select a title", "choose a title", "which title")):
+                                return "TITLE_PICKER"
+                            # 3. Category Picker screen (Movies / TV Shows / Series / Anime)
+                            if any(k in txt_low for k in ("choose a category", "select a category", "select category")):
+                                return "CATEGORY_PICKER"
+                            # 4. Check if buttons actually contain real resolution or file size (NEVER treat 'Hindi' in a title as quality!)
+                            real_file_cnt = sum(
+                                1 for bt in btns_flat
+                                if not nav_skip_re.match(bt)
+                                and (
+                                    re.search(r"\b(?:360p|480p|540p|720p|1080p|1440p|2160p|4k)\b", bt, re.I)
+                                    or re.search(r"\b\d+(?:\.\d+)?\s*(?:GB|MB)\b", bt, re.I)
+                                )
+                            )
+                            if real_file_cnt >= 1:
+                                return "FILE_LIST"
+                            return "TITLE_PICKER"
+
+                        async def _advance_to_resolution_or_files(msg_obj):
+                            """Walks Category Picker -> Title Picker -> Resolution Page cleanly (up to 3 hops)."""
+                            cur = msg_obj
+                            verified_opened = False
+                            for _hop in range(3):
+                                if not cur or not _is_usable_menu_msg(cur):
+                                    break
+                                stype = _classify_bot_screen(cur)
+                                if stype in ("RESOLUTION_PAGE", "FILE_LIST", "RES_TABS"):
+                                    return cur, stype, verified_opened
+
+                                if stype == "CATEGORY_PICKER":
+                                    cat_btn = None
+                                    want_kws = ("anime",) if is_anime_item else (("series", "tv", "show") if mtype == "series" else ("movie", "film"))
+                                    for r in (cur.buttons or []):
+                                        for b in r:
+                                            bt_l = (getattr(b, "text", "") or "").lower()
+                                            if any(k in bt_l for k in want_kws):
+                                                cat_btn = b
+                                                break
+                                        if cat_btn:
+                                            break
+                                    if not cat_btn:
+                                        break
+                                    nxt = await _click_and_refresh(cur, cat_btn, max_wait_s=9.0)
+                                    if not nxt or _msg_sig(nxt) == _msg_sig(cur):
+                                        break
+                                    cur = nxt
+                                    continue
+
+                                if stype == "TITLE_PICKER":
+                                    best_btn, best_sc = None, 0.0
+                                    want_lang = (cmd.get("language_pref") or "").lower()
+                                    for r in (cur.buttons or []):
+                                        for b in r:
+                                            bt = (getattr(b, "text", "") or "").strip()
+                                            low_bt = bt.lower()
+                                            if not bt or any(ad in low_bt for ad in AD_PROMO_WORDS) or nav_skip_re.match(bt) or "change category" in low_bt:
+                                                continue
+                                            sc_b = score_title_match_any(bt, alt_variants, target_year=ty, expected_media_type=mtype)
+                                            # Prefer main release over dubbed/regional version unless user explicitly asked for that language
+                                            if re.search(r"\b(?:hindi|tamil|telugu|malayalam|kannada)\s+version\b", low_bt) and not (want_lang and want_lang in low_bt):
+                                                sc_b -= 15.0
+                                            if sc_b > best_sc:
+                                                best_sc, best_btn = sc_b, b
+                                    if not best_btn or best_sc < 62.0:
+                                        break
+                                    nxt = await _click_and_refresh(cur, best_btn, max_wait_s=10.0)
+                                    if not nxt or _msg_sig(nxt) == _msg_sig(cur):
+                                        break
+                                    cur = nxt
+                                    verified_opened = True
+                                    continue
+                                break
+                            return cur, _classify_bot_screen(cur), verified_opened
+
+                        # Step 1: Query bot using ASCII + Alt-Title ladder and advance through Category/Title Picker to Resolution Page
                         resp_msg = None
                         winning_query = bot_queries[0] if bot_queries else _to_ascii_bot_query(pop)
                         init_tabs = {}
                         opened_verified_title = False
+                        screen_kind = "EMPTY"
                         try_list = bot_queries[:4] if send_q else [""]
 
                         for q_try in try_list:
@@ -12906,88 +12998,32 @@ async def process_queue():
                             if not cand_msg:
                                 continue
 
+                            cand_msg, stype, opened_here = await _advance_to_resolution_or_files(cand_msg)
                             c_tabs = _row_res_tabs(cand_msg)
-                            opened_here = False
-                            if not c_tabs:
-                                has_q_btn = any(
-                                    _is_pure_quality_button(getattr(b, "text", "") or "")
-                                    or parse_quality_descriptor(getattr(b, "text", "") or "") is not None
-                                    for r in (cand_msg.buttons or []) for b in r
-                                )
-                                if not has_q_btn:
-                                    best_btn, best_sc = None, 0.0
-                                    for r in (cand_msg.buttons or []):
-                                        for b in r:
-                                            bt = (getattr(b, "text", "") or "").strip()
-                                            if not bt or any(ad in bt.lower() for ad in AD_PROMO_WORDS) or nav_skip_re.match(bt):
-                                                continue
-                                            sc_b = score_title_match_any(bt, alt_variants, target_year=ty, expected_media_type=mtype)
-                                            if sc_b > best_sc:
-                                                best_sc, best_btn = sc_b, b
-                                    if best_btn and best_sc >= 65.0:
-                                        opened = await _click_and_refresh(cand_msg, best_btn, max_wait_s=10.0)
-                                        if opened:
-                                            cand_msg = opened
-                                            c_tabs = _row_res_tabs(cand_msg)
-                                            opened_here = True
-
-                            has_usable = bool(c_tabs) or opened_here or _header_matches_target(cand_msg) or any(
-                                score_title_match_any(getattr(b, "text", "") or "", alt_variants, target_year=ty, expected_media_type=mtype) >= 65.0
-                                for r in (cand_msg.buttons or []) for b in r
-                            )
-                            if has_usable:
+                            if stype in ("RESOLUTION_PAGE", "FILE_LIST", "RES_TABS"):
                                 resp_msg = cand_msg
                                 init_tabs = c_tabs
+                                screen_kind = stype
                                 winning_query = q_try or winning_query
-                                opened_verified_title = opened_here
+                                opened_verified_title = opened_here or (stype == "RESOLUTION_PAGE" and _header_matches_target(cand_msg))
                                 break
                             await asyncio.sleep(1.0)
 
-                        if not resp_msg:
-                            return {"handled": False, "verified": 0, "done_all": False}
-
-                        has_qual_rows = any(
-                            _is_pure_quality_button(getattr(b, "text", "") or "")
-                            or parse_quality_descriptor(getattr(b, "text", "") or "") is not None
-                            for r in (resp_msg.buttons or []) for b in r
-                            if not res_tab_re.fullmatch(re.sub(r"[^\w]", "", (getattr(b, "text", "") or "").strip()))
-                        )
-                        if not init_tabs and not has_qual_rows:
+                        if not resp_msg or screen_kind not in ("RESOLUTION_PAGE", "FILE_LIST", "RES_TABS"):
                             return {"handled": False, "verified": 0, "done_all": False}
 
                         verified_here = 0
                         tried_btn_texts = set()
-                        failed_bucket_counts = {}  # bucket_key -> fail count (max 2 per res+codec, never blocks other codecs/resolutions)
+                        failed_bucket_counts = {}
 
                         async def _restore_quality_menu():
                             if not winning_query:
                                 return None
                             restored = await _query_bot_once(winning_query)
-                            if not restored or not getattr(restored, "buttons", None):
+                            if not restored:
                                 return None
-                            if _row_res_tabs(restored):
-                                return restored
-                            has_q = any(
-                                _is_pure_quality_button(getattr(b, "text", "") or "")
-                                or parse_quality_descriptor(getattr(b, "text", "") or "") is not None
-                                for r in (restored.buttons or []) for b in r
-                            )
-                            if has_q:
-                                return restored
-                            best_b, best_s = None, 0.0
-                            for r in (restored.buttons or []):
-                                for b in r:
-                                    bt = (getattr(b, "text", "") or "").strip()
-                                    if not bt or any(ad in bt.lower() for ad in AD_PROMO_WORDS) or nav_skip_re.match(bt):
-                                        continue
-                                    sc_b = score_title_match_any(bt, alt_variants, target_year=ty, expected_media_type=mtype)
-                                    if sc_b > best_s:
-                                        best_s, best_b = sc_b, b
-                            if best_b and best_s >= 65.0:
-                                opened = await _click_and_refresh(restored, best_b, max_wait_s=10.0)
-                                if opened and getattr(opened, "buttons", None):
-                                    return opened
-                            return restored
+                            restored, st_r, _ = await _advance_to_resolution_or_files(restored)
+                            return restored if st_r in ("RESOLUTION_PAGE", "FILE_LIST", "RES_TABS") else None
 
                         async def _walk_all_pages_on_current_view(start_msg, forced_res: str = "", trust_header: bool = False):
                             nonlocal verified_here
@@ -13009,7 +13045,9 @@ async def process_queue():
                                     break
                                 seen_sigs.add(sig)
 
-                                hdr_match_now = trust_header or _header_matches_target(cur_msg)
+                                cur_stype = _classify_bot_screen(cur_msg)
+                                is_res_page = (cur_stype == "RESOLUTION_PAGE")
+                                hdr_match_now = trust_header or is_res_page or _header_matches_target(cur_msg)
                                 if not hdr_match_now and re.search(r"\bpage\s+\d+\s+of\s+\d+\b", (getattr(cur_msg, "raw_text", None) or cur_msg.text or ""), re.I):
                                     try:
                                         prev_ms = await client.get_messages(bot_ent, max_id=cur_msg.id, limit=2)
@@ -13029,7 +13067,7 @@ async def process_queue():
                                         if AUTO_DELETE_BTN_RE.search(bt) or _was_button_clicked_recently(bot_u, slug_cur, bt, getattr(b, "data", None), _chcrawl_btn_url(b)):
                                             continue
                                         low_bt = bt.lower()
-                                        if any(ad in low_bt for ad in AD_PROMO_WORDS):
+                                        if any(ad in low_bt for ad in AD_PROMO_WORDS) or "change category" in low_bt:
                                             continue
                                         if nav_skip_re.match(bt) or next_re.match(bt):
                                             continue
@@ -13041,7 +13079,7 @@ async def process_queue():
                                             continue
 
                                         qd = parse_quality_descriptor(bt)
-                                        is_pure_qual_btn = _is_pure_quality_button(bt)
+                                        is_pure_qual_btn = is_res_page or _is_pure_quality_button(bt)
                                         if not qd:
                                             if is_pure_qual_btn or not re.search(r"\b\d+(?:\.\d+)?\s*(?:GB|MB)\b", bt, re.I):
                                                 continue
@@ -13090,7 +13128,6 @@ async def process_queue():
                                             "size_b": _parse_size_bytes(bt),
                                         })
 
-                                # Group by (res+codec); keep up to 2 candidates per bucket (best + 1 backup if #1 fails)
                                 tagged_res_present = {c["res"] for c in page_cands if c["has_codec"]}
                                 bucket_lists = {}
                                 for c in page_cands:
@@ -13109,10 +13146,9 @@ async def process_queue():
                                     reverse=True,
                                 )
 
-                                for b_grp, grp_cands in ordered_buckets:
+                                for _b_grp, grp_cands in ordered_buckets:
                                     if SKIP_CURRENT_TITLE:
                                         break
-                                    # Sort within bucket: prefer DUAL/MULTI, higher rank, and manageable size (<=2.5GB before >3GB)
                                     grp_cands.sort(
                                         key=lambda x: (
                                             x["audio_tier"],
@@ -13175,8 +13211,13 @@ async def process_queue():
                                         after_db = _count_stored_files_for_title()
                                         gained = max(got, max(0, after_db - before_db))
                                         if gained > 0:
+                                            _record_button_clicked(
+                                                bot_u, slug_cur, c["text"],
+                                                getattr(live_btn, "data", None), _chcrawl_btn_url(live_btn),
+                                                outcome="delivered",
+                                            )
                                             verified_here += gained
-                                            break  # Bucket filled -> immediately move to next bucket (e.g. 1080p x264 -> 1080p x265 -> 720p -> 480p)
+                                            break
                                         failed_bucket_counts[c["b_key"]] = failed_bucket_counts.get(c["b_key"], 0) + 1
                                         await asyncio.sleep(1.2)
 
@@ -13222,9 +13263,9 @@ async def process_queue():
                                         return {"handled": True, "verified": verified_here, "done_all": True}
                             return {"handled": True, "verified": verified_here, "done_all": not bool(_compute_needed_buckets())}
 
-                        # Step 3: Non-tab bots (FiLE Ai / Hislordship / Apple_moviebot) -> walk all pages cleanly
+                        # Step 3: Non-tab bots (FiLE Ai Resolution Page / Hislordship / Apple_moviebot) -> read Page 1 first, then Next only if needed
                         done_all = await _walk_all_pages_on_current_view(
-                            resp_msg, forced_res="", trust_header=opened_verified_title
+                            resp_msg, forced_res="", trust_header=(opened_verified_title or screen_kind == "RESOLUTION_PAGE")
                         )
                         return {"handled": True, "verified": verified_here, "done_all": done_all}
 
