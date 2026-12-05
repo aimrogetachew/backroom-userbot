@@ -1460,12 +1460,22 @@ async def _fetch_tmdb_official_story_arcs(tmdb_id: int, season_num: int) -> list
                 return arcs
     return []
 
-async def get_or_build_season_arcs(slug_key: str, season_code: str, title: str, available_eps: list, force_rebuild: bool = False, meta_override: dict = None) -> list:
+ARC_RESOLVE_TRIED = set()  # (slug, season_code) already attempted this boot
+
+async def get_or_build_season_arcs(
+    slug_key: str,
+    season_code: str,
+    title: str,
+    available_eps: list,
+    force_rebuild: bool = False,
+    meta_override: dict = None,
+    is_anime_hint: bool = False,
+) -> list:
     """
     3-Tier Legit Story Arc Builder (Anime & Longer TV Series):
     1. Official TMDB Episode Groups (/tv/{id}/episode_groups)
-    2. Jikan v4 filler detection + Gemini verified chronological arc mapping (scoped to exact season)
-    3. Safe fallback chunks (marked generic so fake arc names are never printed in captions)
+    2. Jikan v4 filler hints + Gemini verified chronological arc mapping (exact season)
+    3. Safe fallback chunks (never blocks future real-arc rebuilds)
     """
     sc = (season_code or "S01").upper()
     s_num = int(sc[1:]) if len(sc) >= 2 and sc[1:].isdigit() else 1
@@ -1482,7 +1492,8 @@ async def get_or_build_season_arcs(slug_key: str, season_code: str, title: str, 
     ).fetchall()
     conn.close()
 
-    if cached and cached[-1][3] >= max_ep:
+    has_real_cached = any(not GENERIC_ARC_SKIP_RE.fullmatch(str(r[1] or "").strip()) for r in cached)
+    if cached and has_real_cached and cached[-1][3] >= max_ep:
         arcs = [
             {"arc_idx": r[0], "label": r[1], "start_ep": r[2], "end_ep": r[3], "is_filler": bool(r[4])}
             for r in cached
@@ -1490,30 +1501,30 @@ async def get_or_build_season_arcs(slug_key: str, season_code: str, title: str, 
     else:
         meta = meta_override or await fetch_meta(title, force_type="series")
         pub_t = meta.get("public_title") or title
-        is_anime = detect_category(pub_t, "", meta) == "anime"
+        is_anime = bool(is_anime_hint or detect_category(pub_t, "", meta) == "anime")
         raw_arcs = []
 
-        # Tier 1: Official TMDB Story Arc Episode Groups (works for both anime and long TV series)
+        # Tier 1: Official TMDB Story Arc Episode Groups
         if meta.get("tmdb_id"):
             raw_arcs = await _fetch_tmdb_official_story_arcs(meta["tmdb_id"], s_num)
 
-        # Tier 2: Verified Anime / Long-Series Arcs via Jikan v4 + Gemini
+        # Tier 2: Verified Anime / Long-Series Story Arcs via Gemini (+ Jikan fillers capped at 3 pages for speed)
         if not raw_arcs and GEMINI_KEYS and (is_anime or max_ep >= 16):
             filler_hint = []
             if is_anime:
-                filler_eps = await _fetch_jikan_filler_eps(pub_t)
-                filler_hint = sorted(ep for ep in filler_eps if min_ep <= ep <= max_ep)[:180]
+                filler_eps = await _fetch_jikan_filler_eps(pub_t, max_pages=3)
+                filler_hint = sorted(ep for ep in filler_eps if 1 <= ep <= max_ep)[:120]
             kind_str = "anime" if is_anime else "TV series"
             prompt = (
                 f'Give the official, real chronological story arcs ONLY for {kind_str} "{pub_t}" '
-                f'Season {s_num} (episodes {min_ep} to {max_ep}). '
-                f'Use the exact well-known arc names matching this specific season (e.g. for Hajime no Ippo S3: "Kamogawa Flashback Arc", etc.). '
-                f'If this series/season does NOT have recognized story arcs, return []. '
+                f'Season {s_num} (episodes 1 to {max_ep}). '
+                f'Use the exact well-known arc names for Season {s_num} of this exact series. '
+                f'If this season has no recognized story arcs, return []. '
                 f'No overlaps, concise names (max 34 chars), prefix pure filler arcs with "FILLER: ". '
                 + (f'Known MAL filler episodes: {filler_hint}. ' if filler_hint else '')
                 + 'Return JSON array ONLY: [{"label":"Arc Name","start_ep":1,"end_ep":12,"is_filler":false}]'
             )
-            ai_arcs = await ask_gemini_json(prompt, cache_key=None if force_rebuild else f"legitarcs:{slug_key}:{sc}:{max_ep}")
+            ai_arcs = await ask_gemini_json(prompt, cache_key=None if force_rebuild else f"legitarcs2:{slug_key}:{sc}:{max_ep}")
             if isinstance(ai_arcs, list):
                 valid = [
                     a for a in ai_arcs
@@ -1522,7 +1533,7 @@ async def get_or_build_season_arcs(slug_key: str, season_code: str, title: str, 
                     and not GENERIC_ARC_SKIP_RE.fullmatch(str(a["label"]).strip())
                     and str(a.get("start_ep", "")).isdigit()
                     and str(a.get("end_ep", "")).isdigit()
-                    and min_ep <= int(a["start_ep"]) <= int(a["end_ep"]) <= max(max_ep + 10, 2500)
+                    and 1 <= int(a["start_ep"]) <= int(a["end_ep"]) <= 3000
                 ]
                 if valid:
                     valid.sort(key=lambda x: int(x["start_ep"]))
@@ -1569,7 +1580,7 @@ def lookup_episode_arc_label(slug_key: str, season_code: str, ep_num: int, arcs_
                 return clean_l
     return ""
 
-async def resolve_legit_arc_for_episode(pub_title: str, ep_tag: str, meta: dict = None) -> str:
+async def resolve_legit_arc_for_episode(pub_title: str, ep_tag: str, meta: dict = None, is_anime_hint: bool = False) -> str:
     """Auto-resolves and caches the legit story arc title for anime and longer TV series."""
     m = re.match(r"^(S\d{2})E(\d{1,4})$", (ep_tag or "").upper().strip())
     if not m or not pub_title:
@@ -1577,27 +1588,29 @@ async def resolve_legit_arc_for_episode(pub_title: str, ep_tag: str, meta: dict 
     sc, ep_num = m.group(1), int(m.group(2))
     slug = make_slug_key(normalize_title_key(pub_title))
 
-    # Fast SQLite cache hit (0 API calls)
     cached_lbl = lookup_episode_arc_label(slug, sc, ep_num)
     if cached_lbl:
         return cached_lbl
 
-    meta = meta or await fetch_meta(pub_title, force_type="series")
-    is_anime = detect_category(pub_title, "", meta) == "anime"
+    if (slug, sc) in ARC_RESOLVE_TRIED:
+        return ""
+    ARC_RESOLVE_TRIED.add((slug, sc))
 
-    # Determine official season episode count so we build the whole season's arcs once
+    meta = meta or await fetch_meta(pub_title, force_type="series")
+    is_anime = bool(is_anime_hint or detect_category(pub_title, "", meta) == "anime")
+
     cat = await fetch_official_catalog(pub_title)
     s_num = int(sc[1:]) if sc[1:].isdigit() else 1
     off_eps = (cat.get("seasons") or {}).get(s_num) or []
-    max_ep = max(ep_num, max(off_eps) if off_eps else ep_num)
-
-    # Only build arcs for anime OR longer series (>= 16 eps in season or >= 30 eps total)
+    max_ep = max(ep_num, max(off_eps) if off_eps else (76 if is_anime else ep_num))
     total_series_eps = sum(len(v) for v in (cat.get("seasons") or {}).values())
+
     if not is_anime and max_ep < 16 and total_series_eps < 30:
         return ""
 
     arcs = await get_or_build_season_arcs(
-        slug, sc, pub_title, list(range(1, max_ep + 1)), force_rebuild=False, meta_override=meta
+        slug, sc, pub_title, list(range(1, max_ep + 1)),
+        force_rebuild=False, meta_override=meta, is_anime_hint=is_anime,
     )
     return lookup_episode_arc_label(slug, sc, ep_num, arcs_cache=arcs)
 
@@ -2735,7 +2748,7 @@ def build_clean_episode_caption(
     arc_title: str = "",
     raw_caption: str = "",
 ) -> str:
-    """Exact reference format for Series/Anime + legit Story Arc line underneath when verified."""
+    """Exact reference format in monospace font + legit Story Arc line underneath when verified."""
     rel_fn = _build_release_filename(
         pub_title=pub_title,
         ep_tag=ep_tag,
@@ -2748,8 +2761,8 @@ def build_clean_episode_caption(
         if m_ep:
             arc_title = lookup_episode_arc_label(make_slug_key(normalize_title_key(pub_title)), m_ep.group(1), int(m_ep.group(2)))
     if arc_title:
-        return f"{_esc_html(rel_fn)}\n<b>Arc:</b> <i>{_esc_html(arc_title)}</i>"
-    return _esc_html(rel_fn)
+        return f"<code>{_esc_html(rel_fn)}</code>\n<code>Arc: {_esc_html(arc_title)}</code>"
+    return f"<code>{_esc_html(rel_fn)}</code>"
 
 def build_final_caption(
     filename,
@@ -6669,7 +6682,10 @@ async def _chcrawl_crawl_single_show(
                 last_msg_id = max(last_msg_id, m.id)
                 continue
 
-            final_cap = build_final_caption(raw_fn or rfn, raw_txt, meta, sz, ep_tag)
+            if ep_tag and ep_tag != "MOVIE":
+                await resolve_legit_arc_for_episode(pub_title, ep_tag, meta=meta, is_anime_hint=(cat == "anime" or skind == "anime"))
+            dur_sec = int(getattr(m.file, "duration", 0) or 0) if m.file else 0
+            final_cap = build_final_caption(raw_fn or rfn, raw_txt, meta, sz, ep_tag, duration_seconds=dur_sec)
             sent = None
             try:
                 sent = await publish_file_with_green_buttons(
@@ -7784,6 +7800,71 @@ async def _advanced_manual_commands_router(event):
             except Exception as e:
                 await client.send_message("me", f"⚠️ <b>FixButtons Error:</b> <code>{_esc_html(redact_secrets(e)[:250])}</code>", parse_mode="HTML")
         _register_bg_task("fixbuttons", _run_fixbuttons())
+        raise events.StopPropagation
+
+    if cmd == ".fixarcs":
+        if not arg:
+            await client.send_message("me", "Usage: <code>.fixarcs hajime no ippo</code>", parse_mode="HTML")
+            raise events.StopPropagation
+        await client.send_message("me", f"🏷️ <b>Rebuilding legit arcs &amp; mono captions for:</b> <code>{_esc_html(arg)}</code>...", parse_mode="HTML")
+        async def _run_fixarcs():
+            try:
+                corr = await resolve_corrected_title(arg, prefer_kind="anime")
+                pub = corr.get("official_title") or arg.title()
+                meta_a = corr.get("meta") or await fetch_meta(pub, force_type="series")
+                slug = make_slug_key(normalize_title_key(pub))
+                is_an = detect_category(pub, "", meta_a) == "anime"
+
+                conn = sqlite3.connect("storage_index.db", timeout=30.0)
+                rows = conn.execute(
+                    "SELECT channel_id, message_id, ep_tag, res_tag, variant_key, audio_tier, COALESCE(file_name, '') "
+                    "FROM indexed_files_v4 WHERE slug_key=? AND ep_tag LIKE 'S%E%' AND message_id > 0 ORDER BY ep_tag ASC",
+                    (slug,),
+                ).fetchall()
+                conn.close()
+                if not rows:
+                    await client.send_message("me", f"⚠️ No indexed episodes found for <code>{_esc_html(pub)}</code>.", parse_mode="HTML")
+                    return
+
+                by_season = {}
+                for r in rows:
+                    sc_r = r[2][:3].upper()
+                    by_season.setdefault(sc_r, []).append(episode_num_from_tag(r[2]))
+                for sc_r, eps_l in by_season.items():
+                    ARC_RESOLVE_TRIED.discard((slug, sc_r))
+                    await get_or_build_season_arcs(
+                        slug, sc_r, pub, list(range(1, max(eps_l) + 1)),
+                        force_rebuild=True, meta_override=meta_a, is_anime_hint=is_an,
+                    )
+
+                tok = _pick_admin_bot_token()
+                edited = 0
+                async with aiohttp.ClientSession() as session:
+                    for cid_r, mid_r, ep_r, rt_r, vk_r, at_r, fn_r in rows:
+                        new_cap = build_clean_episode_caption(
+                            pub_title=pub, ep_tag=ep_r, res_tag=rt_r, codec=vk_r,
+                            audio_tier=at_r, raw_fn=fn_r, is_anime=is_an,
+                        )
+                        ok = False
+                        if tok:
+                            res = await _bot_api_post(session, tok, "editMessageCaption", {
+                                "chat_id": cid_r, "message_id": mid_r, "caption": new_cap,
+                                "parse_mode": "HTML", "reply_markup": json.dumps(GREEN_BOT_API_MARKUP),
+                            })
+                            ok = bool(res.get("ok") or "not modified" in (res.get("description") or "").lower())
+                        if not ok:
+                            try:
+                                await client.edit_message(cid_r, mid_r, new_cap, parse_mode="html")
+                                ok = True
+                            except Exception:
+                                pass
+                        if ok:
+                            edited += 1
+                        await asyncio.sleep(0.35)
+                await client.send_message("me", f"✅ <b>Updated <code>{edited}/{len(rows)}</code> captions</b> for <code>{_esc_html(pub)}</code> with mono font + legit Arc titles.", parse_mode="HTML")
+            except Exception as e:
+                await client.send_message("me", f"⚠️ <b>FixArcs Error:</b> <code>{_esc_html(redact_secrets(e)[:250])}</code>", parse_mode="HTML")
+        _register_bg_task("fixarcs", _run_fixarcs())
         raise events.StopPropagation
 
     if cmd in (".wipechannel", ".wipeall"):
