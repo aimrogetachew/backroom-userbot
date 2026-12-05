@@ -628,7 +628,49 @@ def init_storage_db():
         url TEXT PRIMARY KEY, source_kind TEXT, title TEXT, status TEXT DEFAULT 'pending',
         last_msg_id INTEGER DEFAULT 0, copied_count INTEGER DEFAULT 0, updated_at REAL DEFAULT 0
     )""")
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=30000;")
     conn.execute("CREATE TABLE IF NOT EXISTS channel_crawl_daily (day_utc TEXT PRIMARY KEY, private_joins INTEGER DEFAULT 0)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pending_button_repairs (
+            channel_id INTEGER NOT NULL,
+            message_id INTEGER NOT NULL,
+            is_series INTEGER DEFAULT 0,
+            attempts INTEGER DEFAULT 0,
+            next_retry_at REAL DEFAULT 0,
+            last_error TEXT DEFAULT '',
+            PRIMARY KEY (channel_id, message_id)
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS release_checker_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            enabled INTEGER DEFAULT 0,
+            interval_seconds INTEGER DEFAULT 21600,
+            last_run_at REAL DEFAULT 0,
+            next_run_at REAL DEFAULT 0,
+            active_run_id TEXT DEFAULT '',
+            current_title_idx INTEGER DEFAULT 0,
+            current_bot TEXT DEFAULT '',
+            current_page INTEGER DEFAULT 1
+        )
+    """)
+    conn.execute("INSERT OR IGNORE INTO release_checker_config (id, enabled, interval_seconds) VALUES (1, 0, 21600)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS release_checker_queue (
+            run_id TEXT NOT NULL,
+            idx INTEGER NOT NULL,
+            tmdb_id INTEGER NOT NULL,
+            official_title TEXT NOT NULL,
+            release_year INTEGER NOT NULL,
+            status TEXT DEFAULT 'pending',
+            last_bot TEXT DEFAULT '',
+            last_page INTEGER DEFAULT 0,
+            approved_count INTEGER DEFAULT 0,
+            updated_at REAL DEFAULT 0,
+            PRIMARY KEY (run_id, idx)
+        )
+    """)
 
     for col_sql in (
         "ALTER TABLE delivery_cb_tokens ADD COLUMN start_ep INTEGER DEFAULT 0",
@@ -752,23 +794,39 @@ def record_bot_outcome(bot_username: str, content_type: str = "any", success: bo
             conn.execute("INSERT OR REPLACE INTO bot_health_stats VALUES (?, ?, ?, ?, 0.0, ?, ?, ?)", (u, k_ct, sc, fc + 1, now, max(cd or 0.0, now + ecd) if ecd else 0.0, 1 if blocked else bl))
     conn.commit(); conn.close()
 
-def select_eligible_search_bot(content_type: str = "any", exclude_bots: set = None) -> str:
+def get_all_healthy_search_bots(content_type: str = "any", exclude_bots: set = None) -> list:
+    """Returns every configured healthy search bot (excludes blocked or cooling-down bots; never falls back to dead bots)."""
     excl = {(b or "").lstrip("@").lower() for b in (exclude_bots or set())}
     pool = [b for b in get_configured_search_bots() if b.lower() not in excl]
-    if not pool: return ""
+    if not pool:
+        return []
     now, ct = time.time(), (content_type or "any").lower()
-    conn = sqlite3.connect("storage_index.db")
-    elig, wts = [], []
+    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+    scored = []
     for bu in pool:
-        row = conn.execute("SELECT success_count, fail_count, last_success, cooldown_until, is_blocked FROM bot_health_stats WHERE bot_username=? AND content_type=?", (bu.lower(), ct)).fetchone()
+        row = conn.execute(
+            "SELECT success_count, fail_count, last_success, cooldown_until, is_blocked "
+            "FROM bot_health_stats WHERE bot_username=? AND content_type=?",
+            (bu.lower(), ct),
+        ).fetchone()
         if row:
             sc, fc, ls, cd, bl = row
-            if bl or (cd and cd > now): continue
+            if bl or (cd and cd > now):
+                continue
             w = max(0.25, ((sc + 1.0) / (sc + fc + 2.0)) * (1.4 if (ls and now - ls < 3600) else 1.0))
-        else: w = 1.0
-        elig.append(bu); wts.append(w)
+        else:
+            w = 1.0
+        scored.append((w, bu))
     conn.close()
-    return random.choices(elig, weights=wts, k=1)[0] if elig else random.choice(pool)
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [b for _, b in scored]
+
+def select_eligible_search_bot(content_type: str = "any", exclude_bots: set = None) -> str:
+    healthy = get_all_healthy_search_bots(content_type=content_type, exclude_bots=exclude_bots)
+    if not healthy:
+        return ""
+    weights = [max(0.25, 1.0 - (idx * 0.1)) for idx in range(len(healthy))]
+    return random.choices(healthy, weights=weights, k=1)[0]
 
 def assign_bot_for_series(slug_key: str) -> dict:
     active = [b for b in BOT_POOL if b.get("username")]
@@ -2166,6 +2224,226 @@ def extract_exact_episode_title(raw_fn: str, pub_title: str = "") -> str:
     return cand
 
 
+CHANNEL_PREFIX_RE = re.compile(
+    r"^(?:\s*(?:@[A-Za-z0-9_]+[\s._\-:]*|\[[^\]]{1,24}\][\s._\-:]*|"
+    r"(?:FBM_HW|FBM|CF|MFA|CC|SO|AE|PSA|YTS|RARBG|PAHE|T4TSA|DFBC|TOONWORLD4ALL|"
+    r"KATMOVIEHD|VEGAMOVIES|MOVIESMOD|FILMYZILLA|HDHUB4U|Hislordship)[\s._\-:]+))+",
+    re.I,
+)
+STRICT_SERIES_RE = re.compile(
+    r"\b(?:S0*(\d{1,2})\s*[\.\-_ ]*E0*(\d{1,4})(?!\d)|(\d{1,2})x0*(\d{1,4})(?!\d)|"
+    r"Season\s*0*(\d{1,2})\s*(?:Episode|Ep\.?)\s*0*(\d{1,4}))\b",
+    re.I,
+)
+MOVIE_RIP_SIGNAL_RE = re.compile(
+    r"\b(?:Blu-?Ray|BDRip|BRRip|WEB-?DL|WEBRip|HDRip|DVDRip|REMUX|CAMRip|HDTS|IMAX|EXTENDED|UNRATED)\b",
+    re.I,
+)
+RELEASE_CUT_RE = re.compile(
+    r"\b(?:144p|240p|360p|480p|540p|576p|720p|1080p|1440p|2160p|4K|UHD|8K|"
+    r"Blu-?Ray|BDRip|BRRip|WEB-?DL|WEBRip|HDRip|DVDRip|CAMRip|HDTS|REMUX|"
+    r"x264|x265|H\.?26[45]|HEVC|AV1|VP9|10bit|8bit|HDR10\+?|HDR|DV|"
+    r"AAC\d*(?:\.\d)?|DDP?\d*(?:\.\d)?|AC3|Atmos|DTS|FLAC|6CH|2CH|"
+    r"Dual[\s.]*Aud(?:io)?|Multi[\s.]*Aud(?:io)?|ESub|MSub|UNCUT|EXTENDED|"
+    r"REMASTERED|PROPER|REPACK|NF|AMZN|DSNP|HMAX|ATVP|\d+(?:\.\d+)?[GM]B)\b.*$",
+    re.I,
+)
+
+async def extract_verified_media_identity(
+    raw_filename: str = "",
+    raw_caption: str = "",
+    file_size_bytes: int = 0,
+    duration_seconds: int = 0,
+    hint_media_type: str = None,
+    hint_season: str = None,
+) -> dict:
+    """Website-aligned title + year + media-type extractor (prevents movie->series misclassification)."""
+    src_fn = extract_real_filename(raw_filename, raw_caption)
+    comb = f"{src_fn}\n{raw_caption or ''}"
+
+    s = re.sub(r"\.(?:mkv|mp4|avi|mov|wmv|flv|webm|m4v)$", "", src_fn, flags=re.I).strip()
+    s = CHANNEL_PREFIX_RE.sub("", s).strip()
+    s = re.sub(r"https?://\S+|t\.me/\S+|@[A-Za-z0-9_]+", " ", s)
+    s = re.sub(r"[._]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+
+    ep_tag = "MOVIE"
+    m_se = STRICT_SERIES_RE.search(comb)
+    if m_se:
+        s_num = int(m_se.group(1) or m_se.group(3) or m_se.group(5))
+        e_num = int(m_se.group(2) or m_se.group(4) or m_se.group(6))
+        ep_tag = f"S{s_num:02d}E{e_num:02d}"
+    else:
+        m_ep_word = re.search(r"\b(?:Episode|Ep\.?)\s*0*(\d{1,4})\b", comb, re.I)
+        m_s_word = re.search(r"\b(?:Season|S)\s*0*(\d{1,2})\b", comb, re.I)
+        has_movie_year = bool(re.search(r"(?:^|\s|\(|\[)(19[5-9]\d|20[0-3]\d)(?:\)|\]|\s|$)", s))
+        has_movie_rip = bool(MOVIE_RIP_SIGNAL_RE.search(comb))
+        is_long_feature = bool(duration_seconds and duration_seconds >= 4500)
+
+        if m_ep_word and not is_long_feature:
+            sn = int(m_s_word.group(1)) if m_s_word else (int(hint_season[1:]) if hint_season and hint_season[1:].isdigit() else 1)
+            ep_tag = f"S{sn:02d}E{int(m_ep_word.group(1)):02d}"
+        elif hint_media_type == "series" and not (has_movie_year and has_movie_rip and not m_s_word):
+            lep = detect_loose_episode_num(s, allow_unpadded=True)
+            if lep is not None:
+                sn = int(m_s_word.group(1)) if m_s_word else (int(hint_season[1:]) if hint_season and hint_season[1:].isdigit() else 1)
+                ep_tag = f"S{sn:02d}E{lep:02d}"
+
+    is_series = ep_tag != "MOVIE"
+    media_type = "series" if is_series else "movie"
+
+    year = None
+    title_part = s
+    if is_series:
+        title_part = re.split(
+            r"\b(?:S0*\d{1,2}\s*E0*\d{1,4}|\d{1,2}x0*\d{1,4}|Season\s*0*\d{1,2}|Ep(?:isode)?\.?\s*0*\d{1,4})\b",
+            title_part, maxsplit=1, flags=re.I,
+        )[0]
+    else:
+        yr_matches = list(re.finditer(r"[\(\[]?\b(19[5-9]\d|20[0-3]\d)\b[\)\]]?", title_part))
+        for ym in reversed(yr_matches):
+            prefix = title_part[:ym.start()].strip(" -–—:([")
+            if len(prefix) >= 2:
+                year = int(ym.group(1))
+                title_part = prefix
+                break
+
+    title_part = RELEASE_CUT_RE.sub("", title_part)
+    title_part = re.sub(r"[\(\[\{]\s*[\)\]\}]", " ", title_part)
+    title_part = re.sub(r"\s*-\s*[A-Za-z0-9]{2,14}$", "", title_part)
+    title_part = re.sub(r"\s+", " ", title_part).strip(" -–—:·•|")
+
+    if title_part.lower() in FRANCHISE_ALIASES:
+        title_part = FRANCHISE_ALIASES[title_part.lower()]
+
+    meta = await fetch_meta(title_part, target_year=year, force_type=media_type)
+    pub = (meta.get("public_title") or "").strip()
+    match_score = score_title_match(pub, title_part, target_year=year, expected_media_type=media_type)
+
+    if match_score < 70.0 and GEMINI_KEYS:
+        ai = await ask_gemini_json(
+            f'Extract exact official {media_type} title and release year from filename "{raw_filename}" '
+            f'and caption "{(raw_caption or "")[:200]}". '
+            f'Return JSON: {{"official_title":"","year":null,"media_type":"{media_type}"}}',
+            cache_key=f"advtitle:{normalize_title_key(src_fn)}:{media_type}",
+        )
+        if isinstance(ai, dict) and ai.get("official_title"):
+            ai_yr = int(ai["year"]) if str(ai.get("year") or "").isdigit() else year
+            ai_mt = "series" if ai.get("media_type") == "series" and is_series else media_type
+            meta2 = await fetch_meta(ai["official_title"], target_year=ai_yr, force_type=ai_mt)
+            if score_title_match(meta2.get("public_title", ""), ai["official_title"], ai_yr, ai_mt) >= 70.0:
+                meta = meta2
+                year = meta.get("year") or ai_yr
+                pub = meta["public_title"]
+
+    if not pub or score_title_match(pub, title_part, year, media_type) < 60.0:
+        meta = dict(meta)
+        meta["public_title"] = title_part.title() if title_part else "Unknown"
+        meta["title"] = normalize_title_key(meta["public_title"])
+        meta["year"] = year
+        meta["is_series"] = is_series
+
+    qd = parse_quality_descriptor(comb) or {}
+    return {
+        "official_title": meta["public_title"],
+        "clean_title": normalize_title_key(meta["public_title"]),
+        "year": meta.get("year") or year,
+        "media_type": media_type,
+        "ep_tag": ep_tag,
+        "tmdb_id": meta.get("tmdb_id"),
+        "quality": qd.get("resolution") or extract_resolution_tag(comb, "STD"),
+        "codec": qd.get("codec") or "",
+        "source": qd.get("source") or "",
+        "languages": qd.get("languages") or [],
+        "audio_tier": qd.get("audio_tier", 1),
+        "file_size_bytes": int(file_size_bytes or 0),
+        "meta": meta,
+    }
+
+def _format_duration_hr_min(dur_str: str = "", duration_sec: int = 0) -> str:
+    if duration_sec and duration_sec > 0:
+        total_min = max(1, round(duration_sec / 60))
+        hrs, mins = divmod(total_min, 60)
+        return f"{hrs}hr {mins}min" if hrs else f"{mins}min"
+    s = str(dur_str or "").strip()
+    if not s:
+        return ""
+    m_hm = re.search(r"(?:(\d+)\s*h(?:r|rs|our|ours)?\s*)?(?:(\d+)\s*m(?:in|ins)?)", s, re.I)
+    if m_hm and (m_hm.group(1) or m_hm.group(2)):
+        h, m = int(m_hm.group(1) or 0), int(m_hm.group(2) or 0)
+        return f"{h}hr {m}min" if h else f"{m}min"
+    m_col = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", s)
+    if m_col:
+        h, m = int(m_col.group(1)), int(m_col.group(2))
+        return f"{h}hr {m}min" if h else f"{m}min"
+    m_min = re.search(r"\b(\d{2,3})\s*min\b", s, re.I)
+    if m_min:
+        h, m = divmod(int(m_min.group(1)), 60)
+        return f"{h}hr {m}min" if h else f"{m}min"
+    return s
+
+def _parse_duration_seconds(dur_str: str = "") -> int:
+    s = str(dur_str or "").strip()
+    if not s:
+        return 0
+    m_hm = re.search(r"(?:(\d+)\s*h(?:r|rs|our|ours)?\s*)?(?:(\d+)\s*m(?:in|ins)?)", s, re.I)
+    if m_hm and (m_hm.group(1) or m_hm.group(2)):
+        return int(m_hm.group(1) or 0) * 3600 + int(m_hm.group(2) or 0) * 60
+    m_col = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", s)
+    if m_col:
+        return int(m_col.group(1)) * 3600 + int(m_col.group(2)) * 60 + int(m_col.group(3) or 0)
+    return 0
+
+def _build_release_filename(
+    pub_title: str,
+    year=None,
+    ep_tag: str = "MOVIE",
+    raw_fn: str = "",
+    raw_cap: str = "",
+    file_size_bytes: int = 0,
+    sp: dict = None,
+) -> str:
+    sp = sp or {}
+    ext_m = re.search(r"\.(mkv|mp4|avi|mov|webm|m4v)$", str(raw_fn or "").strip(), re.I)
+    ext = ext_m.group(1).lower() if ext_m else "mkv"
+
+    title_clean = re.sub(r"[^A-Za-z0-9\u1200-\u137F'&\-\s]+", " ", str(pub_title or "Media")).strip()
+    title_dots = re.sub(r"\s+", ".", title_clean).strip(".")
+
+    comb = f"{raw_fn or ''} {raw_cap or ''}"
+    res = (sp.get("raw_quality") or extract_resolution_tag(comb, "") or "").lower()
+    source = sp.get("source") or ""
+    if not source:
+        for pat, lbl in [
+            (r"\b(?:blu-?ray|bdrip|brrip)\b", "BluRay"),
+            (r"\bweb-?dl\b", "WEB-DL"),
+            (r"\bwebrip\b", "WEBRip"),
+            (r"\bhdrip\b", "HDRip"),
+        ]:
+            if re.search(pat, comb, re.I):
+                source = lbl
+                break
+
+    if re.search(r"\b(?:x265|h\.?265|hevc)\b", comb, re.I):
+        codec = "x265.HEVC"
+    elif re.search(r"\b(?:x264|h\.?264|avc)\b", comb, re.I):
+        codec = "x264"
+    else:
+        codec = ""
+
+    size_tok = ""
+    if ep_tag == "MOVIE" and file_size_bytes and file_size_bytes > 0:
+        mb = file_size_bytes / (1024 * 1024)
+        size_tok = f"{mb / 1024:.2f}GB" if mb >= 1024 else f"{round(mb)}MB"
+
+    if ep_tag and ep_tag != "MOVIE":
+        parts = [title_dots, ep_tag.upper(), res, source, codec]
+    else:
+        parts = [title_dots, str(year) if year else "", res, source, size_tok, codec]
+
+    base = re.sub(r"\.{2,}", ".", ".".join(p for p in parts if p)).strip(".")
+    return f"{base}.{ext}"
+
 def build_clean_episode_caption(
     pub_title: str,
     ep_tag: str,
@@ -2175,118 +2453,90 @@ def build_clean_episode_caption(
     raw_fn: str = "",
     is_anime: bool = False,
     arc_title: str = "",
-    raw_caption: str = ""
+    raw_caption: str = "",
 ) -> str:
-    """Structured card caption for Series & Anime episodes with exact episode title, arc title, and specs."""
-    m = re.match(r"^S(\d{1,4})E(\d{1,4})$", (ep_tag or "").upper().strip())
-    s_num, e_num = (int(m.group(1)), int(m.group(2))) if m else (1, 0)
-    if s_num >= 1900:
-        s_num = 1
+    """Exact reference format for Series/Anime: Game.of.Thrones.S03E09.720p.BluRay.x265.HEVC.mkv"""
+    rel_fn = _build_release_filename(
+        pub_title=pub_title,
+        ep_tag=ep_tag,
+        raw_fn=raw_fn,
+        raw_cap=f"{raw_caption} {res_tag} {codec}",
+        sp={"raw_quality": res_tag},
+    )
+    return _esc_html(rel_fn)
 
-    ep_title = extract_exact_episode_title(raw_fn, pub_title)
-    if (arc_title or (is_anime and s_num == 1 and e_num > 99)) and e_num > 0:
-        ep_code = f"Ep {e_num}"
-    else:
-        ep_code = f"S{s_num:02d}E{e_num:02d}" if e_num > 0 else (ep_tag or "S01E01")
-
-    header = f"{pub_title} — {ep_code}" + (f" • {ep_title}" if ep_title else "")
-
-    comb = f"{raw_fn or ''} {raw_caption or ''} {res_tag or ''} {codec or ''}"
-    res_raw = extract_resolution_tag(comb, "")
-    res_lbl = "4K" if res_raw == "2160P" else (res_raw.lower() if res_raw and res_raw not in ("STD", "HD") else "")
-
-    if re.search(r"\b(?:x265|h\.?265|hevc)\b", comb, re.I):
-        codec_lbl = "x265 10bit" if re.search(r"\b10\s*-?bit\b", comb, re.I) else "x265"
-    elif re.search(r"\b(?:x264|h\.?264|avc)\b", comb, re.I):
-        codec_lbl = "x264"
-    else:
-        codec_lbl = ""
-
-    tier = max(int(audio_tier or 1), extract_audio_tier(comb))
-    if re.search(r"በትርጉም|ትርጉም|amharic\s*dub", comb, re.I):
-        aud_lbl = "Amharic Dub"
-    elif tier >= 3:
-        aud_lbl = "Multi Audio"
-    elif tier == 2:
-        aud_lbl = "Dual Audio"
-    elif re.search(r"\b(?:eng(?:lish)?\s*dub|dubbed|dub)\b", comb, re.I):
-        aud_lbl = "Dub"
-    elif re.search(r"\b(?:esub|msub|subbed|subtitles?|sub)\b", comb, re.I) or is_anime:
-        aud_lbl = "Sub"
-    else:
-        aud_lbl = ""
-
-    specs_line = " • ".join(p for p in [res_lbl, codec_lbl, aud_lbl] if p)
-    lines = [f"<b>{_esc_html(header)}</b>"]
-    if arc_title:
-        lines.append(f"<i>{_esc_html(arc_title)}</i>")
-    if specs_line:
-        lines.append(f"<code>{_esc_html(specs_line)}</code>")
-    return "\n".join(lines)
-
-
-def build_final_caption(filename, caption, meta=None, file_size_bytes=0, ep_tag="MOVIE", amharic_dubbed: bool = False):
-    """1-line clean reference format for Series/Anime episodes; full detailed card for Movies."""
+def build_final_caption(
+    filename,
+    caption,
+    meta=None,
+    file_size_bytes=0,
+    ep_tag="MOVIE",
+    amharic_dubbed: bool = False,
+    duration_seconds: int = 0,
+):
+    """Exact reference caption format for Series (clean release filename) and Movies (File Name + Duration + Bitrate + checks + Audio List)."""
     meta = meta or {}
     sp = extract_tech_specs(filename, caption, file_size_bytes, meta, amharic_dubbed=amharic_dubbed)
     pub_title = meta.get("public_title") or normalize_title_key(filename).title()
+    pub_year = meta.get("year") or extract_year_from_text(filename)
 
-    # Clean 1-line caption for all Series & Anime episodes
     if ep_tag and ep_tag != "MOVIE":
-        is_anime = detect_category(filename, caption, meta, amharic_dubbed=amharic_dubbed) == "anime"
         return build_clean_episode_caption(
-            pub_title, ep_tag,
+            pub_title=pub_title,
+            ep_tag=ep_tag,
             res_tag=sp["raw_quality"] or sp["quality"],
             codec=sp["codec"],
             audio_tier=sp["audio_tier"],
             raw_fn=filename or sp["real_filename"],
-            is_anime=is_anime
+            raw_caption=caption or "",
         )
 
-    dur = sp["duration"] or meta.get("runtime", "")
-    pub_year = meta.get("year") or extract_year_from_text(filename)
-    year_str = f" ({pub_year})" if pub_year and str(pub_year) not in pub_title else ""
-    orig_lang = ORIG_LANG_MAP.get((meta.get("language") or "").lower(), "")
-    specs_str = " • ".join(p for p in [sp["raw_quality"] or sp["quality"], sp["source"], sp["codec"], sp["size_str"]] if p)
-    audio_list_str = "\n".join(sp["audio_lines"][:8]) if sp["audio_lines"] else ""
+    rel_fn = _build_release_filename(
+        pub_title=pub_title,
+        year=pub_year,
+        ep_tag="MOVIE",
+        raw_fn=filename or sp["real_filename"],
+        raw_cap=caption or "",
+        file_size_bytes=file_size_bytes,
+        sp=sp,
+    )
+    dur_raw = sp.get("duration") or meta.get("runtime", "")
+    dur_sec = duration_seconds or _parse_duration_seconds(dur_raw)
+    dur_fmt = _format_duration_hr_min(dur_raw, dur_sec)
 
-    live_tpl = _get_live_caption_template()
-    if live_tpl:
-        vals = _SafeTemplateDict({
-            "title": pub_title,
-            "year": str(pub_year or ""),
-            "file_name": f"{pub_title}{year_str}",
-            "title_line": f"{pub_title}{year_str}",
-            "ep": "",
-            "genres": meta.get("genres") or "",
-            "rating": meta.get("rating") or "",
-            "language": orig_lang,
-            "duration": dur,
-            "specs": specs_str,
-            "audio_track": sp["audio_mode"] or "",
-            "subtitles": "English",
-            "audio_list": audio_list_str,
-        })
-        try:
-            rendered = live_tpl.format_map(vals)
-            cleaned = [ln for ln in rendered.splitlines() if not re.fullmatch(r"\s*(?:🎭|⭐|🗣|<b>)?\s*(?:Genre|Rating|Language|Duration|Specs|Audio Track)\s*:?\s*(?:</b>)?\s*", ln, re.I)]
-            out = re.sub(r"\n{3,}", "\n\n", "\n".join(cleaned)).strip()
-            if out:
-                return out
-        except Exception:
-            pass
+    br_m = re.search(r"Video\s*Bitrate\s*:\s*(\d+\s*kbps)", str(caption or ""), re.I)
+    if br_m:
+        bitrate_str = br_m.group(1).lower()
+    elif file_size_bytes and dur_sec > 60:
+        kbps = max(200, int((file_size_bytes * 8) / (dur_sec * 1000)))
+        bitrate_str = f"{kbps} kbps"
+    else:
+        bitrate_str = ""
 
-    lines = ["<b>File Name:</b>", f"<code>{pub_title}{year_str}</code>", ""]
-    if meta.get("genres"): lines.append(f"🎭 <b>Genre:</b> {meta['genres']}")
-    if meta.get("rating"): lines.append(f"⭐ <b>Rating:</b> {meta['rating']}")
-    if orig_lang: lines.append(f"🗣 <b>Language:</b> {orig_lang}")
-    lines.extend(["", f"🎬 <b>{pub_title}{year_str}</b>", ""])
-    if dur: lines.append(f"<b>Duration:</b> {dur}")
-    lines.append(f"<b>Specs:</b> {specs_str}")
-    if sp["audio_mode"]: lines.append(f"<b>Audio Track:</b> {sp['audio_mode']}")
-    lines.extend(["", "💬 Subtitles: English"])
-    if audio_list_str:
-        lines.extend(["", "<b>Audio List:</b>", audio_list_str])
+    lines = ["<b>File Name:</b>", f"<code>{_esc_html(rel_fn)}</code>", ""]
+    if dur_fmt:
+        lines.append(f"<b>Duration:</b> {_esc_html(dur_fmt)}")
+    if bitrate_str:
+        lines.append(f"<b>Video Bitrate:</b> {_esc_html(bitrate_str)}")
+
+    checks = []
+    if sp.get("for_tv"):
+        checks.append("✅ Can be played on TV")
+    sub_m = re.search(r"Has\s+([A-Za-z]+)\s+subtitles", str(caption or ""), re.I)
+    if sub_m:
+        checks.append(f"✅ Has {sub_m.group(1).title()} subtitles")
+    elif re.search(r"\b(?:esub|msub|subbed|subtitles?|eng\s*sub)\b", f"{filename} {caption}", re.I) or not amharic_dubbed:
+        checks.append("✅ Has English subtitles")
+
+    if checks:
+        lines.append("")
+        lines.extend(checks)
+
+    audio_lines = sp.get("audio_lines") or []
+    if audio_lines:
+        lines.extend(["", "<b>Audio List:</b>"])
+        lines.extend(audio_lines[:8])
+
     return "\n".join(lines)
 
 
@@ -2316,28 +2566,50 @@ PLAIN_BRAND_MARKUP = {"inline_keyboard": [[
     {"text": "Anime", "url": "https://t.me/thebackroomanime"},
     {"text": "Movies", "url": "https://t.me/thebackroommovies"}
 ]]}
+PLAIN_BRAND_WITH_WEB_MARKUP = {"inline_keyboard": [
+    [
+        {"text": "Series", "url": "https://t.me/thebackroomseries"},
+        {"text": "Anime", "url": "https://t.me/thebackroomanime"},
+        {"text": "Movies", "url": "https://t.me/thebackroommovies"}
+    ],
+    [{"text": "🌐 WEBSITE 🌐", "url": (WEB_API_URL or "https://thebackroom.lol")}]
+]}
 
-async def _attach_green_buttons_reliable(dest_channel: int, message_id: int, is_series: bool = False) -> bool:
-    """Reliably attaches green inline buttons using all available bots, auto-promoting if needed."""
+def _queue_button_repair(channel_id: int, message_id: int, is_series: bool, err: str = "", attempts: int = 1):
+    delay = min(1800, (2 ** min(attempts, 6)) * 10)
+    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+    conn.execute(
+        "INSERT INTO pending_button_repairs (channel_id, message_id, is_series, attempts, next_retry_at, last_error) "
+        "VALUES (?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(channel_id, message_id) DO UPDATE SET "
+        "attempts=excluded.attempts, next_retry_at=excluded.next_retry_at, last_error=excluded.last_error",
+        (int(channel_id), int(message_id), int(bool(is_series)), int(attempts), time.time() + delay, str(err)[:200]),
+    )
+    conn.commit()
+    conn.close()
+
+async def _attach_green_buttons_reliable(dest_channel: int, message_id: int, is_series: bool = False, queue_on_fail: bool = True) -> bool:
+    """Attaches inline buttons with propagation retries, 429 backoff, auto-promote, style fallback, and persistent retry queue."""
     if not dest_channel or not message_id:
         return False
 
     ordered_tokens = []
     primary = pick_bot_for_role("series" if is_series else "movies").get("token")
-    for tok in [primary, STORE_BOT_TOKEN, WEBSITE_BOT_TOKEN] + [b.get("token") for b in BOT_POOL]:
+    for tok in [primary, WEBSITE_BOT_TOKEN, STORE_BOT_TOKEN] + [b.get("token") for b in BOT_POOL]:
         if tok and tok not in ordered_tokens:
             ordered_tokens.append(tok)
     if not ordered_tokens:
         return False
 
-    await asyncio.sleep(0.45)
     promoted_once = False
-
+    last_err = ""
     async with aiohttp.ClientSession() as session:
-        for attempt in range(2):
+        for attempt in range(3):
+            await asyncio.sleep(0.6 if attempt == 0 else (1.5 * attempt))
             need_promote = False
+            transient_prop = False
             for tok in ordered_tokens:
-                for markup in (GREEN_BOT_API_MARKUP, PLAIN_BRAND_MARKUP):
+                for markup in (GREEN_BOT_API_MARKUP, PLAIN_BRAND_WITH_WEB_MARKUP, PLAIN_BRAND_MARKUP):
                     try:
                         async with session.post(
                             f"https://api.telegram.org/bot{tok}/editMessageReplyMarkup",
@@ -2352,34 +2624,96 @@ async def _attach_green_buttons_reliable(dest_channel: int, message_id: int, is_
                             if res.get("ok"):
                                 return True
                             desc = (res.get("description") or "").lower()
+                            last_err = desc
                             if "message is not modified" in desc:
                                 return True
                             if r.status == 429:
                                 wait_s = int(((res.get("parameters") or {}).get("retry_after")) or 3)
-                                await asyncio.sleep(min(wait_s + 1, 15))
+                                await asyncio.sleep(min(wait_s + 1, 20))
                                 continue
+                            if any(k in desc for k in ("message to edit not found", "message_id_invalid")):
+                                transient_prop = True
+                                break
                             if any(k in desc for k in ("not enough rights", "chat not found", "not a member", "kicked", "administrator", "forbidden")):
                                 need_promote = True
                                 break
-                            if "style" in desc or "reply markup" in desc:
+                            if "style" in desc or "reply markup" in desc or "button" in desc:
                                 continue
                             break
-                    except Exception:
+                    except Exception as e:
+                        last_err = str(e)
                         break
             if need_promote and not promoted_once:
                 promoted_once = True
                 await promote_all_bots_in_channel(dest_channel)
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(1.2)
+                continue
+            if transient_prop:
                 continue
             break
 
-    print(f"⚠️ Could not attach inline buttons on channel {dest_channel} msg {message_id} (check bot admin rights).")
+    if queue_on_fail:
+        _queue_button_repair(dest_channel, message_id, is_series, last_err, attempts=1)
+    print(f"⚠️ Queued button repair for channel {dest_channel} msg {message_id}: {last_err}")
     return False
+
+async def button_repair_worker():
+    """Background worker retrying any post whose inline buttons failed due to rate limits or permissions."""
+    await asyncio.sleep(12.0)
+    while True:
+        try:
+            conn = sqlite3.connect("storage_index.db", timeout=30.0)
+            due = conn.execute(
+                "SELECT channel_id, message_id, is_series, attempts FROM pending_button_repairs "
+                "WHERE next_retry_at <= ? AND attempts < 8 ORDER BY next_retry_at ASC LIMIT 25",
+                (time.time(),),
+            ).fetchall()
+            conn.close()
+            for cid, mid, is_ser, att in due:
+                ok = await _attach_green_buttons_reliable(cid, mid, is_series=bool(is_ser), queue_on_fail=False)
+                if ok:
+                    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+                    conn.execute("DELETE FROM pending_button_repairs WHERE channel_id=? AND message_id=?", (cid, mid))
+                    conn.commit()
+                    conn.close()
+                else:
+                    _queue_button_repair(cid, mid, bool(is_ser), "retry_failed", attempts=att + 1)
+                await asyncio.sleep(0.4)
+        except Exception as e:
+            print(f"⚠️ button_repair_worker error: {redact_secrets(e)}")
+        await asyncio.sleep(20.0)
+
+async def backfill_missing_buttons(target: str = "all") -> str:
+    """Scans channel(s) and attaches inline buttons to every video/document missing reply_markup."""
+    if not target or target.lower() in ("all", "*"):
+        channels = [(int(r[0]), r[1] or str(r[0])) for r in get_all_registered_storage_channels(include_disabled=False)]
+    else:
+        ms = await resolve_dialog_or_channel(target)
+        channels = [(int(m[1]), m[2]) for m in ms]
+    if not channels:
+        return f"⚠️ No channels matched <code>{target}</code>."
+    fixed, failed, scanned = 0, 0, 0
+    for cid, name in channels:
+        await promote_all_bots_in_channel(cid)
+        async for m in client.iter_messages(cid, limit=None):
+            sz = (m.file.size if m.file else 0) or 0
+            if not (m.video or (m.document and sz >= MIN_VIDEO_SIZE_BYTES)):
+                continue
+            scanned += 1
+            if getattr(m, "reply_markup", None) and getattr(m.reply_markup, "rows", None):
+                continue
+            ok = await _attach_green_buttons_reliable(cid, m.id, is_series=("series" in name.lower()), queue_on_fail=True)
+            if ok:
+                fixed += 1
+            else:
+                failed += 1
+            await asyncio.sleep(0.35)
+    return f"🔘 <b>Button Backfill Done:</b> Scanned <code>{scanned}</code> | Fixed <code>{fixed}</code> | Queued Retry <code>{failed}</code>"
 
 async def publish_file_with_green_buttons(dest_channel: int, media, final_caption: str, is_series: bool = False):
     sent_msg = await client.send_file(dest_channel, file=media, caption=final_caption, parse_mode="HTML")
     if sent_msg:
-        await _attach_green_buttons_reliable(dest_channel, sent_msg.id, is_series=is_series)
+        await _attach_green_buttons_reliable(dest_channel, sent_msg.id, is_series=is_series, queue_on_fail=True)
     return sent_msg
 
 async def publish_poster_and_movie(dest_channel: int, video_media, poster_media, final_caption: str, meta: dict, amharic_dubbed: bool = False):
@@ -4222,10 +4556,18 @@ async def _handle_delivery_callback(session: aiohttp.ClientSession, tok: str, bu
                 audio_tier=at_c, raw_fn=fn_c, is_anime=is_anime_dl, arc_title=ep_arc
             )
             copy_payload["parse_mode"] = "HTML"
-        cp = await _bot_api_post(session, tok, "copyMessage", copy_payload)
-        if not cp.get("ok") and (cp.get("parameters") or {}).get("retry_after"):
-            await asyncio.sleep(min(int(cp["parameters"]["retry_after"]) + 1, 20))
+        cp = {}
+        for mk in (GREEN_BOT_API_MARKUP, PLAIN_BRAND_WITH_WEB_MARKUP, PLAIN_BRAND_MARKUP):
+            copy_payload["reply_markup"] = json.dumps(mk)
             cp = await _bot_api_post(session, tok, "copyMessage", copy_payload)
+            if not cp.get("ok") and (cp.get("parameters") or {}).get("retry_after"):
+                await asyncio.sleep(min(int(cp["parameters"]["retry_after"]) + 1, 20))
+                cp = await _bot_api_post(session, tok, "copyMessage", copy_payload)
+            if cp.get("ok"):
+                break
+            desc_c = (cp.get("description") or "").lower()
+            if not any(k in desc_c for k in ("style", "reply markup", "button")):
+                break
         if cp.get("ok") and (cp.get("result") or {}).get("message_id"):
             mid = cp["result"]["message_id"]
             sent_ids.append(mid)
@@ -5395,24 +5737,26 @@ async def _chcrawl_ingest_single_media(
     if sz < MIN_VIDEO_SIZE_BYTES:
         return "skipped", ""
 
+    dur_sec = int(getattr(m.file, "duration", 0) or 0) if m.file else 0
     rfn = extract_real_filename(raw_fn, raw_txt)
     comb = f"{rfn}\n{raw_txt}"
-    if force_movie:
-        ep_tag = "MOVIE"
-    else:
-        ep_tag = extract_season_ep_tag(comb, cur_season)
-        if ep_tag == "MOVIE":
-            m_dot = re.search(r"\bS0*(\d{1,2})[\s._-]*E0*(\d{1,4})(?=\D|$)", comb, re.I)
-            if m_dot:
-                ep_tag = f"S{int(m_dot.group(1)):02d}E{int(m_dot.group(2)):02d}"
-            else:
-                m_lead = re.match(r"^\s*0*(\d{1,4})\s*[\.\-–—:]\s+", (raw_fn or rfn).strip())
-                if m_lead and 1 <= int(m_lead.group(1)) <= 2500 and not (1950 <= int(m_lead.group(1)) <= 2039):
-                    ep_tag = f"{cur_season}E{int(m_lead.group(1)):02d}"
-                else:
-                    lep = detect_loose_episode_num(comb, allow_unpadded=True)
-                    if lep is not None:
-                        ep_tag = f"{cur_season}E{lep:02d}"
+
+    ident = await extract_verified_media_identity(
+        raw_filename=raw_fn or rfn,
+        raw_caption=raw_txt,
+        file_size_bytes=sz,
+        duration_seconds=dur_sec,
+        hint_media_type="movie" if force_movie else "series",
+        hint_season=cur_season,
+    )
+    ep_tag = "MOVIE" if force_movie else ident["ep_tag"]
+    if not force_movie and ep_tag == "MOVIE":
+        m_lead = re.match(r"^\s*0*(\d{1,4})\s*[\.\-–—:]\s+", (raw_fn or rfn).strip())
+        if m_lead and 1 <= int(m_lead.group(1)) <= 2500 and not (1950 <= int(m_lead.group(1)) <= 2039):
+            ep_tag = f"{cur_season}E{int(m_lead.group(1)):02d}"
+    if force_movie and ident.get("meta"):
+        meta = ident["meta"]
+        pub_title = ident["official_title"]
 
     if season_filter or ep_filter:
         sm_f = re.match(r"^S(\d{2})E(\d{2,4})$", ep_tag or "")
@@ -5435,7 +5779,7 @@ async def _chcrawl_ingest_single_media(
     if await exists_live_in_storage(pub_title, ep_tag, vk, file_unique_id=f_uid, file_size=sz):
         return "skipped", ""
 
-    final_cap = build_final_caption(raw_fn or rfn, raw_txt, meta, sz, ep_tag)
+    final_cap = build_final_caption(raw_fn or rfn, raw_txt, meta, sz, ep_tag, duration_seconds=dur_sec)
     try:
         sent = await publish_file_with_green_buttons(
             dest_ch, m.media, final_cap, is_series=(ep_tag != "MOVIE")
@@ -5720,6 +6064,60 @@ async def _chcrawl_crawl_single_show(
 
     last_msg_id = 0 if (force_recheck or is_partial_filter) else st["last_msg_id"]
     total_copied = st["copied_count"]
+
+    if entry.get("parsed", {}).get("kind") == "bot_deeplink":
+        p_dl = entry["parsed"]
+        meta = await fetch_meta(title, extract_year_from_text(title), force_type="series")
+        pub_title = meta.get("public_title") or title
+        if score_title_match(pub_title, title, expected_media_type="series") < 60.0:
+            meta = dict(meta)
+            meta["public_title"] = title
+            meta["title"] = normalize_title_key(title)
+            pub_title = title
+        meta["is_series"] = True
+
+        cat = "anime" if skind == "anime" else detect_category(pub_title, "", meta)
+        if cat not in ("series", "anime"):
+            cat = "series"
+        dest_ch = await get_or_create_genre_channel(cat)
+
+        joined_fsub_dl = []
+        try:
+            bot_res = await _chcrawl_collect_from_store_bot(
+                bot_username=p_dl["bot"],
+                start_payload=p_dl["payload"],
+                meta=meta,
+                pub_title=pub_title,
+                dest_ch=dest_ch,
+                default_season="S01",
+                season_filter=season_filter,
+                ep_filter=ep_filter,
+                depth=0,
+                force_movie=False,
+                joined_fsub_entities=joined_fsub_dl,
+            )
+        finally:
+            if CHCRAWL_AUTO_LEAVE_FSUB and joined_fsub_dl:
+                for fe in joined_fsub_dl:
+                    try:
+                        await asyncio.shield(_chcrawl_leave_channel_safe(fe))
+                    except Exception:
+                        pass
+
+        copied_now = int(bot_res.get("copied", 0))
+        skipped_now = int(bot_res.get("skipped", 0))
+        last_ep_tag = bot_res.get("last_ep", "")
+        stop_reason = bot_res.get("stop", "")
+
+        if last_ep_tag and re.match(r"^S\d{2}E\d{2,4}$", last_ep_tag):
+            await update_series_index_card({**meta, "is_series": True}, last_ep_tag, alias_titles=[title], upgrade_to_landscape=True)
+
+        total_copied += copied_now
+        if stop_reason or is_partial_filter:
+            _chcrawl_save_state(url, skind, pub_title, "in_progress", 0, total_copied)
+        else:
+            _chcrawl_save_state(url, skind, pub_title, "done", 1, total_copied)
+        return {"status": stop_reason or "done", "title": pub_title, "copied": copied_now, "skipped": skipped_now}
 
     entity, joined_now, err = await _chcrawl_open_channel_safe(entry["parsed"])
     if err or not entity:
@@ -6067,7 +6465,6 @@ async def run_channel_crawler(
             if st == "skipped_done":
                 shows_skipped += 1
                 continue
-            shows_opened += 1
             if st == "PEER_FLOOD":
                 stop_note = "🚨 <b>Telegram PeerFloodError detected!</b> Crawler halted immediately to protect your account. Rest 24h."
                 break
@@ -6088,6 +6485,7 @@ async def run_channel_crawler(
                 break
             if st == "done":
                 shows_done += 1
+                shows_opened += 1
                 if res["copied"] > 0:
                     await client.send_message(
                         "me",
@@ -6453,14 +6851,465 @@ ADV_CMD_HELP = (
 )
 
 
+RELEASE_CHECK_RUNNING = False
+RELEASE_CHECK_STOP = False
+PENDING_WIPE_CONFIRM = None
+NEXT_PAGE_BTN_RE = re.compile(r"^(?:next|➡️|▶️|»|>|next\s*page|\d+\s*/\s*\d+\s*»)$", re.I)
+
+def _rc_get_cfg() -> dict:
+    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+    r = conn.execute(
+        "SELECT enabled, interval_seconds, last_run_at, next_run_at, active_run_id, current_title_idx, current_bot, current_page "
+        "FROM release_checker_config WHERE id=1"
+    ).fetchone()
+    conn.close()
+    return {
+        "enabled": bool(r[0]), "interval_seconds": int(r[1] or 21600),
+        "last_run_at": float(r[2] or 0), "next_run_at": float(r[3] or 0),
+        "active_run_id": r[4] or "", "current_title_idx": int(r[5] or 0),
+        "current_bot": r[6] or "", "current_page": int(r[7] or 1),
+    }
+
+def _rc_update_cfg(**kwargs):
+    if not kwargs:
+        return
+    cols = ", ".join(f"{k}=?" for k in kwargs)
+    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+    conn.execute(f"UPDATE release_checker_config SET {cols} WHERE id=1", list(kwargs.values()))
+    conn.commit()
+    conn.close()
+
+def _parse_size_bytes(text: str) -> int:
+    m = re.search(r"\b(\d+(?:\.\d+)?)\s*(GB|MB)\b", text or "", re.I)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    return int(val * (1024 ** 3 if m.group(2).upper() == "GB" else 1024 ** 2))
+
+async def _rc_fetch_verified_new_movies(limit: int = 30) -> list:
+    if not TMDB_API_KEY:
+        return []
+    today = current_utc_date_str()
+    cur_yr = current_utc_year()
+    urls = [
+        f"https://api.themoviedb.org/3/movie/now_playing?api_key={TMDB_API_KEY}&language=en-US&page=1",
+        f"https://api.themoviedb.org/3/discover/movie?api_key={TMDB_API_KEY}&language=en-US&sort_by=primary_release_date.desc"
+        f"&primary_release_date.lte={today}&primary_release_year={cur_yr}&vote_count.gte=25&page=1",
+    ]
+    seen_ids, out = set(), []
+    async with aiohttp.ClientSession() as session:
+        for url in urls:
+            async with TMDB_SEMAPHORE:
+                try:
+                    async with session.get(url, timeout=8) as r:
+                        if r.status != 200:
+                            continue
+                        for it in ((await r.json()).get("results") or []):
+                            tid = it.get("id")
+                            rel = (it.get("release_date") or "").strip()
+                            title = (it.get("title") or "").strip()
+                            if not tid or tid in seen_ids or not title or len(rel) < 10 or rel > today:
+                                continue
+                            seen_ids.add(tid)
+                            out.append({"tmdb_id": int(tid), "title": title, "year": int(rel[:4]), "release_date": rel})
+                except Exception:
+                    pass
+    return out[:limit]
+
+async def _rc_search_bot_all_pages(bot_username: str, title: str, year: int, max_pages: int = 15) -> list:
+    """Searches a healthy resource bot and inspects EVERY results page (not just page 1)."""
+    candidates = []
+    try:
+        bot_ent = await client.get_entity(bot_username)
+    except Exception:
+        record_bot_outcome(bot_username, "movie", success=False)
+        return candidates
+
+    last_msgs = await client.get_messages(bot_ent, limit=1)
+    min_id = last_msgs[0].id if last_msgs else 0
+    await client.send_message(bot_ent, f"{title} {year}")
+    await asyncio.sleep(3.5)
+
+    resp_msg = None
+    async for m in client.iter_messages(bot_ent, min_id=min_id, limit=8):
+        if not m.out and (m.buttons or m.text):
+            resp_msg = m
+            break
+    if not resp_msg:
+        record_bot_outcome(bot_username, "movie", success=False)
+        return candidates
+
+    seen_page_sigs = set()
+    page = 1
+    while page <= max_pages and resp_msg and not RELEASE_CHECK_STOP:
+        raw_rows = resp_msg.buttons or []
+        page_sig = hashlib.sha1(
+            ((resp_msg.text or "") + "|" + "|".join((b.text or "") for r in raw_rows for b in r)).encode()
+        ).hexdigest()
+        if page_sig in seen_page_sigs:
+            break
+        seen_page_sigs.add(page_sig)
+
+        next_btn = None
+        for row in raw_rows:
+            for b in row:
+                bt = (getattr(b, "text", "") or "").strip()
+                if not bt:
+                    continue
+                low_bt = bt.lower()
+                if any(ad in low_bt for ad in AD_PROMO_WORDS):
+                    continue
+                if NEXT_PAGE_BTN_RE.match(bt) or ("next" in low_bt and len(bt) <= 14):
+                    next_btn = b
+                    continue
+                if score_title_match(bt, title, target_year=year, expected_media_type="movie") < 65.0:
+                    continue
+                qd = parse_quality_descriptor(bt)
+                if not qd:
+                    continue
+                if qd.get("source") in ("CAM", "HDTS") or not _is_allowed_resolution(qd.get("resolution", "")) or not _is_allowed_codec(bt):
+                    continue
+                candidates.append({
+                    "bot": bot_username,
+                    "page": page,
+                    "btn_text": bt,
+                    "btn_url": _chcrawl_btn_url(b),
+                    "resolution": qd.get("resolution") or "STD",
+                    "codec": qd.get("codec") or "x264",
+                    "source": qd.get("source") or "",
+                    "languages": qd.get("languages") or ["English"],
+                    "audio_tier": qd.get("audio_tier", 1),
+                    "variant_key": qd.get("variant_key") or "STD",
+                    "size_bytes": _parse_size_bytes(bt),
+                    "rank": qd.get("rank", 0),
+                })
+
+        if not next_btn:
+            break
+        try:
+            await asyncio.wait_for(next_btn.click(), timeout=8.0)
+            await asyncio.sleep(2.2)
+            refreshed = await client.get_messages(bot_ent, ids=resp_msg.id)
+            if refreshed:
+                resp_msg = refreshed
+            page += 1
+            _rc_update_cfg(current_page=page)
+        except FloodWaitError:
+            record_bot_outcome(bot_username, "movie", success=False, rate_limited=True)
+            break
+        except Exception:
+            break
+
+    if candidates:
+        record_bot_outcome(bot_username, "movie", success=True)
+    return candidates
+
+def _select_approved_unique_candidates(clean_title: str, all_cands: list) -> list:
+    best_per_bucket = {}
+    for c in all_cands:
+        b_key, _, _ = canonical_quality_bucket(c["variant_key"], c["resolution"])
+        if is_already_in_any_channel(clean_title, "MOVIE", b_key, min_audio_tier=c["audio_tier"]):
+            continue
+        prev = best_per_bucket.get(b_key)
+        c_score = (c["rank"], c["audio_tier"], -(c["size_bytes"] or 9_999_999_999))
+        if prev is None or c_score > prev[0]:
+            best_per_bucket[b_key] = (c_score, b_key, c)
+    return [(b_key, c) for _, b_key, c in best_per_bucket.values()]
+
+async def run_release_checker_cycle(force_new_run: bool = False):
+    global RELEASE_CHECK_RUNNING, RELEASE_CHECK_STOP
+    if RELEASE_CHECK_RUNNING:
+        return
+    RELEASE_CHECK_RUNNING, RELEASE_CHECK_STOP = True, False
+    try:
+        cfg = _rc_get_cfg()
+        run_id = cfg["active_run_id"]
+        conn = sqlite3.connect("storage_index.db", timeout=30.0)
+        pending_rows = []
+        if run_id and not force_new_run:
+            pending_rows = conn.execute(
+                "SELECT idx, tmdb_id, official_title, release_year FROM release_checker_queue "
+                "WHERE run_id=? AND status IN ('pending', 'in_progress') ORDER BY idx ASC",
+                (run_id,),
+            ).fetchall()
+
+        if not pending_rows:
+            movies = await _rc_fetch_verified_new_movies(limit=30)
+            run_id = f"rc_{int(time.time())}"
+            for idx, mv in enumerate(movies, 1):
+                conn.execute(
+                    "INSERT OR REPLACE INTO release_checker_queue (run_id, idx, tmdb_id, official_title, release_year, status, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                    (run_id, idx, mv["tmdb_id"], mv["title"], mv["year"], time.time()),
+                )
+            conn.commit()
+            pending_rows = [(i, m["tmdb_id"], m["title"], m["year"]) for i, m in enumerate(movies, 1)]
+            _rc_update_cfg(active_run_id=run_id, current_title_idx=0, current_bot="", current_page=1)
+        conn.close()
+
+        healthy_bots = get_all_healthy_search_bots("movie")
+        if not healthy_bots:
+            await client.send_message("me", "⚠️ <b>Release Checker:</b> No healthy search bots available.", parse_mode="HTML")
+            return
+
+        total_approved, skipped_stored = 0, 0
+        for idx, _tmdb_id, title, year in pending_rows:
+            if RELEASE_CHECK_STOP:
+                break
+            ct = normalize_title_key(title)
+            _rc_update_cfg(current_title_idx=idx)
+
+            have_res = get_existing_resolutions(ct, "MOVIE")
+            if {"720P", "1080P"}.issubset(have_res):
+                skipped_stored += 1
+                conn = sqlite3.connect("storage_index.db", timeout=30.0)
+                conn.execute("UPDATE release_checker_queue SET status='already_stored', updated_at=? WHERE run_id=? AND idx=?", (time.time(), run_id, idx))
+                conn.commit()
+                conn.close()
+                continue
+
+            all_cands = []
+            for bot_u in healthy_bots:
+                if RELEASE_CHECK_STOP:
+                    break
+                _rc_update_cfg(current_bot=bot_u, current_page=1)
+                all_cands.extend(await _rc_search_bot_all_pages(bot_u, title, year, max_pages=15))
+                await asyncio.sleep(1.5)
+
+            approved = _select_approved_unique_candidates(ct, all_cands)
+            meta = await fetch_meta(title, target_year=year, force_type="movie")
+            cat = detect_category(title, "", meta)
+            dest_ch = await get_or_create_genre_channel(cat)
+            delivery_bot = pick_bot_for_role("movies")
+
+            sent_now = 0
+            for b_key, cand in approved:
+                if RELEASE_CHECK_STOP:
+                    break
+                dl = _chcrawl_parse_bot_deeplink(cand["btn_url"]) if cand["btn_url"] else None
+                if dl:
+                    res = await _chcrawl_collect_from_store_bot(
+                        dl["bot"], dl["payload"], meta, meta.get("public_title") or title, dest_ch,
+                        default_season="MOVIE", force_movie=True,
+                    )
+                    sent_now += int(res.get("copied", 0))
+                else:
+                    TITLE_QUEUE.append((
+                        {
+                            "raw": f"{title} {year} {b_key}", "title": title, "year": year,
+                            "media_type": "movie", "quality_pref": cand["resolution"],
+                            "preferred_bot": cand["bot"], "delivery_bot": delivery_bot.get("username", ""),
+                            "manual": False,
+                        },
+                        False,
+                    ))
+                    sent_now += 1
+                await asyncio.sleep(1.2)
+
+            if TITLE_QUEUE and not CURRENT_PIPELINE_ACTIVE:
+                asyncio.create_task(process_queue())
+
+            total_approved += sent_now
+            conn = sqlite3.connect("storage_index.db", timeout=30.0)
+            conn.execute(
+                "UPDATE release_checker_queue SET status='done', approved_count=?, updated_at=? WHERE run_id=? AND idx=?",
+                (sent_now, time.time(), run_id, idx),
+            )
+            conn.commit()
+            conn.close()
+
+        if not RELEASE_CHECK_STOP:
+            now = time.time()
+            _rc_update_cfg(last_run_at=now, next_run_at=now + cfg["interval_seconds"], active_run_id="", current_bot="", current_page=1)
+            await client.send_message(
+                "me",
+                f"🎬 <b>6h Release Checker Completed</b>\n"
+                f"• <b>Checked:</b> <code>{len(pending_rows)}</code> releases | <b>Already Stored:</b> <code>{skipped_stored}</code>\n"
+                f"• <b>Approved &amp; Routed:</b> <code>{total_approved}</code> | <b>Healthy Bots:</b> <code>{len(healthy_bots)}</code>",
+                parse_mode="HTML",
+            )
+    except asyncio.CancelledError:
+        pass
+    finally:
+        RELEASE_CHECK_RUNNING = False
+
+async def release_checker_scheduler_loop():
+    await asyncio.sleep(15.0)
+    while True:
+        try:
+            cfg = _rc_get_cfg()
+            if cfg["enabled"] and not RELEASE_CHECK_RUNNING:
+                if cfg["active_run_id"] or time.time() >= cfg["next_run_at"]:
+                    await run_release_checker_cycle(force_new_run=False)
+        except Exception as e:
+            print(f"⚠️ release_checker_scheduler_loop error: {redact_secrets(e)}")
+        await asyncio.sleep(60.0)
+
+async def _execute_channel_wipe(targets: list, include_index: bool = False) -> str:
+    total_deleted = 0
+    lines = ["🧹 <b>Channel Wipe Report</b>"]
+    ich = SERIES_INDEX_CHANNEL or load_all_channels_from_db().get("series_index", 0)
+
+    for cid, name in targets:
+        if not include_index and (cid == ich or cid == BANNER_CHANNEL_ID):
+            lines.append(f"🛡️ Skipped protected channel <b>{name}</b>")
+            continue
+
+        msg_ids = []
+        try:
+            async for m in client.iter_messages(cid, limit=None):
+                msg_ids.append(m.id)
+        except Exception as e:
+            lines.append(f"⚠️ <b>{name}</b>: read failed (<code>{redact_secrets(e)[:100]}</code>)")
+            continue
+
+        ch_deleted = 0
+        for i in range(0, len(msg_ids), 100):
+            batch = msg_ids[i:i + 100]
+            while True:
+                try:
+                    await client.delete_messages(cid, batch)
+                    ch_deleted += len(batch)
+                    break
+                except FloodWaitError as fw:
+                    await asyncio.sleep(min(fw.seconds + 3, 60))
+                except Exception:
+                    break
+            await asyncio.sleep(0.5)
+
+        conn = sqlite3.connect("storage_index.db", timeout=30.0)
+        conn.execute("DELETE FROM indexed_files_v4 WHERE channel_id=?", (cid,))
+        conn.execute("DELETE FROM media_mirror WHERE channel_id=?", (cid,))
+        conn.execute("DELETE FROM synced_to_web_bot WHERE channel_id=?", (cid,))
+        conn.execute("DELETE FROM pending_button_repairs WHERE channel_id=?", (cid,))
+        conn.execute("DELETE FROM channel_scan_state WHERE channel_id=?", (cid,))
+        conn.execute("UPDATE storage_channels SET last_scanned_message_id=0, last_full_scan_at=0 WHERE channel_id=?", (cid,))
+        if cid == ich:
+            conn.execute("DELETE FROM series_index_cards")
+            conn.execute("DELETE FROM series_bot_assignments")
+        conn.commit()
+        conn.close()
+
+        total_deleted += ch_deleted
+        lines.append(f"🗑️ <b>{name}</b> (<code>{cid}</code>): wiped <code>{ch_deleted}</code> msg(s) + cleared DB")
+
+    lines.append(f"\n🏁 <b>Total Wiped:</b> <code>{total_deleted}</code> msg(s) across <code>{len(targets)}</code> channel(s).")
+    return "\n".join(lines)
+
 @client.on(events.NewMessage(chats="me"))
 async def _advanced_manual_commands_router(event):
+    global RELEASE_CHECK_STOP, PENDING_WIPE_CONFIRM
     raw = (event.raw_text or "").strip()
+    if raw.startswith(". "):
+        raw = "." + raw[2:].lstrip()
     if not raw.startswith("."):
         return
+    low_raw = re.sub(r"\s+", " ", raw.lower()).strip()
+    alias_rewrites = {
+        ".webgetall": ".webget all",
+        ".web get all": ".webget all",
+        ".tvgetall": ".tvget all",
+        ".tv get all": ".tvget all",
+        ".animegetall": ".animeget all",
+        ".anime get all": ".animeget all",
+        ".chgetall": ".chget all",
+    }
+    if low_raw in alias_rewrites:
+        raw = alias_rewrites[low_raw]
+
     parts = raw.split(None, 1)
     cmd = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd in (".releasecheck", ".rc"):
+        sub = arg.lower().strip()
+        if sub == "on":
+            RELEASE_CHECK_STOP = False
+            _rc_update_cfg(enabled=1, next_run_at=time.time() + 5)
+            await client.send_message("me", "✅ <b>6-Hour Release Checker: ON</b> (checkpoint-persistent).", parse_mode="HTML")
+        elif sub == "off":
+            RELEASE_CHECK_STOP = True
+            _rc_update_cfg(enabled=0)
+            await client.send_message("me", "🛑 <b>6-Hour Release Checker: OFF</b> (progress saved).", parse_mode="HTML")
+        elif sub == "now":
+            RELEASE_CHECK_STOP = False
+            _register_bg_task("releasecheck", run_release_checker_cycle(force_new_run=True))
+            await client.send_message("me", "🚀 <b>Release Checker started immediately.</b>", parse_mode="HTML")
+        else:
+            c = _rc_get_cfg()
+            nxt = datetime.fromtimestamp(c["next_run_at"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC") if c["next_run_at"] else "Not scheduled"
+            await client.send_message(
+                "me",
+                f"🎬 <b>Release Checker Status</b>\n"
+                f"• <b>Enabled:</b> <code>{'ON' if c['enabled'] else 'OFF'}</code> | <b>Running:</b> <code>{'YES' if RELEASE_CHECK_RUNNING else 'NO'}</code>\n"
+                f"• <b>Interval:</b> <code>{c['interval_seconds'] // 3600}h</code> | <b>Next:</b> <code>{nxt}</code>\n"
+                f"• <b>Checkpoint:</b> Run <code>{c['active_run_id'] or 'None'}</code> | Title #<code>{c['current_title_idx']}</code> | Bot <code>{c['current_bot'] or '-'}</code> (p.{c['current_page']})\n"
+                f"• <b>Usage:</b> <code>.releasecheck on|off|now|status</code>",
+                parse_mode="HTML",
+            )
+        raise events.StopPropagation
+
+    if cmd == ".fixbuttons":
+        target_b = arg or "all"
+        await client.send_message("me", f"🔘 <b>Backfilling missing inline buttons:</b> <code>{target_b}</code>...", parse_mode="HTML")
+        async def _run_fixbuttons():
+            rep = await backfill_missing_buttons(target_b)
+            await client.send_message("me", rep, parse_mode="HTML")
+        _register_bg_task("fixbuttons", _run_fixbuttons())
+        raise events.StopPropagation
+
+    if cmd in (".wipechannel", ".wipeall"):
+        include_index = "--include-index" in arg.lower()
+        clean_arg = re.sub(r"--include-index", "", arg, flags=re.I).strip()
+        if cmd == ".wipechannel":
+            if not clean_arg:
+                await client.send_message("me", "Usage: <code>.wipechannel &lt;channel_name_or_id&gt;</code>", parse_mode="HTML")
+                raise events.StopPropagation
+            ms = await resolve_dialog_or_channel(clean_arg)
+            if not ms:
+                await client.send_message("me", f"⚠️ Channel not found: <code>{clean_arg}</code>", parse_mode="HTML")
+                raise events.StopPropagation
+            targets = [(int(ms[0][1]), ms[0][2])]
+        else:
+            ich = SERIES_INDEX_CHANNEL or load_all_channels_from_db().get("series_index", 0)
+            targets = [(int(r[0]), r[1] or str(r[0])) for r in get_all_registered_storage_channels(include_disabled=False)]
+            if include_index and ich:
+                targets.append((int(ich), "Series Index Cards"))
+
+        tok = hashlib.sha1(f"wipe:{time.time()}:{len(targets)}".encode()).hexdigest()[:6].upper()
+        PENDING_WIPE_CONFIRM = {"token": tok, "targets": targets, "include_index": include_index, "expires_at": time.time() + 90.0}
+        preview = ", ".join(f"<code>{n}</code>" for _, n in targets[:10]) + (f" (+{len(targets) - 10} more)" if len(targets) > 10 else "")
+        await client.send_message(
+            "me",
+            f"⚠️ <b>CONFIRM CHANNEL WIPE (IRREVERSIBLE)</b>\n"
+            f"• <b>Targets ({len(targets)}):</b> {preview}\n"
+            f"• <b>Index/Posters:</b> <code>{'INCLUDED' if include_index else 'PROTECTED'}</code>\n\n"
+            f"Send <code>.confirmwipe {tok}</code> within <b>90s</b> or <code>.cancelwipe</code>.",
+            parse_mode="HTML",
+        )
+        raise events.StopPropagation
+
+    if cmd == ".confirmwipe":
+        if not PENDING_WIPE_CONFIRM or time.time() > PENDING_WIPE_CONFIRM["expires_at"]:
+            PENDING_WIPE_CONFIRM = None
+            await client.send_message("me", "⚠️ No active wipe confirmation (or expired).", parse_mode="HTML")
+            raise events.StopPropagation
+        if arg.strip().upper() != PENDING_WIPE_CONFIRM["token"]:
+            await client.send_message("me", "⛔ Invalid confirmation token.", parse_mode="HTML")
+            raise events.StopPropagation
+        plan = PENDING_WIPE_CONFIRM
+        PENDING_WIPE_CONFIRM = None
+        await client.send_message("me", f"🧹 <b>Wiping <code>{len(plan['targets'])}</code> channel(s)...</b>", parse_mode="HTML")
+        async def _run_wipe():
+            await client.send_message("me", await _execute_channel_wipe(plan["targets"], include_index=plan["include_index"]), parse_mode="HTML")
+        _register_bg_task("wipe", _run_wipe())
+        raise events.StopPropagation
+
+    if cmd == ".cancelwipe":
+        PENDING_WIPE_CONFIRM = None
+        await client.send_message("me", "✅ Channel wipe canceled.", parse_mode="HTML")
+        raise events.StopPropagation
+
 
     if cmd in (".cmdhelp", ".help"):
         await client.send_message("me", ADV_CMD_HELP, parse_mode="HTML")
@@ -6846,6 +7695,8 @@ async def init_all_delivery_bots():
                 pass
     for cid in set(load_all_channels_from_db().values()):
         await promote_all_bots_in_channel(cid)
+    asyncio.create_task(button_repair_worker())
+    asyncio.create_task(release_checker_scheduler_loop())
 
 # ============================================================================
 # 6B. @BACKROOMSTOREBOT — MULTI-FILE/SERIES BATCH UPLOADER & LIVE EDIT STUDIO
