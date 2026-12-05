@@ -826,6 +826,16 @@ def init_storage_db():
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS series_episode_titles (
+            slug_key TEXT NOT NULL,
+            season_code TEXT NOT NULL,
+            ep_num INTEGER NOT NULL,
+            ep_title TEXT NOT NULL,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (slug_key, season_code, ep_num)
+        )
+    """)
     for k, cid in DEFAULT_CHANNELS.items():
         conn.execute("INSERT OR IGNORE INTO dynamic_channels (cat_key, channel_id, title) VALUES (?, ?, ?)", (k, cid, k.upper()))
         if k != "series_index" and cid:
@@ -1613,6 +1623,104 @@ async def resolve_legit_arc_for_episode(pub_title: str, ep_tag: str, meta: dict 
         force_rebuild=False, meta_override=meta, is_anime_hint=is_anime,
     )
     return lookup_episode_arc_label(slug, sc, ep_num, arcs_cache=arcs)
+
+EP_TITLE_FETCHED = set()  # (slug, season_code, page_bucket) fetched this boot
+GENERIC_EP_TITLE_RE = re.compile(r"^(?:episode\s*0*\d+|ep\.?\s*0*\d+|tba|tbd|untitled|part\s*\d+|\d+)$", re.I)
+
+def lookup_episode_title(slug_key: str, season_code: str, ep_num: int) -> str:
+    if not slug_key or not ep_num or ep_num <= 0:
+        return ""
+    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+    row = conn.execute(
+        "SELECT ep_title FROM series_episode_titles WHERE slug_key=? AND season_code=? AND ep_num=?",
+        (slug_key, (season_code or "S01").upper(), int(ep_num)),
+    ).fetchone()
+    conn.close()
+    val = (row[0] if row else "").strip()
+    return "" if (not val or GENERIC_EP_TITLE_RE.fullmatch(val)) else val
+
+async def ensure_season_episode_titles(
+    slug_key: str,
+    season_code: str,
+    pub_title: str,
+    ep_num: int = 1,
+    meta: dict = None,
+    is_anime_hint: bool = False,
+    force_refresh: bool = False,
+) -> int:
+    """Fetches official episode titles for the entire season (1 TMDB call, or exact Jikan 100-ep page) and caches them in SQLite."""
+    sc = (season_code or "S01").upper()
+    s_num = int(sc[1:]) if len(sc) >= 2 and sc[1:].isdigit() else 1
+    page_bucket = max(1, ((max(1, int(ep_num)) - 1) // 100) + 1)
+
+    if not force_refresh and (slug_key, sc, page_bucket) in EP_TITLE_FETCHED:
+        return 0
+    EP_TITLE_FETCHED.add((slug_key, sc, page_bucket))
+
+    meta = meta or await fetch_meta(pub_title, force_type="series")
+    clean_pub = meta.get("public_title") or pub_title
+    is_anime = bool(is_anime_hint or detect_category(clean_pub, "", meta) == "anime")
+    fetched = {}
+
+    async with aiohttp.ClientSession() as session:
+        # 1. Primary: Official TMDB Season Episode List (returns all episodes in 1 call)
+        if meta.get("tmdb_id"):
+            sd = await _tmdb_api_get_json(session, f"/tv/{int(meta['tmdb_id'])}/season/{s_num}?language=en-US")
+            for ep in ((sd or {}).get("episodes") or []):
+                en = ep.get("episode_number")
+                nm = (ep.get("name") or "").strip()
+                if str(en or "").isdigit() and nm and not GENERIC_EP_TITLE_RE.fullmatch(nm):
+                    fetched[int(en)] = nm[:110]
+
+        # 2. Anime fallback (or if TMDB lacked this episode number, e.g., absolute-numbered long anime)
+        if is_anime and (not fetched or int(ep_num) not in fetched):
+            try:
+                async with session.get(
+                    f"https://api.jikan.moe/v4/anime?q={quote_plus(clean_pub)}&limit=3&sfw=true",
+                    timeout=7,
+                ) as sr:
+                    if sr.status == 200:
+                        hits = (await sr.json()).get("data") or []
+                        mal_id = hits[0].get("mal_id") if hits else None
+                        if mal_id:
+                            async with session.get(
+                                f"https://api.jikan.moe/v4/anime/{mal_id}/episodes?page={page_bucket}",
+                                timeout=8,
+                            ) as er:
+                                if er.status == 200:
+                                    for ep in ((await er.json()).get("data") or []):
+                                        en = ep.get("mal_id")
+                                        nm = (ep.get("title") or ep.get("title_romanji") or "").strip()
+                                        if str(en or "").isdigit() and nm and not GENERIC_EP_TITLE_RE.fullmatch(nm):
+                                            fetched.setdefault(int(en), nm[:110])
+            except Exception:
+                pass
+
+    if not fetched:
+        return 0
+
+    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+    conn.executemany(
+        "INSERT OR REPLACE INTO series_episode_titles (slug_key, season_code, ep_num, ep_title, updated_at) "
+        "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
+        [(slug_key, sc, en, nm) for en, nm in fetched.items()],
+    )
+    conn.commit()
+    conn.close()
+    return len(fetched)
+
+async def resolve_episode_title(pub_title: str, ep_tag: str, meta: dict = None, is_anime_hint: bool = False) -> str:
+    m = re.match(r"^(S\d{2})E(\d{1,4})$", (ep_tag or "").upper().strip())
+    if not m or not pub_title:
+        return ""
+    sc, ep_num = m.group(1), int(m.group(2))
+    slug = make_slug_key(normalize_title_key(pub_title))
+
+    cached = lookup_episode_title(slug, sc, ep_num)
+    if cached:
+        return cached
+    await ensure_season_episode_titles(slug, sc, pub_title, ep_num=ep_num, meta=meta, is_anime_hint=is_anime_hint)
+    return lookup_episode_title(slug, sc, ep_num)
 
 
 def get_season_messages_for_slug(slug_key: str, season_prefix: str, variant_filter: str = None, start_ep: int = 0, end_ep: int = 0, include_meta: bool = False) -> list:
@@ -2747,8 +2855,9 @@ def build_clean_episode_caption(
     is_anime: bool = False,
     arc_title: str = "",
     raw_caption: str = "",
+    ep_title: str = "",
 ) -> str:
-    """Exact reference format in monospace font + legit Story Arc line underneath when verified."""
+    """Monospace reference caption: release filename + unique official Episode Title + verified Arc title."""
     rel_fn = _build_release_filename(
         pub_title=pub_title,
         ep_tag=ep_tag,
@@ -2756,13 +2865,24 @@ def build_clean_episode_caption(
         raw_cap=f"{raw_caption} {res_tag} {codec}",
         sp={"raw_quality": res_tag},
     )
-    if not arc_title and pub_title and ep_tag and ep_tag != "MOVIE":
+    ep_num = 0
+    if pub_title and ep_tag and ep_tag != "MOVIE":
         m_ep = re.match(r"^(S\d{2})E(\d{1,4})$", ep_tag.upper().strip())
         if m_ep:
-            arc_title = lookup_episode_arc_label(make_slug_key(normalize_title_key(pub_title)), m_ep.group(1), int(m_ep.group(2)))
+            sc_l, ep_num = m_ep.group(1), int(m_ep.group(2))
+            slug_l = make_slug_key(normalize_title_key(pub_title))
+            if not ep_title:
+                ep_title = lookup_episode_title(slug_l, sc_l, ep_num) or extract_exact_episode_title(raw_fn, pub_title)
+            if not arc_title:
+                arc_title = lookup_episode_arc_label(slug_l, sc_l, ep_num)
+
+    lines = [f"<code>{_esc_html(rel_fn)}</code>"]
+    if ep_title and not GENERIC_EP_TITLE_RE.fullmatch(ep_title.strip()):
+        ep_lbl = f"Ep {ep_num}: {ep_title}" if ep_num > 0 else ep_title
+        lines.append(f"<code>{_esc_html(ep_lbl)}</code>")
     if arc_title:
-        return f"<code>{_esc_html(rel_fn)}</code>\n<code>Arc: {_esc_html(arc_title)}</code>"
-    return f"<code>{_esc_html(rel_fn)}</code>"
+        lines.append(f"<code>Arc: {_esc_html(arc_title)}</code>")
+    return "\n".join(lines)
 
 def build_final_caption(
     filename,
@@ -4842,8 +4962,12 @@ async def _handle_delivery_callback(session: aiohttp.ClientSession, tok: str, bu
         dl_meta = await fetch_meta(title_display, force_type="series")
         is_anime_dl = detect_category(title_display, "", dl_meta) == "anime"
         avail_dl_eps = get_season_episode_numbers(slug, sc)
+        if avail_dl_eps:
+            await ensure_season_episode_titles(
+                slug, sc, title_display, ep_num=max(avail_dl_eps), meta=dl_meta, is_anime_hint=is_anime_dl
+            )
         if is_anime_dl or len(avail_dl_eps) >= 16 or (start_ep and end_ep):
-            arcs_dl = await get_or_build_season_arcs(slug, sc, title_display, avail_dl_eps, meta_override=dl_meta)
+            arcs_dl = await get_or_build_season_arcs(slug, sc, title_display, avail_dl_eps, meta_override=dl_meta, is_anime_hint=is_anime_dl)
 
     for row in rows:
         sch, sm, ep_c, b_key_c, rt_c = row[:5]
@@ -6232,7 +6356,9 @@ async def _chcrawl_ingest_single_media(
         return "skipped", ""
 
     if ep_tag and ep_tag != "MOVIE":
-        await resolve_legit_arc_for_episode(pub_title, ep_tag, meta=meta)
+        is_an_m = detect_category(pub_title, "", meta) == "anime"
+        await resolve_episode_title(pub_title, ep_tag, meta=meta, is_anime_hint=is_an_m)
+        await resolve_legit_arc_for_episode(pub_title, ep_tag, meta=meta, is_anime_hint=is_an_m)
     final_cap = build_final_caption(raw_fn or rfn, raw_txt, meta, sz, ep_tag, duration_seconds=dur_sec)
     try:
         sent = await publish_file_with_green_buttons(
@@ -6683,7 +6809,9 @@ async def _chcrawl_crawl_single_show(
                 continue
 
             if ep_tag and ep_tag != "MOVIE":
-                await resolve_legit_arc_for_episode(pub_title, ep_tag, meta=meta, is_anime_hint=(cat == "anime" or skind == "anime"))
+                an_flag = (cat == "anime" or skind == "anime")
+                await resolve_episode_title(pub_title, ep_tag, meta=meta, is_anime_hint=an_flag)
+                await resolve_legit_arc_for_episode(pub_title, ep_tag, meta=meta, is_anime_hint=an_flag)
             dur_sec = int(getattr(m.file, "duration", 0) or 0) if m.file else 0
             final_cap = build_final_caption(raw_fn or rfn, raw_txt, meta, sz, ep_tag, duration_seconds=dur_sec)
             sent = None
@@ -7832,6 +7960,12 @@ async def _advanced_manual_commands_router(event):
                     by_season.setdefault(sc_r, []).append(episode_num_from_tag(r[2]))
                 for sc_r, eps_l in by_season.items():
                     ARC_RESOLVE_TRIED.discard((slug, sc_r))
+                    for pb in {max(1, ((max(1, e) - 1) // 100) + 1) for e in eps_l}:
+                        EP_TITLE_FETCHED.discard((slug, sc_r, pb))
+                        await ensure_season_episode_titles(
+                            slug, sc_r, pub, ep_num=((pb - 1) * 100) + 1,
+                            meta=meta_a, is_anime_hint=is_an, force_refresh=True,
+                        )
                     await get_or_build_season_arcs(
                         slug, sc_r, pub, list(range(1, max(eps_l) + 1)),
                         force_rebuild=True, meta_override=meta_a, is_anime_hint=is_an,
