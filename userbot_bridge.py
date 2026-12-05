@@ -7145,37 +7145,95 @@ async def release_checker_scheduler_loop():
             print(f"⚠️ release_checker_scheduler_loop error: {redact_secrets(e)}")
         await asyncio.sleep(60.0)
 
-async def _execute_channel_wipe(targets: list, include_index: bool = False) -> str:
+async def _execute_channel_wipe(targets: list, include_index: bool = False, status_msg=None) -> list:
     total_deleted = 0
     lines = ["🧹 <b>Channel Wipe Report</b>"]
     ich = SERIES_INDEX_CHANNEL or load_all_channels_from_db().get("series_index", 0)
+    total_ch = len(targets)
+    dialogs_refreshed = False
 
-    for cid, name in targets:
-        if not include_index and (cid == ich or cid == BANNER_CHANNEL_ID):
-            lines.append(f"🛡️ Skipped protected channel <b>{name}</b>")
-            continue
-
-        msg_ids = []
+    async def _edit_progress(txt: str):
+        if not status_msg:
+            return
         try:
-            async for m in client.iter_messages(cid, limit=None):
-                msg_ids.append(m.id)
-        except Exception as e:
-            lines.append(f"⚠️ <b>{name}</b>: read failed (<code>{redact_secrets(e)[:100]}</code>)")
+            await status_msg.edit(txt, parse_mode="HTML")
+        except Exception:
+            pass
+
+    for idx, (cid, name) in enumerate(targets, 1):
+        safe_name = _esc_html(name or str(cid))
+        if not include_index and (cid == ich or cid == BANNER_CHANNEL_ID):
+            lines.append(f"🛡️ Skipped protected: <b>{safe_name}</b>")
             continue
+
+        await _edit_progress(
+            f"🧹 <b>Wiping Channel <code>{idx}/{total_ch}</code>:</b> <b>{safe_name}</b>\n"
+            f"• <b>Deleted so far:</b> <code>{total_deleted}</code> msg(s)..."
+        )
+
+        try:
+            peer = await client.get_input_entity(cid)
+        except Exception:
+            if not dialogs_refreshed:
+                try:
+                    await client.get_dialogs(limit=None)
+                    dialogs_refreshed = True
+                except Exception:
+                    pass
+            try:
+                peer = await client.get_input_entity(cid)
+            except Exception as e:
+                lines.append(f"⚠️ <b>{safe_name}</b>: unreachable (<code>{_esc_html(redact_secrets(e)[:80])}</code>)")
+                continue
 
         ch_deleted = 0
-        for i in range(0, len(msg_ids), 100):
-            batch = msg_ids[i:i + 100]
-            while True:
+        ch_err = ""
+        batch = []
+
+        async def _flush_delete_batch(ids_batch: list):
+            nonlocal ch_deleted, total_deleted, ch_err
+            if not ids_batch:
+                return
+            for _ in range(3):
                 try:
-                    await client.delete_messages(cid, batch)
-                    ch_deleted += len(batch)
-                    break
+                    await client.delete_messages(peer, ids_batch)
+                    ch_deleted += len(ids_batch)
+                    total_deleted += len(ids_batch)
+                    return
                 except FloodWaitError as fw:
-                    await asyncio.sleep(min(fw.seconds + 3, 60))
-                except Exception:
-                    break
-            await asyncio.sleep(0.5)
+                    wait_s = min(fw.seconds + 3, 60)
+                    await _edit_progress(
+                        f"⏳ <b>FloodWait ({wait_s}s)</b> on <b>{safe_name}</b> (<code>{idx}/{total_ch}</code>)\n"
+                        f"• <b>Deleted so far:</b> <code>{total_deleted}</code> msg(s)"
+                    )
+                    await asyncio.sleep(wait_s)
+                except Exception as e:
+                    ch_err = redact_secrets(e)[:90]
+                    return
+
+        try:
+            async for m in client.iter_messages(peer, limit=None):
+                if m.id <= 1:
+                    continue  # skip channel creation service message
+                batch.append(m.id)
+                if len(batch) >= 100:
+                    await _flush_delete_batch(batch)
+                    batch.clear()
+                    if ch_err:
+                        break
+                    if ch_deleted % 500 == 0:
+                        await _edit_progress(
+                            f"🧹 <b>Wiping <code>{idx}/{total_ch}</code>:</b> <b>{safe_name}</b>\n"
+                            f"• <b>This channel:</b> <code>{ch_deleted}</code> | <b>Total:</b> <code>{total_deleted}</code>"
+                        )
+                    await asyncio.sleep(0.45)
+            if batch and not ch_err:
+                await _flush_delete_batch(batch)
+        except FloodWaitError as fw:
+            await asyncio.sleep(min(fw.seconds + 3, 60))
+            ch_err = f"FloodWait({fw.seconds}s)"
+        except Exception as e:
+            ch_err = redact_secrets(e)[:90]
 
         conn = sqlite3.connect("storage_index.db", timeout=30.0)
         conn.execute("DELETE FROM indexed_files_v4 WHERE channel_id=?", (cid,))
@@ -7190,11 +7248,23 @@ async def _execute_channel_wipe(targets: list, include_index: bool = False) -> s
         conn.commit()
         conn.close()
 
-        total_deleted += ch_deleted
-        lines.append(f"🗑️ <b>{name}</b> (<code>{cid}</code>): wiped <code>{ch_deleted}</code> msg(s) + cleared DB")
+        err_tag = f" ⚠️ <code>{_esc_html(ch_err)}</code>" if ch_err else ""
+        lines.append(f"🗑️ <b>{safe_name}</b>: <code>{ch_deleted}</code> wiped{err_tag}")
+        await asyncio.sleep(0.3)
 
-    lines.append(f"\n🏁 <b>Total Wiped:</b> <code>{total_deleted}</code> msg(s) across <code>{len(targets)}</code> channel(s).")
-    return "\n".join(lines)
+    lines.append(f"\n🏁 <b>Total Wiped:</b> <code>{total_deleted}</code> msg(s) across <code>{total_ch}</code> channel(s).")
+
+    # Split into Telegram-safe chunks (<3800 chars each)
+    chunks, cur = [], ""
+    for ln in lines:
+        if len(cur) + len(ln) + 1 > 3800:
+            chunks.append(cur)
+            cur = ln
+        else:
+            cur = f"{cur}\n{ln}" if cur else ln
+    if cur:
+        chunks.append(cur)
+    return chunks
 
 @client.on(events.NewMessage(chats="me"))
 async def _advanced_manual_commands_router(event):
@@ -7251,14 +7321,21 @@ async def _advanced_manual_commands_router(event):
 
     if cmd == ".fixbuttons":
         target_b = arg or "all"
-        await client.send_message("me", f"🔘 <b>Backfilling missing inline buttons:</b> <code>{target_b}</code>...", parse_mode="HTML")
+        await client.send_message("me", f"🔘 <b>Backfilling missing inline buttons:</b> <code>{_esc_html(target_b)}</code>...", parse_mode="HTML")
         async def _run_fixbuttons():
-            rep = await backfill_missing_buttons(target_b)
-            await client.send_message("me", rep, parse_mode="HTML")
+            try:
+                rep = await backfill_missing_buttons(target_b)
+                await client.send_message("me", rep, parse_mode="HTML")
+            except Exception as e:
+                await client.send_message("me", f"⚠️ <b>FixButtons Error:</b> <code>{_esc_html(redact_secrets(e)[:250])}</code>", parse_mode="HTML")
         _register_bg_task("fixbuttons", _run_fixbuttons())
         raise events.StopPropagation
 
     if cmd in (".wipechannel", ".wipeall"):
+        wipe_t = ACTIVE_BG_TASKS.get("wipe")
+        if wipe_t and not wipe_t.done():
+            await client.send_message("me", "⏳ A wipe is already running! Send <code>.stop</code> first if you want to cancel it.", parse_mode="HTML")
+            raise events.StopPropagation
         include_index = "--include-index" in arg.lower()
         clean_arg = re.sub(r"--include-index", "", arg, flags=re.I).strip()
         if cmd == ".wipechannel":
@@ -7267,7 +7344,7 @@ async def _advanced_manual_commands_router(event):
                 raise events.StopPropagation
             ms = await resolve_dialog_or_channel(clean_arg)
             if not ms:
-                await client.send_message("me", f"⚠️ Channel not found: <code>{clean_arg}</code>", parse_mode="HTML")
+                await client.send_message("me", f"⚠️ Channel not found: <code>{_esc_html(clean_arg)}</code>", parse_mode="HTML")
                 raise events.StopPropagation
             targets = [(int(ms[0][1]), ms[0][2])]
         else:
@@ -7278,7 +7355,7 @@ async def _advanced_manual_commands_router(event):
 
         tok = hashlib.sha1(f"wipe:{time.time()}:{len(targets)}".encode()).hexdigest()[:6].upper()
         PENDING_WIPE_CONFIRM = {"token": tok, "targets": targets, "include_index": include_index, "expires_at": time.time() + 90.0}
-        preview = ", ".join(f"<code>{n}</code>" for _, n in targets[:10]) + (f" (+{len(targets) - 10} more)" if len(targets) > 10 else "")
+        preview = ", ".join(f"<code>{_esc_html(n)}</code>" for _, n in targets[:10]) + (f" (+{len(targets) - 10} more)" if len(targets) > 10 else "")
         await client.send_message(
             "me",
             f"⚠️ <b>CONFIRM CHANNEL WIPE (IRREVERSIBLE)</b>\n"
@@ -7299,9 +7376,24 @@ async def _advanced_manual_commands_router(event):
             raise events.StopPropagation
         plan = PENDING_WIPE_CONFIRM
         PENDING_WIPE_CONFIRM = None
-        await client.send_message("me", f"🧹 <b>Wiping <code>{len(plan['targets'])}</code> channel(s)...</b>", parse_mode="HTML")
+        status_msg = await client.send_message(
+            "me",
+            f"🧹 <b>Starting Wipe of <code>{len(plan['targets'])}</code> channel(s)...</b>",
+            parse_mode="HTML",
+        )
         async def _run_wipe():
-            await client.send_message("me", await _execute_channel_wipe(plan["targets"], include_index=plan["include_index"]), parse_mode="HTML")
+            try:
+                chunks = await _execute_channel_wipe(
+                    plan["targets"],
+                    include_index=plan["include_index"],
+                    status_msg=status_msg,
+                )
+                for chunk in chunks:
+                    await client.send_message("me", chunk, parse_mode="HTML")
+            except asyncio.CancelledError:
+                await client.send_message("me", "🛑 <b>Channel wipe stopped.</b>", parse_mode="HTML")
+            except Exception as e:
+                await client.send_message("me", f"⚠️ <b>Channel Wipe Crashed:</b> <code>{_esc_html(redact_secrets(e)[:300])}</code>", parse_mode="HTML")
         _register_bg_task("wipe", _run_wipe())
         raise events.StopPropagation
 
