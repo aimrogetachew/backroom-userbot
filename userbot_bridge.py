@@ -4043,7 +4043,7 @@ async def _update_series_index_card_unlocked(
                 })
                 if d.get("ok"):
                     sent_mid = d["result"]["message_id"]
-             if sent_mid:
+            if sent_mid:
                 _save_series_card_row(slug, clean_t, pub, index_ch, sent_mid, s_list, card_sig)
                 status = "created"
     except Exception as e:
