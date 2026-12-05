@@ -647,10 +647,16 @@ def extract_season_ep_tag(text: str, default_season: str = "S01") -> str:
     em = re.search(r"\b(?:E|EP\.?|Episode\s*)0*(\d{1,4})\b", t, re.I)
     if em:
         return f"{(f'S{int(sm.group(1)):02d}' if sm else default_season.upper())}E{int(em.group(1)):02d}"
-    lead_m = re.match(r"^\s*(?:0*(\d{1,4})\.\s+|0(\d{1,3})\s*[\-–—]\s+)[A-Za-z]", t)
+    lead_m = re.match(r"^\s*0*(\d{1,4})\s*(?:\.\s+|\s*[\-–—:]\s+)[A-Za-z'\"(]", t)
     if lead_m:
-        ln = int(lead_m.group(1) or lead_m.group(2))
-        if 1 <= ln <= 2500 and not (1950 <= ln <= 2039):
+        ln = int(lead_m.group(1))
+        is_numbered_movie_rip = bool(
+            ln >= 100
+            and re.search(r"\b(19[5-9]\d|20[0-3]\d)\b", t)
+            and re.search(r"\b(?:Blu-?Ray|WEB-?DL|WEBRip|HDRip|DVDRip)\b", t, re.I)
+            and not sm
+        )
+        if 1 <= ln <= 2500 and not (1950 <= ln <= 2039) and not is_numbered_movie_rip:
             return f"{(f'S{int(sm.group(1)):02d}' if sm else default_season.upper())}E{ln:02d}"
     in_series_job = bool(ACTIVE_JOB and (ACTIVE_JOB.get("media_type") == "series" or ACTIVE_JOB.get("ep_tag", "").startswith("S")))
     if in_series_job or re.search(r"(?:[\-–]\s*0*\d{2,4}\b|\b0\d{2}\b)", t):
@@ -1732,6 +1738,173 @@ async def resolve_episode_title(pub_title: str, ep_tag: str, meta: dict = None, 
         return cached
     await ensure_season_episode_titles(slug, sc, pub_title, ep_num=ep_num, meta=meta, is_anime_hint=is_anime_hint)
     return lookup_episode_title(slug, sc, ep_num)
+
+ALL_SEASONS_TITLES_LOADED = set()  # slug_key already synced across all seasons this boot
+
+async def ensure_all_series_episode_titles(
+    main_series_title: str,
+    meta: dict = None,
+    default_season: str = "S01",
+    ep_num_hint: int = 1,
+    is_anime_hint: bool = False,
+) -> list:
+    """Loads & caches official episode titles for every season of the main series so files with standalone episode names match accurately."""
+    if not main_series_title:
+        return []
+    slug = make_slug_key(normalize_title_key(main_series_title))
+    if slug not in ALL_SEASONS_TITLES_LOADED:
+        ALL_SEASONS_TITLES_LOADED.add(slug)
+        cat = await fetch_official_catalog(main_series_title)
+        season_nums = sorted(s for s in (cat.get("seasons") or {}).keys() if 1 <= int(s) <= 15)
+        def_s_num = int(default_season[1:]) if (default_season and len(default_season) >= 2 and default_season[1:].isdigit()) else 1
+        if def_s_num not in season_nums:
+            season_nums.insert(0, def_s_num)
+        for s_n in season_nums[:12]:
+            sc_i = f"S{int(s_n):02d}"
+            await ensure_season_episode_titles(
+                slug, sc_i, main_series_title,
+                ep_num=max(1, int(ep_num_hint or 1)),
+                meta=meta, is_anime_hint=is_anime_hint,
+            )
+
+    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+    rows = conn.execute(
+        "SELECT season_code, ep_num, ep_title FROM series_episode_titles WHERE slug_key=? ORDER BY season_code ASC, ep_num ASC",
+        (slug,),
+    ).fetchall()
+    conn.close()
+    return rows
+
+def _extract_file_ep_num_and_title(raw_fn: str, raw_caption: str = "", main_series_title: str = "") -> tuple:
+    """Extracts (ep_num_hint, clean_ep_title_hint) from files like '18 - Forest of Giant Trees.mkv' or '01 - Night of the Murder.mkv'."""
+    s = re.sub(r"\.(?:mkv|mp4|avi|mov|wmv|flv|webm|m4v)$", "", str(raw_fn or "").strip(), flags=re.I).strip()
+    s = CHANNEL_PREFIX_RE.sub("", s).strip()
+    ep_num_hint = None
+    title_hint = extract_exact_episode_title(raw_fn, main_series_title)
+
+    m_lead = re.match(r"^\s*0*(\d{1,4})\s*(?:\.\s+|\s*[\-–—:]\s+)(.+)$", s)
+    if m_lead:
+        n = int(m_lead.group(1))
+        if 1 <= n <= 2500 and not (1950 <= n <= 2039):
+            ep_num_hint = n
+            if not title_hint:
+                title_hint = m_lead.group(2).strip()
+    if ep_num_hint is None:
+        m_se = STRICT_SERIES_RE.search(f"{raw_fn}\n{raw_caption or ''}")
+        if m_se:
+            ep_num_hint = int(m_se.group(2) or m_se.group(4) or m_se.group(6) or m_se.group(8))
+    if not title_hint:
+        cleaned = RELEASE_CUT_RE.sub("", re.sub(r"[._]+", " ", s)).strip(" -–—:·•|")
+        if cleaned and normalize_title_key(cleaned) != normalize_title_key(main_series_title):
+            title_hint = cleaned
+    return ep_num_hint, (title_hint or "").strip()
+
+async def match_episode_against_main_series(
+    main_series_title: str,
+    raw_fn: str,
+    raw_caption: str = "",
+    cur_season: str = "S01",
+    meta: dict = None,
+    duration_seconds: int = 0,
+    force_movie: bool = False,
+    is_anime_hint: bool = False,
+) -> dict:
+    """
+    Matches ANY file (even one with a different filename or found under a movie link) against the
+    main series's official episodes across all seasons, then resolves its verified Episode Title & Arc.
+    """
+    # Never convert a real feature film (>= 75 min) into a TV episode
+    if duration_seconds and duration_seconds >= 4500:
+        return {"matched": False}
+    if not main_series_title:
+        return {"matched": False}
+
+    series_meta = meta if (meta and meta.get("is_series")) else await fetch_meta(main_series_title, force_type="series")
+    pub_series = (series_meta or {}).get("public_title") or main_series_title
+    is_an = bool(is_anime_hint or detect_category(pub_series, "", series_meta) == "anime")
+    def_sc = cur_season.upper() if (cur_season and re.fullmatch(r"S\d{2}", cur_season.upper())) else "S01"
+
+    ep_num_hint, ep_title_hint = _extract_file_ep_num_and_title(raw_fn, raw_caption, pub_series)
+    if not ep_num_hint and not ep_title_hint:
+        return {"matched": False}
+
+    # Check if filename itself already carries an explicit season tag (e.g., S02E05 or S3 - 22)
+    m_exp_s = re.search(r"\bS(?:eason)?\s*0*(\d{1,2})\b", f"{raw_fn} {raw_caption}", re.I)
+    explicit_sc = f"S{int(m_exp_s.group(1)):02d}" if m_exp_s else ""
+
+    rows = await ensure_all_series_episode_titles(
+        pub_series, meta=series_meta, default_season=explicit_sc or def_sc,
+        ep_num_hint=ep_num_hint or 1, is_anime_hint=is_an,
+    )
+
+    best_hit, best_score = None, 0.0
+    nt_hint = normalize_title_key(ep_title_hint) if ep_title_hint else ""
+    hint_words = [w for w in nt_hint.split() if len(w) >= 3 and w not in {"the", "and", "for", "from", "with", "part"}]
+
+    if nt_hint and nt_hint != "unknown" and rows:
+        for sc_r, en_r, off_title in rows:
+            if explicit_sc and sc_r != explicit_sc:
+                continue
+            nt_off = normalize_title_key(off_title)
+            if not nt_off or nt_off == "unknown":
+                continue
+
+            # Score filename's episode title against official episode title (handles 'Forest of Giant Trees' inside 'Forest of Giant Trees: 57th Exterior...')
+            if nt_hint == nt_off:
+                sc_val = 100.0
+            elif len(nt_hint) >= 5 and (nt_hint in nt_off or nt_off in nt_hint):
+                sc_val = 92.0
+            else:
+                ratio = difflib.SequenceMatcher(None, nt_hint, nt_off).ratio() * 100.0
+                off_words = set(nt_off.split())
+                cov = (sum(1 for w in hint_words if w in off_words) / len(hint_words) * 100.0) if hint_words else 0.0
+                sc_val = max(ratio, cov * 0.9)
+
+            if ep_num_hint is not None:
+                if int(en_r) == int(ep_num_hint):
+                    sc_val += 18.0
+                else:
+                    sc_val -= 10.0
+            if sc_r == (explicit_sc or def_sc):
+                sc_val += 4.0
+
+            if sc_val > best_score:
+                best_score = sc_val
+                best_hit = (sc_r, int(en_r), off_title)
+
+    # Require higher confidence if overriding a movie link (force_movie=True)
+    min_thresh = 82.0 if force_movie else 72.0
+    if best_hit and best_score >= min_thresh:
+        sc_m, en_m, off_t = best_hit
+        ep_tag_m = f"{sc_m}E{en_m:02d}"
+        arc_m = await resolve_legit_arc_for_episode(pub_series, ep_tag_m, meta=series_meta, is_anime_hint=is_an)
+        return {
+            "matched": True,
+            "pub_title": pub_series,
+            "meta": {**(series_meta or {}), "is_series": True},
+            "ep_tag": ep_tag_m,
+            "ep_title": off_t,
+            "arc_title": arc_m,
+            "is_anime": is_an,
+        }
+
+    # If file clearly has a leading episode number ('18 - ...', '01 - ...') and isn't a feature movie, treat as episode under main series
+    if ep_num_hint is not None and not (force_movie and not re.match(r"^\s*0*\d{1,4}\s*[\.\-–—:]\s+[A-Za-z]", str(raw_fn or "").strip())):
+        sc_use = explicit_sc or def_sc
+        ep_tag_m = f"{sc_use}E{int(ep_num_hint):02d}"
+        off_t = await resolve_episode_title(pub_series, ep_tag_m, meta=series_meta, is_anime_hint=is_an)
+        arc_m = await resolve_legit_arc_for_episode(pub_series, ep_tag_m, meta=series_meta, is_anime_hint=is_an)
+        return {
+            "matched": True,
+            "pub_title": pub_series,
+            "meta": {**(series_meta or {}), "is_series": True},
+            "ep_tag": ep_tag_m,
+            "ep_title": off_t or ep_title_hint,
+            "arc_title": arc_m,
+            "is_anime": is_an,
+        }
+
+    return {"matched": False}
 
 
 def get_season_messages_for_slug(slug_key: str, season_prefix: str, variant_filter: str = None, start_ep: int = 0, end_ep: int = 0, include_meta: bool = False) -> list:
@@ -2841,9 +3014,15 @@ async def extract_verified_media_identity(
         has_movie_rip = bool(MOVIE_RIP_SIGNAL_RE.search(comb))
         is_long_feature = bool(duration_seconds and duration_seconds >= 4500)
 
+        m_lead_ep = re.match(r"^\s*0*(\d{1,4})\s*(?:\.\s+|\s*[\-–—:]\s+)[A-Za-z'\"(]", src_fn.strip())
         if m_ep_word and not is_long_feature:
             sn = int(m_s_word.group(1)) if m_s_word else (int(hint_season[1:]) if hint_season and hint_season[1:].isdigit() else 1)
             ep_tag = f"S{sn:02d}E{int(m_ep_word.group(1)):02d}"
+        elif m_lead_ep and not is_long_feature and not (has_movie_year and has_movie_rip and not m_s_word):
+            ln = int(m_lead_ep.group(1))
+            if 1 <= ln <= 2500 and not (1950 <= ln <= 2039):
+                sn = int(m_s_word.group(1)) if m_s_word else (int(hint_season[1:]) if hint_season and hint_season[1:].isdigit() else 1)
+                ep_tag = f"S{sn:02d}E{ln:02d}"
         elif hint_media_type == "series" and not (has_movie_year and has_movie_rip and not m_s_word):
             lep = detect_loose_episode_num(s, allow_unpadded=True)
             if lep is not None:
@@ -6478,7 +6657,9 @@ def _chcrawl_find_ad_buttons(msg):
 async def _chcrawl_ingest_single_media(
     m, meta: dict, pub_title: str, dest_ch: int,
     cur_season: str = "S01", season_filter=None, ep_filter=None,
-    force_movie: bool = False
+    force_movie: bool = False,
+    parent_series_title: str = "",
+    parent_series_meta: dict = None,
 ) -> tuple:
     raw_txt = (m.text or "").strip()
     if BOT_TUTORIAL_SKIP_RE.search(raw_txt):
@@ -6498,22 +6679,41 @@ async def _chcrawl_ingest_single_media(
     rfn = extract_real_filename(raw_fn, raw_txt)
     comb = f"{rfn}\n{raw_txt}"
 
-    ident = await extract_verified_media_identity(
-        raw_filename=raw_fn or rfn,
+    # Advanced match against main series (even if file has a different title or arrived under a movie link!)
+    main_series_ref = parent_series_title or pub_title
+    main_series_m = parent_series_meta or meta
+    adv_ep = await match_episode_against_main_series(
+        main_series_title=main_series_ref,
+        raw_fn=raw_fn or rfn,
         raw_caption=raw_txt,
-        file_size_bytes=sz,
+        cur_season=cur_season if (cur_season and cur_season != "MOVIE") else "S01",
+        meta=main_series_m,
         duration_seconds=dur_sec,
-        hint_media_type="movie" if force_movie else "series",
-        hint_season=cur_season,
+        force_movie=force_movie,
+        is_anime_hint=(detect_category(main_series_ref, "", main_series_m) == "anime"),
     )
-    ep_tag = "MOVIE" if force_movie else ident["ep_tag"]
-    if not force_movie and ep_tag == "MOVIE":
-        m_lead = re.match(r"^\s*0*(\d{1,4})\s*[\.\-–—:]\s+", (raw_fn or rfn).strip())
-        if m_lead and 1 <= int(m_lead.group(1)) <= 2500 and not (1950 <= int(m_lead.group(1)) <= 2039):
-            ep_tag = f"{cur_season}E{int(m_lead.group(1)):02d}"
-    if force_movie and ident.get("meta"):
-        meta = ident["meta"]
-        pub_title = ident["official_title"]
+
+    if adv_ep.get("matched"):
+        ep_tag = adv_ep["ep_tag"]
+        pub_title = adv_ep["pub_title"]
+        meta = adv_ep["meta"]
+        if force_movie:
+            # Re-route to series/anime channel if a movie-labeled link actually delivered series episodes
+            s_cat = "anime" if adv_ep.get("is_anime") else "series"
+            dest_ch = await get_or_create_genre_channel(s_cat)
+    else:
+        ident = await extract_verified_media_identity(
+            raw_filename=raw_fn or rfn,
+            raw_caption=raw_txt,
+            file_size_bytes=sz,
+            duration_seconds=dur_sec,
+            hint_media_type="movie" if force_movie else "series",
+            hint_season=cur_season,
+        )
+        ep_tag = "MOVIE" if force_movie else ident["ep_tag"]
+        if force_movie and ident.get("meta"):
+            meta = ident["meta"]
+            pub_title = ident["official_title"]
 
     if season_filter or ep_filter:
         sm_f = re.match(r"^S(\d{2})E(\d{2,4})$", ep_tag or "")
@@ -6593,6 +6793,8 @@ async def _chcrawl_collect_from_store_bot(
     depth: int = 0,
     force_movie: bool = False,
     joined_fsub_entities: list = None,
+    parent_series_title: str = "",
+    parent_series_meta: dict = None,
 ) -> dict:
     if depth > 2:
         return {"copied": 0, "skipped": 0, "last_ep": "", "stop": ""}
@@ -6783,6 +6985,8 @@ async def _chcrawl_collect_from_store_bot(
                     m, meta, pub_title, dest_ch,
                     cur_season=default_season, season_filter=season_filter,
                     ep_filter=ep_filter, force_movie=force_movie,
+                    parent_series_title=parent_series_title,
+                    parent_series_meta=parent_series_meta,
                 )
                 if st == "copied":
                     copied += 1
@@ -6943,17 +7147,27 @@ async def _chcrawl_crawl_single_show(
                 last_msg_id = max(last_msg_id, m.id)
                 continue
 
+            dur_sec_ch = int(getattr(m.file, "duration", 0) or 0) if m.file else 0
             rfn = extract_real_filename(raw_fn, raw_txt)
             comb = f"{rfn}\n{raw_txt}"
-            ep_tag = extract_season_ep_tag(comb, cur_season)
-            if ep_tag == "MOVIE":
-                m_dot = re.search(r"\bS0*(\d{1,2})[\s._-]*E0*(\d{1,4})(?=\D|$)", comb, re.I)
-                if m_dot:
-                    ep_tag = f"S{int(m_dot.group(1)):02d}E{int(m_dot.group(2)):02d}"
-                else:
-                    m_lead = re.match(r"^\s*0*(\d{1,4})\s*[\.\-–—:]\s+", (raw_fn or rfn).strip())
-                    if m_lead and 1 <= int(m_lead.group(1)) <= 2500 and not (1950 <= int(m_lead.group(1)) <= 2039):
-                        ep_tag = f"{cur_season}E{int(m_lead.group(1)):02d}"
+            adv_ch = await match_episode_against_main_series(
+                main_series_title=pub_title,
+                raw_fn=raw_fn or rfn,
+                raw_caption=raw_txt,
+                cur_season=cur_season,
+                meta=meta,
+                duration_seconds=dur_sec_ch,
+                force_movie=False,
+                is_anime_hint=(cat == "anime" or skind == "anime"),
+            )
+            if adv_ch.get("matched"):
+                ep_tag = adv_ch["ep_tag"]
+            else:
+                ep_tag = extract_season_ep_tag(comb, cur_season)
+                if ep_tag == "MOVIE":
+                    m_dot = re.search(r"\bS0*(\d{1,2})[\s._-]*E0*(\d{1,4})(?=\D|$)", comb, re.I)
+                    if m_dot:
+                        ep_tag = f"S{int(m_dot.group(1)):02d}E{int(m_dot.group(2)):02d}"
                     else:
                         lep = detect_loose_episode_num(comb, allow_unpadded=True)
                         if lep is not None:
@@ -7105,6 +7319,8 @@ async def _chcrawl_crawl_single_show(
                         default_season="MOVIE",
                         force_movie=True,
                         joined_fsub_entities=joined_fsub_entities,
+                        parent_series_title=pub_title,
+                        parent_series_meta=meta,
                     )
                 else:
                     def_s = f"S{s_num:02d}" if s_num else "S01"
