@@ -836,6 +836,17 @@ def init_storage_db():
             PRIMARY KEY (slug_key, season_code, ep_num)
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS clicked_bot_buttons (
+            bot_username TEXT NOT NULL,
+            title_slug TEXT NOT NULL,
+            btn_key TEXT NOT NULL,
+            btn_text TEXT DEFAULT '',
+            outcome TEXT DEFAULT 'clicked',
+            clicked_at REAL NOT NULL,
+            PRIMARY KEY (bot_username, title_slug, btn_key)
+        )
+    """)
     for k, cid in DEFAULT_CHANNELS.items():
         conn.execute("INSERT OR IGNORE INTO dynamic_channels (cat_key, channel_id, title) VALUES (?, ?, ?)", (k, cid, k.upper()))
         if k != "series_index" and cid:
@@ -2635,12 +2646,46 @@ def extract_tech_specs(filename="", caption="", file_size_bytes=0, meta=None, am
     )
     dur_m = re.search(r"Duration\s*:\s*([^\r\n]+)", full, re.I) or re.search(r"⏳\s*(\d{1,2}:\d{2}(?::\d{2})?)", full)
 
-    no_subs = bool(re.search(r"\b(?:no\s+esubs?|no\s+subtitles?|without\s+subtitles?)\b", full, re.I))
-    sub_lang_m = re.search(r"Has\s+([A-Za-z]+)\s+subtitles", full, re.I) or re.search(r"Subtitles?\s*:\s*([A-Za-z]+)", full, re.I)
-    has_subs = False if no_subs else bool(
-        sub_lang_m or re.search(r"(?:💬\s*esub|\besubs?\b|\bmsubs?\b|\bsubbed\b|\bsubtitles?\b|\beng\s*subs?\b)", full, re.I)
-    )
-    sub_lang = sub_lang_m.group(1).title() if sub_lang_m else ("English" if has_subs else "")
+    no_sub_re = re.compile(r"\b(?:no\s+esubs?|no\s+subs?|no\s+subtitles?|without\s+subtitles?|none|n/?a)\b", re.I)
+    sub_langs = []
+    explicit_no_subs = False
+
+    # 1. Inspect dedicated subtitle lines first (e.g. '💬 English', '💬 English, Arabic', '💬 ESUB', '💬 No ESubs', 'Subtitles: English')
+    for raw_ln in str(caption or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        m_sub_ln = re.match(r"^(?:💬\s*|subtitles?\s*:\s*|subs?\s*:\s*)(.+)$", ln, re.I)
+        if not m_sub_ln:
+            m_has = re.search(r"Has\s+([A-Za-z,\s]+?)\s+subtitles?", ln, re.I)
+            if m_has:
+                m_sub_ln = m_has
+        if not m_sub_ln:
+            continue
+        val = m_sub_ln.group(1).strip()
+        if not val or val in ("-", "—") or no_sub_re.search(val):
+            explicit_no_subs = True
+            continue
+        for pat, lname in AUDIO_LANG_PATTERNS:
+            if re.search(pat, val, re.I) and lname not in sub_langs:
+                sub_langs.append(lname)
+        if not sub_langs:
+            if re.search(r"\b(?:msubs?|multi\s*subs?|multi)\b", val, re.I):
+                sub_langs.append("Multi-Language")
+            elif re.search(r"\b(?:esubs?|eng\s*subs?|soft\s*subs?|hard\s*subs?|subbed|yes)\b", val, re.I):
+                sub_langs.append("English")
+
+    # 2. Fallback to filename/caption tags if no dedicated subtitle line was present
+    if not sub_langs and not explicit_no_subs:
+        if no_sub_re.search(full):
+            explicit_no_subs = True
+        elif re.search(r"\b(?:msubs?|multi\s*subs?)\b", full, re.I):
+            sub_langs.append("Multi-Language")
+        elif re.search(r"\b(?:esubs?|eng\s*subs?|subbed|soft\s*subs?|hard\s*subs?|\[sub\])\b", full, re.I):
+            sub_langs.append("English")
+
+    has_subs = bool(sub_langs) and not explicit_no_subs
+    sub_lang = ", ".join(sub_langs[:3]) if has_subs else ""
 
     if amharic_dubbed:
         return {
@@ -8184,6 +8229,20 @@ async def _advanced_manual_commands_router(event):
         await client.send_message("me", "✅ Channel wipe canceled.", parse_mode="HTML")
         raise events.StopPropagation
 
+    if cmd == ".resetclicks":
+        conn = sqlite3.connect("storage_index.db", timeout=30.0)
+        if arg.strip():
+            tslug = make_slug_key(normalize_title_key(arg))
+            cur = conn.execute("DELETE FROM clicked_bot_buttons WHERE title_slug=?", (tslug,))
+            msg_r = f"♻️ Cleared <code>{cur.rowcount}</code> clicked button record(s) for <code>{_esc_html(arg)}</code>."
+        else:
+            cur = conn.execute("DELETE FROM clicked_bot_buttons")
+            msg_r = f"♻️ Cleared all <code>{cur.rowcount}</code> clicked button record(s)."
+        conn.commit()
+        conn.close()
+        await client.send_message("me", msg_r, parse_mode="HTML")
+        raise events.StopPropagation
+
 
     if cmd in (".cmdhelp", ".help"):
         await client.send_message("me", ADV_CMD_HELP, parse_mode="HTML")
@@ -12468,6 +12527,99 @@ async def run_autonomous_bot_session(bot_entity: str, task_ctx: dict, initial_ms
 # ============================================================================
 # 10. CLOSED-LOOP SERIES & MOVIE QUEUE WORKER + CRAWLER + SCHEDULED JOBS
 # ============================================================================
+CLICK_GUARD_TTL_SEC = 21600  # 6 hours persistent memory per (bot, title, button)
+CLICK_NAV_OR_TAB_RE = re.compile(
+    r"^(?:next(?:\s*page)?\s*[»>➡️⏩▶️]*|prev(?:ious)?\s*[«<⬅️⏪]*|[»>➡️⏩▶️«<⬅️⏪]+|"
+    r"[·•\[\(«]?\s*\d{1,3}\s*[·•\]\)»]?|\d{1,3}\s*/\s*\d{1,3}|"
+    r"360p|480p|540p|720p|1080p|2160p|4k|all|send\s*all\s*via\s*pm|"
+    r"[<«⬅️⏪🔙]?\s*back|❌?\s*close|try\s*again|refresh|retry|verify|continue|done|"
+    r"i\s*(?:have\s*)?(?:clicked|joined).*|season\s*\d+|s\d{1,2})$",
+    re.I,
+)
+AUTO_DELETE_BTN_RE = re.compile(r"(?:auto-?delete|forward\s+it|join\s+our|backup\s+channel)", re.I)
+
+def _norm_click_btn_key(btn_text: str, cb_data=None, btn_url: str = "") -> str:
+    txt_norm = re.sub(r"\s+", " ", strip_emojis_and_diacritics(btn_text or "").lower()).strip()
+    if txt_norm:
+        return hashlib.sha1(f"txt:{txt_norm}".encode()).hexdigest()[:16]
+    if btn_url:
+        return hashlib.sha1(f"url:{btn_url.strip().lower()}".encode()).hexdigest()[:16]
+    if cb_data:
+        raw_d = cb_data.decode("utf-8", "ignore") if isinstance(cb_data, (bytes, bytearray)) else str(cb_data)
+        return hashlib.sha1(f"cb:{raw_d}".encode()).hexdigest()[:16]
+    return ""
+
+def _is_nav_or_control_btn(btn_text: str) -> bool:
+    clean = re.sub(r"\s+", " ", strip_emojis_and_diacritics(btn_text or "")).strip()
+    return not clean or bool(CLICK_NAV_OR_TAB_RE.fullmatch(clean))
+
+def _was_button_clicked_recently(bot_username: str, title_slug: str, btn_text: str, cb_data=None, btn_url: str = "", ttl_sec: int = CLICK_GUARD_TTL_SEC) -> bool:
+    if _is_nav_or_control_btn(btn_text):
+        return False
+    bk = (bot_username or "").lstrip("@").lower().strip()
+    ts = (title_slug or "global").lower().strip()
+    bkey = _norm_click_btn_key(btn_text, cb_data, btn_url)
+    if not bk or not bkey:
+        return False
+    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+    try:
+        row = conn.execute(
+            "SELECT clicked_at FROM clicked_bot_buttons WHERE bot_username=? AND title_slug=? AND btn_key=?",
+            (bk, ts, bkey),
+        ).fetchone()
+        return bool(row and (time.time() - float(row[0] or 0)) < ttl_sec)
+    finally:
+        conn.close()
+
+def _record_button_clicked(bot_username: str, title_slug: str, btn_text: str, cb_data=None, btn_url: str = "", outcome: str = "clicked"):
+    if _is_nav_or_control_btn(btn_text):
+        return
+    bk = (bot_username or "").lstrip("@").lower().strip()
+    ts = (title_slug or "global").lower().strip()
+    bkey = _norm_click_btn_key(btn_text, cb_data, btn_url)
+    if not bk or not bkey:
+        return
+    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO clicked_bot_buttons (bot_username, title_slug, btn_key, btn_text, outcome, clicked_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (bk, ts, bkey, (btn_text or "")[:160], outcome, time.time()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+if "smart_click_button" in globals() and not getattr(smart_click_button, "_click_guard_wrapped", False):
+    _orig_smart_click_button = smart_click_button
+
+    async def smart_click_button(btn, bot_entity=None, *args, **kwargs):
+        bt = (getattr(btn, "text", "") or "").strip()
+        cb_data = getattr(btn, "data", None)
+        b_url = _chcrawl_btn_url(btn)
+        if bt and not _is_nav_or_control_btn(bt):
+            if AUTO_DELETE_BTN_RE.search(bt):
+                return {"skipped_autodelete": True}
+            explicit_pref = (ACTIVE_JOB or {}).get("explicit_quality_pref")
+            qd = parse_quality_descriptor(bt)
+            if qd and (
+                qd.get("source") in ("CAM", "HDTS")
+                or (qd.get("resolution") and not _is_allowed_resolution(qd["resolution"], explicit_pref))
+                or not _is_allowed_codec(bt, explicit_pref)
+            ):
+                return {"skipped_blocked": True}
+
+            bot_key = str(bot_entity or (PINNED_ENTITIES.get("last_bot") or "")).lstrip("@").lower().strip()
+            t_slug = make_slug_key((ACTIVE_JOB or {}).get("clean_title") or (PINNED_ENTITIES.get("last_title") or "global"))
+            if bot_key and _was_button_clicked_recently(bot_key, t_slug, bt, cb_data, b_url):
+                return {"skipped_already_clicked": True}
+            if bot_key:
+                _record_button_clicked(bot_key, t_slug, bt, cb_data, b_url, outcome="clicked")
+
+        return await _orig_smart_click_button(btn, bot_entity, *args, **kwargs)
+
+    smart_click_button._click_guard_wrapped = True
+
 async def process_queue():
     global CURRENT_PIPELINE_ACTIVE, ACTIVE_JOB, SKIP_CURRENT_TITLE
     if CURRENT_PIPELINE_ACTIVE: return
@@ -12528,7 +12680,10 @@ async def process_queue():
                     else:
                         missing_eps = cmd.get("episodes")
 
-                    ACTIVE_JOB.update({"season_tag": f"S{sn:02d}", "ep_tag": "", "res_tag": "", "media_type": mtype})
+                    ACTIVE_JOB.update({
+                        "season_tag": f"S{sn:02d}", "ep_tag": "", "res_tag": "",
+                        "media_type": mtype, "explicit_quality_pref": cmd.get("quality_pref"),
+                    })
                     remaining_for_session = [s for s in req_seasons if s not in done_seasons]
                     tctx = {
                         "title": q, "public_title": pop, "year": ty, "preferred_year": meta.get("year"),
@@ -12675,14 +12830,27 @@ async def process_queue():
                                     return True
                             return score_title_match_any(htxt[:260], alt_variants, target_year=ty, expected_media_type=mtype) >= 65.0
 
+                        def _is_usable_menu_msg(msg_obj) -> bool:
+                            rows_m = getattr(msg_obj, "buttons", None) or []
+                            if not rows_m:
+                                return False
+                            real_btns = [
+                                (getattr(b, "text", "") or "").strip()
+                                for r in rows_m for b in r
+                                if (getattr(b, "text", "") or "").strip()
+                                and not AUTO_DELETE_BTN_RE.search(getattr(b, "text", "") or "")
+                                and not nav_skip_re.match((getattr(b, "text", "") or "").strip())
+                            ]
+                            return bool(real_btns)
+
                         async def _query_bot_once(q_text: str):
                             lm = await client.get_messages(bot_ent, limit=1)
                             mid0 = lm[0].id if lm else 0
                             await client.send_message(bot_ent, q_text)
-                            for _w in range(9):
+                            for _w in range(10):
                                 await asyncio.sleep(1.0)
-                                async for m in client.iter_messages(bot_ent, min_id=mid0, limit=6):
-                                    if not m.out and getattr(m, "buttons", None):
+                                async for m in client.iter_messages(bot_ent, min_id=mid0, limit=8):
+                                    if not m.out and _is_usable_menu_msg(m):
                                         return m
                             return None
 
@@ -12699,10 +12867,14 @@ async def process_queue():
                                 cand_msg = await _query_bot_once(q_try)
                             else:
                                 cand_msg = None
-                                async for m in client.iter_messages(bot_ent, limit=4):
-                                    if not m.out and getattr(m, "buttons", None):
-                                        cand_msg = m
+                                for _w in range(8):
+                                    async for m in client.iter_messages(bot_ent, limit=6):
+                                        if not m.out and _is_usable_menu_msg(m):
+                                            cand_msg = m
+                                            break
+                                    if cand_msg:
                                         break
+                                    await asyncio.sleep(1.0)
                             if not cand_msg:
                                 continue
 
@@ -12823,6 +12995,8 @@ async def process_queue():
                                     for c_i, b in enumerate(row):
                                         bt = (getattr(b, "text", "") or "").strip()
                                         if not bt or bt in tried_btn_texts:
+                                            continue
+                                        if AUTO_DELETE_BTN_RE.search(bt) or _was_button_clicked_recently(bot_u, slug_cur, bt, getattr(b, "data", None), _chcrawl_btn_url(b)):
                                             continue
                                         low_bt = bt.lower()
                                         if any(ad in low_bt for ad in AD_PROMO_WORDS):
