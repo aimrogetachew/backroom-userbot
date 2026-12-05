@@ -2532,23 +2532,138 @@ def extract_real_filename(filename="", caption=""):
         return strip_uploader_and_junk(cap_candidate)
     return strip_uploader_and_junk(fn_str or cap_candidate or "Media.mkv")
 
+AUDIO_LANG_PATTERNS = [
+    (r"\b(?:english|eng)\b", "English"),
+    (r"\b(?:hindi|hin)\b", "Hindi"),
+    (r"\b(?:telugu|tel)\b", "Telugu"),
+    (r"\b(?:tamil|tam)\b", "Tamil"),
+    (r"\b(?:malayalam|mal|malylm)\b", "Malayalam"),
+    (r"\b(?:kannada|kan)\b", "Kannada"),
+    (r"\b(?:japanese|jap|jpn)\b", "Japanese"),
+    (r"\b(?:korean|kor)\b", "Korean"),
+    (r"\b(?:turkish|tur)\b", "Turkish"),
+    (r"\b(?:spanish|spa|esp)\b", "Spanish"),
+    (r"\b(?:french|fre|fra)\b", "French"),
+    (r"\b(?:german|ger|deu)\b", "German"),
+    (r"\b(?:italian|ita)\b", "Italian"),
+    (r"\b(?:chinese|mandarin|cantonese|chi|zho)\b", "Chinese"),
+    (r"\b(?:arabic|ara)\b", "Arabic"),
+    (r"\b(?:russian|rus)\b", "Russian"),
+    (r"\b(?:amharic|amh|ትርጉም|በትርጉም)\b", "Amharic"),
+]
+SUB_NOISE_LINE_RE = re.compile(
+    r"(?:has\s+[a-z]+\s+subtitles?|subtitles?\s*:|💬|\b(?:no\s+esubs?|esubs?|msubs?|eng\s*subs?)\b|"
+    r"latest\s+uploads|don'?t\s+miss|more\s+updates|join\s*:|@[a-z0-9_]+|https?://|t\.me/|auto-?delete|forward\s+it)",
+    re.I,
+)
+
+def _extract_audio_langs_from_file_and_caption(rfn: str, raw_filename: str, caption: str, meta: dict) -> list:
+    """Extracts audio languages from dedicated caption lines first (🔊, Audio List, Audio Track), then full filename + non-subtitle caption."""
+    langs = []
+    def _collect(text_chunk: str):
+        for pat, name in AUDIO_LANG_PATTERNS:
+            if re.search(pat, text_chunk or "", re.I) and name not in langs:
+                langs.append(name)
+
+    cap_str = str(caption or "")
+    # 1. Dedicated audio lines inside caption (e.g. '🔊 English, Telugu', 'Audio Track: ...', 'Audio List:\n* AAC 2.0 — English')
+    in_audio_list = False
+    for raw_ln in cap_str.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            in_audio_list = False
+            continue
+        if re.match(r"^(?:audio\s*list|audio\s*tracks?|audios?)\s*:?$", ln, re.I):
+            in_audio_list = True
+            continue
+        if in_audio_list:
+            if ln.startswith(("*", "•", "-")):
+                _collect(ln)
+                continue
+            in_audio_list = False
+        if "🔊" in ln or re.match(r"^(?:audio(?:\s*(?:track|list|lang(?:uage)?))?|language)\s*:", ln, re.I):
+            _collect(ln)
+            if re.search(r"\boriginal\s*audio\b", ln, re.I):
+                orig = ORIG_LANG_MAP.get((meta.get("language") or "").lower(), "English")
+                if orig not in langs:
+                    langs.append(orig)
+
+    # 2. Scan raw filename + extracted real filename + non-subtitle/non-promo caption lines (e.g. '[Telugu (AAC 2.0) + English]')
+    safe_cap_lines = []
+    for raw_ln in cap_str.splitlines():
+        ln = raw_ln.strip()
+        if not ln or PROMO_LINE_RE.search(ln):
+            continue
+        # Strip subtitle fragments from the line so 'Has English subtitles' never becomes English audio
+        ln_no_sub = re.sub(r"has\s+[a-z]+\s+subtitles?", " ", ln, flags=re.I)
+        ln_no_sub = re.sub(r"\b(?:english|eng|hindi|arabic|spanish|french)\s+sub(?:title|titles|s)?\b", " ", ln_no_sub, flags=re.I)
+        if not SUB_NOISE_LINE_RE.match(ln_no_sub.strip()):
+            safe_cap_lines.append(ln_no_sub)
+
+    _collect(f"{raw_filename or ''}\n{rfn or ''}\n" + "\n".join(safe_cap_lines[:6]))
+
+    if not langs:
+        langs.append(ORIG_LANG_MAP.get((meta.get("language") or "").lower(), "English"))
+    return langs
+
 def extract_tech_specs(filename="", caption="", file_size_bytes=0, meta=None, amharic_dubbed: bool = False):
     meta = meta or {}
     rfn = extract_real_filename(filename, caption)
-    full = f"{rfn}\n{caption or ''}"
+    full = f"{filename or ''}\n{rfn}\n{caption or ''}"
     qual = extract_resolution_tag(full, (ACTIVE_JOB or {}).get("res_tag", ""))
-    source = next((lbl for pat, lbl in [(r"\b(?:bluray|bdrip|brrip|bd)\b", "BluRay"), (r"\bweb[\s\-]?dl\b", "WEB-DL"), (r"\bwebrip\b", "WEBRip"), (r"\bhdrip\b", "HDRip")] if re.search(pat, full, re.I)), "")
-    codec = "HEVC x265" if re.search(r"\b(x265|h[\.\s]?265|hevc)\b", full, re.I) else ("AV1/VP9" if re.search(r"\b(av1|vp9)\b", full, re.I) else "x264")
-    if re.search(r"\b10\s*-?bit\b", full, re.I) and "10-Bit" not in codec: codec += " 10-Bit"
-    ac = "Dolby Atmos 5.1" if re.search(r"\batmos\b", full, re.I) else ("DDP 5.1 (6CH)" if re.search(r"\b6ch\b|\bddp\s*5\.1\b|\b5[\.\s]1\b", full, re.I) else "AAC 2.0")
+    source = next(
+        (lbl for pat, lbl in [
+            (r"\b(?:blu-?ray|bdrip|brrip|bd)\b", "BluRay"),
+            (r"\bweb[\s\-]?dl\b", "WEB-DL"),
+            (r"\bwebrip\b", "WEBRip"),
+            (r"\bhdrip\b", "HDRip"),
+            (r"\bdvdrip\b", "DVDRip"),
+        ] if re.search(pat, full, re.I)),
+        "",
+    )
+    codec = (
+        "HEVC x265" if re.search(r"\b(x265|h[\.\s]?265|hevc)\b", full, re.I)
+        else ("AV1/VP9" if re.search(r"\b(av1|vp9)\b", full, re.I) else "x264")
+    )
+    if re.search(r"\b10\s*-?bit\b", full, re.I) and "10-Bit" not in codec:
+        codec += " 10-Bit"
+    ac = (
+        "Dolby Atmos 5.1" if re.search(r"\batmos\b", full, re.I)
+        else ("DDP 5.1 (6CH)" if re.search(r"\b(?:6ch|ddp\s*5[\.\s]1|eac3\s*5[\.\s]1|5[\.\s]1)\b", full, re.I)
+        else ("AC3 5.1" if re.search(r"\bac3\b", full, re.I)
+        else ("AAC 5.1" if re.search(r"\baac\s*5[\.\s]1\b", full, re.I) else "AAC 2.0")))
+    )
     dur_m = re.search(r"Duration\s*:\s*([^\r\n]+)", full, re.I) or re.search(r"⏳\s*(\d{1,2}:\d{2}(?::\d{2})?)", full)
+
+    no_subs = bool(re.search(r"\b(?:no\s+esubs?|no\s+subtitles?|without\s+subtitles?)\b", full, re.I))
+    sub_lang_m = re.search(r"Has\s+([A-Za-z]+)\s+subtitles", full, re.I) or re.search(r"Subtitles?\s*:\s*([A-Za-z]+)", full, re.I)
+    has_subs = False if no_subs else bool(
+        sub_lang_m or re.search(r"(?:💬\s*esub|\besubs?\b|\bmsubs?\b|\bsubbed\b|\bsubtitles?\b|\beng\s*subs?\b)", full, re.I)
+    )
+    sub_lang = sub_lang_m.group(1).title() if sub_lang_m else ("English" if has_subs else "")
+
     if amharic_dubbed:
-        return {"real_filename": rfn, "quality": qual or "HD", "raw_quality": qual, "source": source, "codec": codec, "audio_mode": "Amharic Dubbed (በትርጉም)", "audio_tier": 2, "size_str": format_size_human(file_size_bytes), "duration": dur_m.group(1).strip() if dur_m else "", "for_tv": bool("x264" in codec), "audio_lines": ["* Amharic Dubbed (በትርጉም)"]}
-    langs = [n for pat, n in [(r"\b(?:hindi|hin)\b", "Hindi"), (r"\b(?:japanese|jap|jpn)\b", "Japanese"), (r"\b(?:english|eng)\b", "English"), (r"\b(?:korean|kor)\b", "Korean"), (r"\b(?:tamil|tam)\b", "Tamil"), (r"\b(?:telugu|tel)\b", "Telugu"), (r"\b(?:turkish|tur)\b", "Turkish"), (r"\b(?:amharic|amh|ትርጉም)\b", "Amharic")] if re.search(pat, rfn, re.I)]
-    if not langs: langs.append(ORIG_LANG_MAP.get((meta.get("language") or "").lower(), "English"))
-    tier = extract_audio_tier(rfn, len(langs))
-    mode = f"Multi Audio ({', '.join(langs[:5])})" if tier == 3 else (f"Dual Audio ({' + '.join(langs)})" if tier == 2 else f"{langs[0]} ({ac})")
-    return {"real_filename": rfn, "quality": qual or "HD", "raw_quality": qual, "source": source, "codec": codec, "audio_mode": mode, "audio_tier": tier, "size_str": format_size_human(file_size_bytes), "duration": dur_m.group(1).strip() if dur_m else "", "for_tv": bool("x264" in codec), "audio_lines": [f"* {ac} — {l}" for l in langs]}
+        return {
+            "real_filename": rfn, "quality": qual or "HD", "raw_quality": qual, "source": source,
+            "codec": codec, "audio_mode": "Amharic Dubbed (በትርጉም)", "audio_tier": 2,
+            "size_str": format_size_human(file_size_bytes), "duration": dur_m.group(1).strip() if dur_m else "",
+            "for_tv": bool("x264" in codec), "has_subtitles": has_subs, "sub_lang": sub_lang,
+            "audio_lines": ["* Amharic Dubbed (በትርጉም)"],
+        }
+
+    langs = _extract_audio_langs_from_file_and_caption(rfn, filename, caption, meta)
+    tier = extract_audio_tier(full, len(langs))
+    mode = (
+        f"Multi Audio ({', '.join(langs[:5])})" if tier == 3
+        else (f"Dual Audio ({' + '.join(langs[:2])})" if tier == 2 else f"{langs[0]} ({ac})")
+    )
+    return {
+        "real_filename": rfn, "quality": qual or "HD", "raw_quality": qual, "source": source,
+        "codec": codec, "audio_mode": mode, "audio_tier": tier,
+        "size_str": format_size_human(file_size_bytes), "duration": dur_m.group(1).strip() if dur_m else "",
+        "for_tv": bool("x264" in codec), "has_subtitles": has_subs, "sub_lang": sub_lang,
+        "audio_lines": [f"* {ac} — {l}" for l in langs],
+    }
 
 class _SafeTemplateDict(dict):
     def __missing__(self, key):
@@ -2946,11 +3061,8 @@ def build_final_caption(
     checks = []
     if sp.get("for_tv"):
         checks.append("✅ Can be played on TV")
-    sub_m = re.search(r"Has\s+([A-Za-z]+)\s+subtitles", str(caption or ""), re.I)
-    if sub_m:
-        checks.append(f"✅ Has {sub_m.group(1).title()} subtitles")
-    elif re.search(r"\b(?:esub|msub|subbed|subtitles?|eng\s*sub)\b", f"{filename} {caption}", re.I) or not amharic_dubbed:
-        checks.append("✅ Has English subtitles")
+    if sp.get("has_subtitles"):
+        checks.append(f"✅ Has {sp.get('sub_lang') or 'English'} subtitles")
 
     if checks:
         lines.append("")
@@ -12639,6 +12751,39 @@ async def process_queue():
                             return {"handled": False, "verified": 0, "done_all": False}
 
                         verified_here = 0
+                        tried_btn_texts = set()
+                        skipped_res_on_bot = set()
+
+                        async def _restore_quality_menu():
+                            """Re-queries bot if a 1-min auto-delete removed the menu, and auto-reopens the title picker (FiLE Ai)."""
+                            if not winning_query:
+                                return None
+                            restored = await _query_bot_once(winning_query)
+                            if not restored or not getattr(restored, "buttons", None):
+                                return None
+                            if _row_res_tabs(restored):
+                                return restored
+                            has_q = any(
+                                _is_pure_quality_button(getattr(b, "text", "") or "") or parse_quality_descriptor(getattr(b, "text", "") or "") is not None
+                                for r in (restored.buttons or []) for b in r
+                            )
+                            if has_q:
+                                return restored
+                            # Landed on title-picker screen (e.g. FiLE Ai 'Saw' list) -> re-open matching title button
+                            best_b, best_s = None, 0.0
+                            for r in (restored.buttons or []):
+                                for b in r:
+                                    bt = (getattr(b, "text", "") or "").strip()
+                                    if not bt or any(ad in bt.lower() for ad in AD_PROMO_WORDS) or nav_skip_re.match(bt):
+                                        continue
+                                    sc_b = score_title_match_any(bt, alt_variants, target_year=ty, expected_media_type=mtype)
+                                    if sc_b > best_s:
+                                        best_s, best_b = sc_b, b
+                            if best_b and best_s >= 65.0:
+                                opened = await _click_and_refresh(restored, best_b, wait_s=2.8)
+                                if opened and getattr(opened, "buttons", None):
+                                    return opened
+                            return restored
 
                         async def _walk_all_pages_on_current_view(start_msg, forced_res: str = ""):
                             nonlocal verified_here
@@ -12677,7 +12822,7 @@ async def process_queue():
                                 for r_i, row in enumerate(rows_now):
                                     for c_i, b in enumerate(row):
                                         bt = (getattr(b, "text", "") or "").strip()
-                                        if not bt:
+                                        if not bt or bt in tried_btn_texts:
                                             continue
                                         low_bt = bt.lower()
                                         if any(ad in low_bt for ad in AD_PROMO_WORDS):
@@ -12694,12 +12839,13 @@ async def process_queue():
                                         qd = parse_quality_descriptor(bt)
                                         is_pure_qual_btn = _is_pure_quality_button(bt)
                                         if not qd:
-                                            # Allow titled file buttons on @Apple_moviebot that show size/title without resolution text
                                             if is_pure_qual_btn or not re.search(r"\b\d+(?:\.\d+)?\s*(?:GB|MB)\b", bt, re.I):
                                                 continue
                                             qd = {"resolution": forced_res or "", "source": "", "codec": "", "audio_tier": extract_audio_tier(bt), "variant_key": forced_res or "STD", "rank": 200}
 
                                         res_b = qd.get("resolution") or forced_res
+                                        if res_b and res_b in skipped_res_on_bot:
+                                            continue
                                         if qd.get("source") in ("CAM", "HDTS") or not _is_allowed_resolution(res_b, cmd.get("quality_pref")) or not _is_allowed_codec(bt, cmd.get("quality_pref")):
                                             continue
 
@@ -12739,17 +12885,22 @@ async def process_queue():
                                             "rank": qd.get("rank", 0),
                                         })
 
-                                # Deduplicate per bucket on this page: keep best per exact (res+codec) AND best untagged per res
+                                # Keep best candidate per needed (res+codec); drop untagged fallback when that resolution already has a tagged option
                                 best_on_page = {}
+                                tagged_res_present = {c["res"] for c in page_cands if c["has_codec"]}
                                 for c in page_cands:
+                                    if not c["has_codec"] and c["res"] in tagged_res_present:
+                                        continue
                                     k = c["b_key"] if c["has_codec"] else f"{c['res']}_UNTAGGED"
-                                    score_k = (c["audio_tier"], c["rank"])
+                                    score_k = (RESOLUTION_RANK.get(c["res"], 0), c["audio_tier"], c["rank"])
                                     if k not in best_on_page or score_k > best_on_page[k][0]:
                                         best_on_page[k] = (score_k, c)
 
                                 for _, c in sorted(best_on_page.values(), key=lambda x: x[0], reverse=True):
                                     if SKIP_CURRENT_TITLE:
                                         break
+                                    if c["text"] in tried_btn_texts or c["res"] in skipped_res_on_bot:
+                                        continue
                                     needed_chk = _compute_needed_buckets()
                                     if not needed_chk:
                                         return True
@@ -12758,6 +12909,7 @@ async def process_queue():
                                     if not c["has_codec"] and c["res"] != "STD" and not any(nb.startswith(f"{c['res']}_") for nb in needed_chk):
                                         continue
 
+                                    tried_btn_texts.add(c["text"])
                                     live_btn = None
                                     try:
                                         fresh_m = await client.get_messages(bot_ent, ids=cur_msg.id)
@@ -12772,9 +12924,8 @@ async def process_queue():
                                                     break
                                     except Exception:
                                         pass
-                                    # If bot replaced/deleted menu after previous click, restore menu once
-                                    if live_btn is None and winning_query and cur_page == 1:
-                                        restored = await _query_bot_once(winning_query)
+                                    if live_btn is None and cur_page == 1:
+                                        restored = await _restore_quality_menu()
                                         if restored and getattr(restored, "buttons", None):
                                             cur_msg = restored
                                             for rr in restored.buttons:
@@ -12785,19 +12936,28 @@ async def process_queue():
                                                 if live_btn:
                                                     break
                                     if live_btn is None:
-                                        live_btn = c["btn"]
+                                        # Button no longer exists on this menu -> skip this resolution on this bot and move to 720p/480p
+                                        if c["res"] != "STD":
+                                            skipped_res_on_bot.add(c["res"])
+                                        continue
 
                                     ACTIVE_JOB["res_tag"] = "" if c["res"] == "STD" else c["res"]
                                     before_db = _count_stored_files_for_title()
                                     ts0 = time.time()
                                     rc = await smart_click_button(live_btn, bot_u)
                                     if rc and rc.get("external_url"):
+                                        if c["res"] != "STD":
+                                            skipped_res_on_bot.add(c["res"])
                                         continue
                                     got = await wait_for_media_burst(ts0, initial_wait=22.0, quiet_gap=7.0)
                                     after_db = _count_stored_files_for_title()
                                     gained = max(got, max(0, after_db - before_db))
                                     if gained > 0:
                                         verified_here += gained
+                                    else:
+                                        # Unsuitable/duplicate/no-file for this resolution -> immediately move to next resolution (e.g. 1080P -> 720P -> 480P)
+                                        if c["res"] != "STD":
+                                            skipped_res_on_bot.add(c["res"])
                                     await asyncio.sleep(1.2)
 
                                 if not _compute_needed_buckets():
