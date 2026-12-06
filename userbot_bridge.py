@@ -12156,8 +12156,6 @@ async def on_media_arrival(event):
         meta = await fetch_exact_dub_meta(rfn, job_year or extract_year_from_text(rfn), force_type="movie" if MOVIES_ONLY else ("series" if ep != "MOVIE" else "movie"))
     else:
         meta = await fetch_meta(t_meta, job_year or extract_year_from_text(rfn), force_type="movie" if MOVIES_ONLY else ("series" if ep != "MOVIE" else None))
-    else:
-        meta = await fetch_meta(t_meta, job_year or extract_year_from_text(rfn), force_type="series" if ep != "MOVIE" else None)
     if is_amh_dub and (meta.get("language") or "").lower() == "am":
         is_amh_dub = False
     pk = normalize_title_key(meta.get("public_title") or t_meta)
@@ -14101,7 +14099,7 @@ def build_dynamic_system_prompt() -> str:
     return (
         f"You are THE BACKROOM AUTONOMOUS AI ASSISTANT (Date: {current_utc_date_str()}). You think, reason, and obey the owner naturally using your real tools.\n"
         + ("MODE: STRICTLY MOVIES-ONLY ACCOUNT. Never queue TV series, episodes, or Series Index actions; always pass media_type='movie'.\n" if MOVIES_ONLY else "")
-        f"LIVE STATE: ActiveJob={ACTIVE_JOB} | Queue={len(TITLE_QUEUE)} | AutoCrawler={'ON' if AUTO_DISCOVERY_ENABLED else 'OFF (Manual .checklatest)'} | SearchBots={get_configured_search_bots()} | DeliveryBots={[b['username'] for b in BOT_POOL]} | PinnedContext={json.dumps(PINNED_ENTITIES)}\n"
+        + f"LIVE STATE: ActiveJob={ACTIVE_JOB} | Queue={len(TITLE_QUEUE)} | AutoCrawler={'ON' if AUTO_DISCOVERY_ENABLED else 'OFF (Manual .checklatest)'} | SearchBots={get_configured_search_bots()} | DeliveryBots={[b['username'] for b in BOT_POOL]} | PinnedContext={json.dumps(PINNED_ENTITIES)}\n"
         f"OWNER PREFERENCES:\n{prefs}\n"
         f"LEARNED BOT PLAYBOOKS:\n{plays}\n"
         f"PERMANENT RULES:\n{rules or '- None'}\n"
