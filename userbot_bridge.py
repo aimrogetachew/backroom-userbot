@@ -13163,6 +13163,7 @@ async def process_queue():
 
                         res_tab_re = re.compile(r"^(?:360p|480p|540p|720p|1080p|2160p|4k|all)$", re.I)
                         next_re = re.compile(r"^(?:next(?:\s*page)?\s*[»>➡️⏩▶️]*|[»>➡️⏩▶️]+)$", re.I)
+                        prev_re = re.compile(r"^(?:[«<⬅️⏪◀️]*\s*prev(?:ious)?(?:\s*page)?\s*[«<⬅️⏪◀️]*|[«<⬅️⏪◀️]+)$", re.I)
                         nav_skip_re = re.compile(
                             r"^(?:[<«⬅️⏪🔙]\s*back|back|❌?\s*close|prev(?:ious)?|⬅️|⏪|«|<|send\s*all\s*via\s*pm|home|menu|cancel|\.\.\.|…|\d{1,3}\s*/\s*\d{1,3})$",
                             re.I,
@@ -13230,8 +13231,30 @@ async def process_queue():
                                 return num_btns[higher[0]], higher[0]
                             return None, cur_page
 
-                        async def _click_and_refresh(msg_obj, btn_obj, max_wait_s: float = 9.0):
-                            """Clicks inline button and polls until message actually edits or a new menu message arrives."""
+                        def _find_prev_btn(msg_obj, cur_page: int):
+                            num_btns = {}
+                            detected_cur = cur_page
+                            for row in (getattr(msg_obj, "buttons", None) or []):
+                                for b in row:
+                                    bt = (getattr(b, "text", "") or "").strip()
+                                    if not bt:
+                                        continue
+                                    if prev_re.match(bt) or ("prev" in bt.lower() and len(bt) <= 14):
+                                        return b, max(1, cur_page - 1)
+                                    m_act = re.fullmatch(r"[·•\[\(«]\s*(\d{1,3})\s*[·•\]\)»]", bt)
+                                    if m_act:
+                                        detected_cur = int(m_act.group(1))
+                                        continue
+                                    m_num = re.fullmatch(r"(\d{1,3})", bt)
+                                    if m_num:
+                                        num_btns[int(m_num.group(1))] = b
+                            want = detected_cur - 1
+                            if want >= 1 and want in num_btns:
+                                return num_btns[want], want
+                            return None, cur_page
+
+                        async def _click_and_refresh(msg_obj, btn_obj, max_wait_s: float = 5.5):
+                            """Clicks inline button and polls fast (0.35s) until message edits or a new menu arrives."""
                             old_sig = _msg_sig(msg_obj)
                             try:
                                 await asyncio.wait_for(btn_obj.click(), timeout=8.0)
@@ -13240,9 +13263,9 @@ async def process_queue():
                             except Exception:
                                 return None
 
-                            deadline = time.time() + max(2.5, max_wait_s)
+                            deadline = time.time() + max(1.8, max_wait_s)
                             while time.time() < deadline:
-                                await asyncio.sleep(0.85)
+                                await asyncio.sleep(0.35)
                                 try:
                                     upd = await client.get_messages(bot_ent, ids=msg_obj.id)
                                     if upd and _is_usable_menu_msg(upd) and _msg_sig(upd) != old_sig:
@@ -13277,8 +13300,8 @@ async def process_queue():
                             lm = await client.get_messages(bot_ent, limit=1)
                             mid0 = lm[0].id if lm else 0
                             await client.send_message(bot_ent, q_text)
-                            for _w in range(10):
-                                await asyncio.sleep(1.0)
+                            for _w in range(20):
+                                await asyncio.sleep(0.4)
                                 async for m in client.iter_messages(bot_ent, min_id=mid0, limit=8):
                                     if not m.out and _is_usable_menu_msg(m):
                                         return m
@@ -13479,6 +13502,204 @@ async def process_queue():
 
                         async def _walk_all_pages_on_current_view(start_msg, forced_res: str = "", trust_header: bool = False):
                             nonlocal verified_here
+                            if mtype == "movie":
+                                cur_msg = start_msg
+                                cur_page = 1
+                                seen_sigs = set()
+                                all_cands = []
+                                max_scan_pages = 8
+
+                                # Pass 1: Fast-scan all pages to collect every candidate spec without clicking downloads yet
+                                while cur_msg and cur_page <= max_scan_pages and not SKIP_CURRENT_TITLE:
+                                    rows_now = getattr(cur_msg, "buttons", None) or []
+                                    sig = _msg_sig(cur_msg)
+                                    if sig in seen_sigs:
+                                        break
+                                    seen_sigs.add(sig)
+
+                                    cur_stype = _classify_bot_screen(cur_msg)
+                                    is_res_page = (cur_stype == "RESOLUTION_PAGE")
+                                    hdr_match_now = trust_header or is_res_page or _header_matches_target(cur_msg)
+                                    if not hdr_match_now and re.search(r"\bpage\s+\d+\s+of\s+\d+\b", (getattr(cur_msg, "raw_text", None) or cur_msg.text or ""), re.I):
+                                        try:
+                                            prev_ms = await client.get_messages(bot_ent, max_id=cur_msg.id, limit=2)
+                                            for pm in (prev_ms or []):
+                                                if not pm.out and _header_matches_target(pm):
+                                                    hdr_match_now = True
+                                                    break
+                                        except Exception:
+                                            pass
+
+                                    for row in rows_now:
+                                        for b in row:
+                                            bt = (getattr(b, "text", "") or "").strip()
+                                            if not bt or bt in tried_btn_texts:
+                                                continue
+                                            if AUTO_DELETE_BTN_RE.search(bt) or _was_button_clicked_recently(bot_u, slug_cur, bt, getattr(b, "data", None), _chcrawl_btn_url(b)):
+                                                continue
+                                            low_bt = bt.lower()
+                                            if any(ad in low_bt for ad in AD_PROMO_WORDS) or "change category" in low_bt:
+                                                continue
+                                            if nav_skip_re.match(bt) or next_re.match(bt) or prev_re.match(bt):
+                                                continue
+                                            if re.fullmatch(r"[·•\[\(«]?\s*\d{1,3}\s*[·•\]\)»]?", bt):
+                                                continue
+                                            if res_tab_re.fullmatch(re.sub(r"[^\w]", "", bt)):
+                                                continue
+                                            if multipart_re.search(bt):
+                                                continue
+
+                                            qd = parse_quality_descriptor(bt)
+                                            is_pure_qual_btn = is_res_page or _is_pure_quality_button(bt)
+                                            if not qd:
+                                                if is_pure_qual_btn or not re.search(r"\b\d+(?:\.\d+)?\s*(?:GB|MB)\b", bt, re.I):
+                                                    continue
+                                                qd = {"resolution": forced_res or "", "source": "", "codec": "", "audio_tier": extract_audio_tier(bt), "variant_key": forced_res or "STD", "rank": 200}
+
+                                            res_b = qd.get("resolution") or forced_res
+                                            if qd.get("source") in ("CAM", "HDTS") or not _is_allowed_resolution(res_b, cmd.get("quality_pref")) or not _is_allowed_codec(bt, cmd.get("quality_pref")):
+                                                continue
+
+                                            if is_pure_qual_btn:
+                                                if not hdr_match_now or init_tabs:
+                                                    continue
+                                            elif score_title_match_any(bt, alt_variants, target_year=ty, expected_media_type="movie") < 65.0:
+                                                continue
+
+                                            b_key, _, _ = canonical_quality_bucket(qd.get("variant_key") or "", res_b)
+                                            all_cands.append({
+                                                "page": cur_page, "text": bt,
+                                                "b_key": b_key, "res": res_b or "STD",
+                                                "has_codec": bool(qd.get("codec")),
+                                                "source": qd.get("source") or "",
+                                                "audio_tier": qd.get("audio_tier", 1),
+                                                "rank": qd.get("rank", 0),
+                                                "size_b": _parse_size_bytes(bt),
+                                            })
+
+                                    nxt_btn, nxt_page = _find_next_btn(cur_msg, cur_page)
+                                    if not nxt_btn:
+                                        break
+                                    next_msg = await _click_and_refresh(cur_msg, nxt_btn, max_wait_s=4.5)
+                                    if not next_msg or _msg_sig(next_msg) == sig:
+                                        break
+                                    cur_msg = next_msg
+                                    cur_page = nxt_page
+
+                                # Pass 2: Pick ONLY the single best winner globally across all scanned pages
+                                needed_now = _compute_needed_buckets()
+                                if not needed_now or not all_cands:
+                                    return not bool(needed_now)
+
+                                tagged_res_present = {c["res"] for c in all_cands if c["has_codec"]}
+                                best_per_bucket = {}
+                                for c in all_cands:
+                                    if not c["has_codec"] and c["res"] in tagged_res_present:
+                                        continue
+                                    if c["has_codec"] and "_" in c["b_key"]:
+                                        is_needed = (c["b_key"] in needed_now) or (
+                                            c["audio_tier"] >= 2
+                                            and not is_already_in_any_channel(clean_t, "MOVIE", c["b_key"], min_audio_tier=c["audio_tier"])
+                                        )
+                                    elif c["res"] != "STD":
+                                        is_needed = any(nb.startswith(f"{c['res']}_") for nb in needed_now)
+                                    else:
+                                        is_needed = bool(needed_now)
+                                    if not is_needed:
+                                        continue
+
+                                    k = c["b_key"] if c["has_codec"] else f"{c['res']}_UNTAGGED"
+                                    c_score = (
+                                        c["audio_tier"],
+                                        1 if c["source"] in ("BluRay", "WEB-DL") else 0,
+                                        1 if (0 < c["size_b"] <= 2_500_000_000) else 0,
+                                        c["rank"],
+                                        -(c["size_b"] or 9_999_999_999),
+                                    )
+                                    if k not in best_per_bucket or c_score > best_per_bucket[k][0]:
+                                        best_per_bucket[k] = (c_score, c)
+
+                                winners_by_page = {}
+                                for _, w in best_per_bucket.values():
+                                    winners_by_page.setdefault(w["page"], []).append(w)
+                                if not winners_by_page:
+                                    return False
+
+                                async def _goto_page(target_p: int):
+                                    nonlocal cur_msg, cur_page
+                                    for _ in range(max_scan_pages + 2):
+                                        if not cur_msg or cur_page == target_p or SKIP_CURRENT_TITLE:
+                                            return cur_page == target_p
+                                        if target_p < cur_page:
+                                            pb, pp = _find_prev_btn(cur_msg, cur_page)
+                                            if pb:
+                                                nm = await _click_and_refresh(cur_msg, pb, max_wait_s=4.5)
+                                                if nm and _msg_sig(nm) != _msg_sig(cur_msg):
+                                                    cur_msg, cur_page = nm, pp
+                                                    continue
+                                            restored = await _restore_quality_menu()
+                                            if not restored:
+                                                return False
+                                            cur_msg, cur_page = restored, 1
+                                        else:
+                                            nb, np = _find_next_btn(cur_msg, cur_page)
+                                            if not nb:
+                                                return False
+                                            nm = await _click_and_refresh(cur_msg, nb, max_wait_s=4.5)
+                                            if not nm or _msg_sig(nm) == _msg_sig(cur_msg):
+                                                return False
+                                            cur_msg, cur_page = nm, np
+                                    return cur_page == target_p
+
+                                # Pass 3: Rapid-fire click winners (descending page order), then wait ONCE for all files
+                                before_db = _count_stored_files_for_title()
+                                burst_t0 = time.time()
+                                clicks_sent = 0
+                                ACTIVE_JOB["res_tag"] = forced_res or ""
+
+                                for pg in sorted(winners_by_page.keys(), reverse=True):
+                                    if SKIP_CURRENT_TITLE:
+                                        break
+                                    if not await _goto_page(pg):
+                                        continue
+                                    for w in winners_by_page[pg]:
+                                        if SKIP_CURRENT_TITLE or w["text"] in tried_btn_texts:
+                                            continue
+                                        tried_btn_texts.add(w["text"])
+                                        live_btn = None
+                                        try:
+                                            fm = await client.get_messages(bot_ent, ids=cur_msg.id)
+                                            if fm and getattr(fm, "buttons", None):
+                                                cur_msg = fm
+                                                live_btn = next(
+                                                    (bb for rr in fm.buttons for bb in rr if (getattr(bb, "text", "") or "").strip() == w["text"]),
+                                                    None,
+                                                )
+                                        except Exception:
+                                            pass
+                                        if live_btn is None:
+                                            restored = await _restore_quality_menu()
+                                            if restored:
+                                                cur_msg, cur_page = restored, 1
+                                                if await _goto_page(pg):
+                                                    live_btn = next(
+                                                        (bb for rr in (cur_msg.buttons or []) for bb in rr if (getattr(bb, "text", "") or "").strip() == w["text"]),
+                                                        None,
+                                                    )
+                                        if live_btn is None:
+                                            continue
+                                        rc = await smart_click_button(live_btn, bot_u)
+                                        if rc and (rc.get("external_url") or rc.get("skipped_already_clicked") or rc.get("skipped_blocked")):
+                                            continue
+                                        clicks_sent += 1
+                                        await asyncio.sleep(1.3)
+
+                                if clicks_sent > 0:
+                                    got = await wait_for_media_burst(burst_t0, initial_wait=16.0, quiet_gap=4.0, max_total=60.0)
+                                    after_db = _count_stored_files_for_title()
+                                    verified_here += max(got, max(0, after_db - before_db))
+                                return not bool(_compute_needed_buckets())
+
                             cur_msg = start_msg
                             cur_page = 1
                             seen_sigs = set()
