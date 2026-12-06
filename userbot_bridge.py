@@ -72,6 +72,22 @@ PORT = int(os.environ.get("PORT", 10000))
 MAX_STORAGE_CHANNELS = 35
 MIN_VIDEO_SIZE_BYTES = 15 * 1024 * 1024
 
+BOT_MODE = os.environ.get("BOT_MODE", "all").strip().lower()  # "all" | "movies" | "series"
+MOVIES_ONLY = BOT_MODE == "movies"
+ENABLE_DELIVERY_POLLING = os.environ.get(
+    "ENABLE_DELIVERY_POLLING", "false" if MOVIES_ONLY else "true"
+).strip().lower() in ("1", "true", "yes", "on")
+ENABLE_STORE_BOT = os.environ.get(
+    "ENABLE_STORE_BOT", "false" if MOVIES_ONLY else "true"
+).strip().lower() in ("1", "true", "yes", "on")
+ENABLE_RELEASE_CHECKER = os.environ.get(
+    "ENABLE_RELEASE_CHECKER", "true" if MOVIES_ONLY else "false"
+).strip().lower() in ("1", "true", "yes", "on")
+SERIES_CHANNEL_KEYS = {"series", "series_2", "series_3", "series_4", "series_index"}
+SERIES_CHANNEL_IDS = {
+    -1005974744576, -1005680288077, -1005980392497, -1006068218538, -1003602783407
+}
+
 os.makedirs("backups", exist_ok=True)
 os.makedirs("development", exist_ok=True)
 
@@ -95,6 +111,10 @@ DETAILED_GENRE_TITLES = {
     "classic_90s": "Vault • 90s & Classic Cinema", "franchise_vault": "Vault • Movie Franchises",
     "series_index": "Series Index Cards"
 }
+if MOVIES_ONLY:
+    DEFAULT_CHANNELS = {k: v for k, v in DEFAULT_CHANNELS.items() if k not in SERIES_CHANNEL_KEYS}
+    DETAILED_GENRE_TITLES = {k: v for k, v in DETAILED_GENRE_TITLES.items() if k != "series_index"}
+    SERIES_INDEX_CHANNEL = 0
 CATEGORY_EMOJIS = {
     "hindi": "🇮🇳", "english": "🌎", "series": "📺", "amharic": "🇪🇹", "amharic_dubbed": "🎙️🇪🇹",
     "korean": "🇰🇷", "horror": "👻", "action": "💥", "anime": "⛩", "animation": "🧸",
@@ -918,7 +938,11 @@ def get_all_registered_storage_channels(include_disabled: bool = False) -> list:
         q += " WHERE enabled=1"
     rows = conn.execute(q + " ORDER BY channel_title ASC").fetchall()
     conn.close()
-    return [r for r in rows if r[0] and r[0] != ich and r[0] != BANNER_CHANNEL_ID]
+    return [
+        r for r in rows
+        if r[0] and r[0] != ich and r[0] != BANNER_CHANNEL_ID
+        and not (MOVIES_ONLY and int(r[0]) in SERIES_CHANNEL_IDS)
+    ]
 
 def memory_upsert(scope: str, key: str, value: str) -> str:
     sc, k, v = (scope or "memory").lower(), (key or "note").strip().lower(), str(value or "").strip()
@@ -1161,6 +1185,8 @@ async def sync_created_channels_from_dialogs():
             if not dlg.is_channel: continue
             dt = (dlg.name or "").strip().lower()
             cid = int(dlg.id)
+            if MOVIES_ONLY and (cid in SERIES_CHANNEL_IDS or "series" in dt):
+                continue
             matched_ck = None
             for tt, ck in t2k.items():
                 if dt == tt or tt in dt:
@@ -2194,6 +2220,8 @@ def _extract_mirror_row(channel_id: int, m):
     rfn = extract_real_filename(fn, cap)
     ct = normalize_title_key(rfn)
     ep = extract_season_ep_tag(comb, "S01")
+    if MOVIES_ONLY and ep != "MOVIE":
+        return None
     ct = _strip_ep_from_title(ct, ep)
     rt = extract_resolution_tag(comb, "") or "STD"
     at = extract_audio_tier(comb)
@@ -2394,7 +2422,7 @@ def register_live_delta_listeners():
         conn.execute("UPDATE channel_scan_state SET newest_msg_id=MAX(newest_msg_id, ?), total_indexed=total_indexed+1 WHERE channel_id=?", (ev.message.id, ev.chat_id))
         conn.execute("UPDATE storage_channels SET last_scanned_message_id=MAX(last_scanned_message_id, ?) WHERE channel_id=?", (ev.message.id, ev.chat_id))
         conn.commit(); conn.close()
-        if rec[7] and rec[7] != "unknown" and re.match(r"^S\d{2}E\d{2,4}$", (rec[8] or "").upper()):
+        if not MOVIES_ONLY and rec[7] and rec[7] != "unknown" and re.match(r"^S\d{2}E\d{2,4}$", (rec[8] or "").upper()):
             _schedule_auto_series_card(rec[7], rec[8])
         _schedule_web_sync(delay_sec=12.0)
 
@@ -3386,7 +3414,7 @@ def detect_category(filename, caption, meta, amharic_dubbed: bool = False):
     if re.search(r"\b(anime|demon slayer|solo leveling|jujutsu|naruto|one piece|bleach|attack on titan|blue lock)\b", f"{fn_low} {meta.get('public_title','').lower()}") or ("animation" in g_low and lang == "ja"): return "anime"
     if lang == "zh" and "chinese_donghua" in ch_map: return "chinese_donghua"
     if "animation" in g_low: return "animation"
-    if meta.get("is_series") or re.search(r"\b(S\d{1,2}\s*E\d{1,3}|Season\s*\d+|Episode\s*\d+|EP\.?\s*\d+)\b", fn_low, re.I): return "series"
+    if not MOVIES_ONLY and (meta.get("is_series") or re.search(r"\b(S\d{1,2}\s*E\d{1,3}|Season\s*\d+|Episode\s*\d+|EP\.?\s*\d+)\b", fn_low, re.I)): return "series"
     if lang == "am" or re.search(r"[\u1200-\u137F]+|amharic", fn_low): return "amharic"
     if lang in ("ta", "te", "ml", "kn") and "south_indian" in ch_map: return "south_indian"
     if lang in ("es", "fr", "de", "it") and "european" in ch_map: return "european"
@@ -4103,6 +4131,8 @@ async def update_series_index_card(
     alias_titles: list = None,
     upgrade_to_landscape: bool = True
 ):
+    if MOVIES_ONLY:
+        return "movies_only"
     pub = (meta or {}).get("public_title") or "Series"
     slug = make_slug_key(normalize_title_key(pub))
     pending = AUTO_CARD_TIMERS.get(slug)
@@ -7857,7 +7887,7 @@ async def run_trending_via_channels(raw_arg: str = ""):
 async def run_trending_via_bots(raw_arg: str = ""):
     """Fetches Top Trending Series/Movies/Anime from TMDB and queues missing ones directly to Resource Search Bots."""
     parts = (raw_arg or "").lower().split()
-    if "movie" in parts or "movies" in parts:
+    if MOVIES_ONLY or "movie" in parts or "movies" in parts:
         mtype = "movie"
     elif "anime" in parts:
         mtype = "anime"
@@ -8381,6 +8411,19 @@ async def _advanced_manual_commands_router(event):
     parts = raw.split(None, 1)
     cmd = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if MOVIES_ONLY and cmd in {
+        ".tvget", ".webget", ".hlget", ".chget", ".bothget", ".animeget",
+        ".tvsearch", ".websearch", ".hlsearch", ".chsearch", ".bothsearch", ".animesearch",
+        ".chrefill", ".chtrend", ".chstatus", ".chstop",
+        ".refill", ".botrefill", ".rebuild", ".delcard", ".delcards", ".delseries", ".fixarcs",
+    }:
+        await client.send_message(
+            "me",
+            "🎬 <b>Movies-Only Account:</b> Series &amp; channel-crawler commands are disabled here.",
+            parse_mode="HTML",
+        )
+        raise events.StopPropagation
 
     if cmd in (".releasecheck", ".rc"):
         sub = arg.lower().strip()
@@ -9382,14 +9425,17 @@ async def init_all_delivery_bots():
                         b = {"token": tok, "username": uname, "role": roles[i] if i < 3 else "backup"}
                         BOT_POOL.append(b)
                         # Let poll_store_bot() own @Backroomstorebot so Telegram never throws 409 Conflict
-                        if uname.lower() != STORE_BOT_USERNAME.lower() and tok != STORE_BOT_TOKEN:
+                        if ENABLE_DELIVERY_POLLING and uname.lower() != STORE_BOT_USERNAME.lower() and tok != STORE_BOT_TOKEN:
                             asyncio.create_task(poll_single_delivery_bot(b))
             except Exception:
                 pass
     for cid in set(load_all_channels_from_db().values()):
+        if MOVIES_ONLY and int(cid) in SERIES_CHANNEL_IDS:
+            continue
         await promote_all_bots_in_channel(cid)
     asyncio.create_task(button_repair_worker())
-    asyncio.create_task(release_checker_scheduler_loop())
+    if ENABLE_RELEASE_CHECKER:
+        asyncio.create_task(release_checker_scheduler_loop())
 
 # ============================================================================
 # 6B. @BACKROOMSTOREBOT — MULTI-FILE/SERIES BATCH UPLOADER & LIVE EDIT STUDIO
@@ -9875,6 +9921,8 @@ async def _execute_confirmed_storebot_draft(session: aiohttp.ClientSession, tok:
 
 async def poll_store_bot():
     """Owns @Backroomstorebot: Multi-File/Series Uploader + Live Manual Edit Studio + Reference Delivery Menus."""
+    if not ENABLE_STORE_BOT:
+        return
     tok = STORE_BOT_TOKEN or next((b["token"] for b in BOT_POOL if (b.get("username") or "").lower() == STORE_BOT_USERNAME.lower()), "")
     if not tok:
         print(f"ℹ️ Set STORE_BOT_TOKEN (or add @{STORE_BOT_USERNAME} token to BOT_TOKEN_*) to enable @Backroomstorebot Studio.")
@@ -10817,7 +10865,7 @@ async def check_latest_releases(media_kind: str = "all", year: int = None, limit
         }
         conn.close()
 
-        mk = (media_kind or "all").lower()
+        mk = "movie" if MOVIES_ONLY else (media_kind or "all").lower()
         candidates = []
         if mk in ("all", "movie", "movies"):
             candidates += await tmdb_discover_or_trending(media_type="movie", year=yr, limit=18)
@@ -10895,6 +10943,8 @@ def _schedule_web_sync(delay_sec: float = 12.0):
 
 async def sync_arcs_to_web(silent: bool = False) -> str:
     """Pushes all cached anime/series episode arcs from SQLite to Cloudflare D1 episode_arcs."""
+    if MOVIES_ONLY:
+        return "🎬 Movies-only mode: episode arcs sync skipped."
     if not WEBHOOK_SECRET:
         return "⚠️ <code>TELEGRAM_WEBHOOK_SECRET</code> is not set."
     conn = sqlite3.connect("storage_index.db", timeout=30)
@@ -10973,7 +11023,8 @@ async def sync_mirror_to_web(reset_first: bool = False, silent: bool = False) ->
             "FROM media_mirror m "
             "INNER JOIN storage_channels sc ON sc.channel_id = m.channel_id AND sc.enabled = 1 "
             "WHERE m.clean_title IS NOT NULL AND m.clean_title != '' AND m.clean_title != 'unknown' "
-            "AND NOT EXISTS ("
+            + ("AND m.ep_tag = 'MOVIE' " if MOVIES_ONLY else "")
+            + "AND NOT EXISTS ("
             "  SELECT 1 FROM synced_to_web_bot s "
             "  WHERE s.channel_id = m.channel_id AND s.message_id = m.msg_id"
             ") "
@@ -12094,12 +12145,17 @@ async def on_media_arrival(event):
 
     # ALWAYS trust the actual episode tag inside the incoming file/caption FIRST (fixes S02E01 stamped as S02E06!)
     detected_ep = extract_season_ep_tag(comb, job.get("season_tag", "S01"))
-    ep = detected_ep if detected_ep != "MOVIE" else (job.get("ep_tag") or "MOVIE")
+    if MOVIES_ONLY and (detected_ep != "MOVIE" or detect_series_signal(comb)):
+        FILE_COMPLETED_EVENT.set()
+        return
+    ep = "MOVIE" if MOVIES_ONLY else (detected_ep if detected_ep != "MOVIE" else (job.get("ep_tag") or "MOVIE"))
 
     is_hindi_dub = bool(re.search(r"\b(?:hindi\s*dub(?:bed)?|hin\s*dub|dubbed\s*in\s*hindi)\b", f"{raw_fn} {cap}", re.I))
     is_amh_dub = bool(re.search(r"ትርጉም|በትርጉም|hindi_amharic", f"{raw_fn} {cap} {getattr(sender, 'first_name', '')}".lower()))
     if is_hindi_dub or is_amh_dub:
-        meta = await fetch_exact_dub_meta(rfn, job_year or extract_year_from_text(rfn), force_type="series" if ep != "MOVIE" else "movie")
+        meta = await fetch_exact_dub_meta(rfn, job_year or extract_year_from_text(rfn), force_type="movie" if MOVIES_ONLY else ("series" if ep != "MOVIE" else "movie"))
+    else:
+        meta = await fetch_meta(t_meta, job_year or extract_year_from_text(rfn), force_type="movie" if MOVIES_ONLY else ("series" if ep != "MOVIE" else None))
     else:
         meta = await fetch_meta(t_meta, job_year or extract_year_from_text(rfn), force_type="series" if ep != "MOVIE" else None)
     if is_amh_dub and (meta.get("language") or "").lower() == "am":
@@ -12971,8 +13027,17 @@ async def process_queue():
                 cmd, send_init = TITLE_QUEUE.popleft()
                 if isinstance(cmd, str): cmd = parse_smart_user_command(cmd)
                 q, ty = cmd["title"], cmd.get("year")
-                corr = await resolve_corrected_title(q, target_year=ty, prefer_kind=cmd.get("media_type"))
-                meta = corr.get("meta") or await fetch_meta(q, ty, force_type=cmd.get("media_type"))
+                if MOVIES_ONLY and (cmd.get("media_type") == "series" or cmd.get("seasons") or cmd.get("episodes")):
+                    if cmd.get("manual"):
+                        await client.send_message(
+                            "me",
+                            f"🎬 <b>Movies-Only Mode:</b> Skipped series request <code>{_esc_html(q)}</code>.",
+                            parse_mode="HTML",
+                        )
+                    continue
+                prefer_kind = "movie" if MOVIES_ONLY else cmd.get("media_type")
+                corr = await resolve_corrected_title(q, target_year=ty, prefer_kind=prefer_kind)
+                meta = corr.get("meta") or await fetch_meta(q, ty, force_type=prefer_kind)
                 pop = corr.get("official_title") or meta.get("public_title") or q
                 ty = ty or corr.get("year")
                 if corr.get("corrected") and cmd.get("manual"):
@@ -12981,7 +13046,7 @@ async def process_queue():
                         f"✨ <b>Title Auto-Corrected:</b> <code>{_esc_html(q)}</code> → <code>{_esc_html(pop)}</code>",
                         parse_mode="HTML",
                     )
-                mtype = cmd.get("media_type") or corr.get("media_type") or ("series" if (meta.get("is_series") or cmd.get("seasons") or cmd.get("season") or cmd.get("episodes")) else "movie")
+                mtype = "movie" if MOVIES_ONLY else (cmd.get("media_type") or corr.get("media_type") or ("series" if (meta.get("is_series") or cmd.get("seasons") or cmd.get("season") or cmd.get("episodes")) else "movie"))
                 clean_t = normalize_title_key(pop)
                 if clean_t == "unknown": continue
 
@@ -13746,7 +13811,11 @@ async def process_queue():
     finally:
         CURRENT_PIPELINE_ACTIVE, ACTIVE_JOB = False, None
 
-CRAWLER_MODES = ["movie", "anime", "animation", "bollywood", "korean", "turkish", "horror", "action", "scifi", "crime", "tv"]
+CRAWLER_MODES = (
+    ["movie", "animation", "bollywood", "korean", "turkish", "horror", "action", "scifi", "crime"]
+    if MOVIES_ONLY else
+    ["movie", "anime", "animation", "bollywood", "korean", "turkish", "horror", "action", "scifi", "crime", "tv"]
+)
 
 async def auto_discovery_crawler_worker():
     """Stays idle by default (AUTO_DISCOVERY_ENABLED=False). Only runs if owner explicitly enables `.auto on`."""
@@ -14017,6 +14086,12 @@ AGENT_TOOL_DECLARATIONS = [
     {"name": "download_franchise_movies", "description": "Resolves a movie franchise or universe (e.g. Saw, Scream, John Wick, Fast & Furious, MCU, DC, Conjuring) via TMDB, sorts chronologically from Part 1 up to the latest released date (skipping unreleased future films), skips already-complete vault titles, queues missing movies/qualities across all healthy bots, and auto-tracks future sequels. Set mode='auto' to discover trending missing franchises automatically.", "parameters": {"type": "OBJECT", "properties": {"franchise_name": {"type": "STRING"}, "mode": {"type": "STRING"}, "cutoff_date": {"type": "STRING"}, "quality_pref": {"type": "STRING"}, "from_year": {"type": "INTEGER"}, "max_franchises": {"type": "INTEGER"}}}},
 ]
 
+if MOVIES_ONLY:
+    AGENT_TOOL_DECLARATIONS = [
+        t for t in AGENT_TOOL_DECLARATIONS
+        if t["name"] not in {"refill_series", "search_tv_series_index", "repopulate_series_index"}
+    ]
+
 def build_dynamic_system_prompt() -> str:
     conn = sqlite3.connect("storage_index.db")
     prefs = "\n".join(f"- {k}: {v}" for k, v in conn.execute("SELECT pref_key, pref_value FROM owner_preferences").fetchall())
@@ -14025,6 +14100,7 @@ def build_dynamic_system_prompt() -> str:
     conn.close()
     return (
         f"You are THE BACKROOM AUTONOMOUS AI ASSISTANT (Date: {current_utc_date_str()}). You think, reason, and obey the owner naturally using your real tools.\n"
+        + ("MODE: STRICTLY MOVIES-ONLY ACCOUNT. Never queue TV series, episodes, or Series Index actions; always pass media_type='movie'.\n" if MOVIES_ONLY else "")
         f"LIVE STATE: ActiveJob={ACTIVE_JOB} | Queue={len(TITLE_QUEUE)} | AutoCrawler={'ON' if AUTO_DISCOVERY_ENABLED else 'OFF (Manual .checklatest)'} | SearchBots={get_configured_search_bots()} | DeliveryBots={[b['username'] for b in BOT_POOL]} | PinnedContext={json.dumps(PINNED_ENTITIES)}\n"
         f"OWNER PREFERENCES:\n{prefs}\n"
         f"LEARNED BOT PLAYBOOKS:\n{plays}\n"
@@ -14403,6 +14479,9 @@ async def on_outgoing_trigger(event):
 
     if event.chat_id == ME_USER_ID:
         low = text.lower()
+        if MOVIES_ONLY and low.startswith((".rebuildindex", ".refillindex", ".chcrawl", ".chget", ".chstatus", ".chstop", ".refill")):
+            await event.reply("🎬 <b>Movies-Only Account:</b> Run series commands on your main userbot.", parse_mode="HTML")
+            return
 
         if PENDING_CONFIRMATION:
             if time.time() > PENDING_CONFIRMATION["expires_at"]:
