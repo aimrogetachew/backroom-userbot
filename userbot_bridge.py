@@ -27,11 +27,31 @@ API_HASH = os.environ.get("API_HASH", "")
 SESSION_STRING = os.environ.get("SESSION_STRING", "")
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-BOT_TOKEN_2 = os.environ.get("BOT_TOKEN_2", "").strip()
-BOT_TOKEN_3 = os.environ.get("BOT_TOKEN_3", "").strip()
 WEBSITE_BOT_TOKEN = os.environ.get("WEBSITE_BOT_TOKEN", "").strip()
 WEBSITE_BOT_USERNAME = os.environ.get("WEBSITE_BOT_USERNAME", "").lstrip("@").strip()
-RAW_BOT_TOKENS = [t for t in [BOT_TOKEN, BOT_TOKEN_2, BOT_TOKEN_3] if t and t != WEBSITE_BOT_TOKEN]
+SERIES_BOT_SELECTION_MODE = os.environ.get("SERIES_BOT_SELECTION_MODE", "balanced").strip().lower()  # "balanced" | "random"
+
+def _collect_all_delivery_bot_tokens() -> list:
+    tokens = []
+    def _add(raw_val: str):
+        for part in re.split(r"[\s,;]+", str(raw_val or "").strip()):
+            t = part.strip()
+            if t and ":" in t and t != WEBSITE_BOT_TOKEN and t not in tokens:
+                tokens.append(t)
+
+    _add(BOT_TOKEN)
+    numbered = []
+    for k_name, k_val in os.environ.items():
+        m_num = re.fullmatch(r"(?:SERIES_)?BOT_TOKEN_(\d+)", k_name.strip())
+        if m_num and k_val.strip():
+            numbered.append((int(m_num.group(1)), k_val.strip()))
+    for _, v in sorted(numbered, key=lambda x: x[0]):
+        _add(v)
+    _add(os.environ.get("BOT_TOKENS", ""))
+    _add(os.environ.get("SERIES_BOT_TOKENS", ""))
+    return tokens
+
+RAW_BOT_TOKENS = _collect_all_delivery_bot_tokens()
 
 GEMINI_KEYS = []
 for k_name, k_val in sorted(os.environ.items()):
@@ -632,14 +652,16 @@ def format_variant_key_human(variant_key: str, res_tag: str = "") -> str:
     if not tokens: return (res_tag or "Standard").upper()
     return " ".join("4K 2160p" if t == "2160P" else (t.lower() if re.fullmatch(r"\d{3,4}P|X264|X265", t) else ("WEB-DL" if t == "WEBDL" else ("BluRay" if t == "BLURAY" else ("Multi-Audio" if t == "MULTI" else ("Dual-Audio" if t == "DUAL" else ("10-Bit" if t == "10BIT" else t.title())))))) for t in tokens)
 
+NON_EPISODE_TECH_NUMS = {144, 240, 264, 265, 360, 480, 540, 576, 720, 1080, 1440, 2160}
+
 def detect_loose_episode_num(text: str, allow_unpadded: bool = False):
     t = str(text or "").strip()
     if not t or re.search(r"\b(?:pdf|epub|cbz|cbr|chapter\s*\d+|manga|novel|zip|rar)\b", t, re.I):
         return None
-    m1 = re.search(r"(?:\b(?:ep\.?|episode)\s*0*(\d{1,4})\b|[\-–]\s*0*(\d{2,4})\b)", t, re.I)
+    m1 = re.search(r"(?:\b(?:ep\.?|episode)\s*0*(\d{1,4})\b|(?:^|\s)[\-–—]\s*0*(\d{2,4})(?=\s|\[|\.|$))", t, re.I)
     if m1:
         n = int(m1.group(1) or m1.group(2))
-        if 1 <= n <= 1500 and not (1950 <= n <= 2039):
+        if 1 <= n <= 1500 and not (1950 <= n <= 2039) and n not in NON_EPISODE_TECH_NUMS:
             return n
     s_clean = re.sub(r"@\w+", " ", t)
     s_clean = re.sub(r"[._\-·•|:\[\]\(\)]+", " ", s_clean)
@@ -1046,20 +1068,31 @@ def select_eligible_search_bot(content_type: str = "any", exclude_bots: set = No
     return random.choices(healthy, weights=weights, k=1)[0]
 
 def assign_bot_for_series(slug_key: str) -> dict:
-    active = [b for b in BOT_POOL if b.get("username")]
-    if not active: return None
-    if len(active) == 1: return active[0]
+    active = [
+        b for b in BOT_POOL
+        if b.get("username") and b["username"].lower() != (STORE_BOT_USERNAME or "").lower()
+    ] or [b for b in BOT_POOL if b.get("username")]
+    if not active:
+        return None
+    if len(active) == 1:
+        return active[0]
+    if SERIES_BOT_SELECTION_MODE == "random":
+        return random.choice(active)
     amap = {b["username"].lower(): b for b in active}
-    conn = sqlite3.connect("storage_index.db")
+    conn = sqlite3.connect("storage_index.db", timeout=30.0)
     row = conn.execute("SELECT bot_username FROM series_bot_assignments WHERE slug_key=?", (slug_key,)).fetchone()
-    if row and row[0] and row[0].lower() in amap: conn.close(); return amap[row[0].lower()]
+    if row and row[0] and row[0].lower() in amap:
+        conn.close()
+        return amap[row[0].lower()]
     counts = {u: 0 for u in amap}
     for bu, cnt in conn.execute("SELECT lower(bot_username), COUNT(*) FROM series_bot_assignments GROUP BY lower(bot_username)").fetchall():
-        if bu in counts: counts[bu] = cnt
+        if bu in counts:
+            counts[bu] = cnt
     min_c = min(counts.values())
     chosen = random.choice([amap[u] for u, c in counts.items() if c <= min_c + 1])
     conn.execute("INSERT OR REPLACE INTO series_bot_assignments VALUES (?, ?, CURRENT_TIMESTAMP)", (slug_key, chosen["username"]))
-    conn.commit(); conn.close()
+    conn.commit()
+    conn.close()
     return chosen
 
 def register_delivery_cb_token(slug_key: str, season_code: str, variant_key: str, display_label: str, start_ep: int = 0, end_ep: int = 0) -> str:
@@ -4210,7 +4243,7 @@ async def _update_series_index_card_unlocked(
     if clean_t == "unknown":
         return "not_series"
 
-    ab = {"username": WEBSITE_BOT_USERNAME} if WEBSITE_BOT_USERNAME else assign_bot_for_series(slug)
+    ab = assign_bot_for_series(slug) or ({"username": WEBSITE_BOT_USERNAME} if WEBSITE_BOT_USERNAME else None)
     if not ab or not ab.get("username"):
         return "no_bot"
 
@@ -5243,8 +5276,8 @@ async def _az_fetch_turso_series_ids() -> dict:
     base = re.sub(r"^(?:libsql|turso)://", "https://", TURSO_DATABASE_URL.strip(), flags=re.I).rstrip("/")
     sql = (
         "SELECT m.id, m.title, m.normalized_title, m.slug_key, m.release_year FROM movies m "
-        "WHERE (m.media_type='tv' OR m.content_type='series' "
-        "OR EXISTS (SELECT 1 FROM movie_files mf WHERE mf.movie_id=m.id AND mf.is_available=1 AND mf.season_num IS NOT NULL)) "
+        "WHERE (m.media_type='tv' OR m.content_type='series') "
+        "AND COALESCE(json_extract(m.metadata_json, '$.Type'), 'series') != 'movie' "
         "AND m.title NOT IN ('English Subtitles','File Name:') "
         "AND EXISTS (SELECT 1 FROM movie_files mf2 WHERE mf2.movie_id=m.id AND mf2.is_available=1) "
         "ORDER BY m.title ASC"
@@ -5373,12 +5406,24 @@ def _az_collect_storage_series(remote_data: dict) -> dict:
 
     by_slug = {}
 
+    az_noise_re = re.compile(r"\b(?:manga|manhwa|extras?|making\s+of|behind\s+the\s+scenes|the\s+house\s+that\s+dragons\s+built|ova|recap)\b", re.I)
+
+    def _az_dedup_key(t: str) -> str:
+        s = re.sub(r"\s+\b(?:us|uk)\b$", "", normalize_title_key(t), flags=re.I).strip()
+        s = re.sub(r"\s+0*\d{1,3}$", "", s).strip() if re.search(r"[a-z]{4,}\s+0*\d{1,3}$", s) else s
+        return re.sub(r"[^a-z0-9]+", "", s).rstrip("s") or make_slug_key(t)
+
     # 1. Seed directly from Turso / Website catalog (works immediately even right after Render restarts)
     for rec in remote_records:
         disp_title = str(rec.get("title") or "").strip()
-        if not disp_title or _is_junk_series_title(normalize_title_key(disp_title)):
+        if not disp_title or _is_junk_series_title(normalize_title_key(disp_title)) or az_noise_re.search(disp_title):
             continue
-        canon_slug = make_slug_key(disp_title)
+        # Skip episode-split entries like 'hackSIGN 10'..'hackSIGN 26'
+        if re.search(r"[A-Za-z]{4,}\s+\d{1,3}$", disp_title) and not re.search(r"\b(?:part|season|19\d\d|20\d\d)\b", disp_title, re.I):
+            base_no_ep = re.sub(r"\s+\d{1,3}$", "", disp_title).strip()
+            if _az_dedup_key(base_no_ep) in by_slug:
+                continue
+        canon_slug = _az_dedup_key(disp_title)
         if canon_slug in by_slug:
             continue
         by_slug[canon_slug] = {
