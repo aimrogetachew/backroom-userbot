@@ -5236,15 +5236,18 @@ def _az_msg_jump_url(channel_id: int, username: str, msg_id: int) -> str:
 
 
 async def _az_fetch_turso_series_ids() -> dict:
-    """Fetches {slug_key / normalized_title -> {id, title, year}} from Turso in 1 lightweight HTTP call."""
-    out = {}
+    """Fetches all available series from Turso in 1 HTTP call (returns lookup map + full list)."""
+    by_key, records = {}, []
     if not TURSO_DATABASE_URL or not TURSO_AUTH_TOKEN:
-        return out
+        return {"by_key": by_key, "records": records}
     base = re.sub(r"^(?:libsql|turso)://", "https://", TURSO_DATABASE_URL.strip(), flags=re.I).rstrip("/")
     sql = (
-        "SELECT id, title, normalized_title, slug_key, release_year FROM movies "
-        "WHERE (media_type='tv' OR content_type='series') "
-        "AND EXISTS (SELECT 1 FROM movie_files mf WHERE mf.movie_id=movies.id AND mf.is_available=1)"
+        "SELECT m.id, m.title, m.normalized_title, m.slug_key, m.release_year FROM movies m "
+        "WHERE (m.media_type='tv' OR m.content_type='series' "
+        "OR EXISTS (SELECT 1 FROM movie_files mf WHERE mf.movie_id=m.id AND mf.is_available=1 AND mf.season_num IS NOT NULL)) "
+        "AND m.title NOT IN ('English Subtitles','File Name:') "
+        "AND EXISTS (SELECT 1 FROM movie_files mf2 WHERE mf2.movie_id=m.id AND mf2.is_available=1) "
+        "ORDER BY m.title ASC"
     )
     try:
         async with aiohttp.ClientSession() as session:
@@ -5252,10 +5255,10 @@ async def _az_fetch_turso_series_ids() -> dict:
                 f"{base}/v2/pipeline",
                 headers={"Authorization": f"Bearer {TURSO_AUTH_TOKEN}", "Content-Type": "application/json"},
                 json={"requests": [{"type": "execute", "stmt": {"sql": sql}}, {"type": "close"}]},
-                timeout=10,
+                timeout=15,
             ) as resp:
                 if resp.status != 200:
-                    return out
+                    return {"by_key": by_key, "records": records}
                 data = await resp.json()
                 res = (((data.get("results") or [{}])[0].get("response") or {}).get("result") or {})
                 cols = [c.get("name") for c in (res.get("cols") or [])]
@@ -5265,28 +5268,98 @@ async def _az_fetch_turso_series_ids() -> dict:
                         cell = row[i] if i < len(row) else {}
                         obj[c] = None if (not cell or cell.get("type") == "null") else cell.get("value")
                     mid = int(obj["id"]) if str(obj.get("id") or "").isdigit() else 0
-                    if not mid:
+                    title = str(obj.get("title") or "").strip()
+                    if not mid or not title:
                         continue
                     rec = {
                         "id": mid,
-                        "title": str(obj.get("title") or "").strip(),
+                        "title": title,
                         "year": int(obj["release_year"]) if str(obj.get("release_year") or "").isdigit() and int(obj["release_year"]) > 1900 else None,
                     }
+                    records.append(rec)
                     for k in (
                         str(obj.get("slug_key") or "").strip().lower(),
-                        make_slug_key(obj.get("normalized_title") or obj.get("title") or ""),
-                        normalize_title_key(obj.get("title") or ""),
+                        make_slug_key(obj.get("normalized_title") or title),
+                        normalize_title_key(title),
                     ):
-                        if k and k != "unknown" and k not in out:
-                            out[k] = rec
+                        if k and k != "unknown" and k not in by_key:
+                            by_key[k] = rec
     except Exception as e:
         print(f"⚠️ AZ Turso lookup skipped: {redact_secrets(e)}")
-    return out
+    return {"by_key": by_key, "records": records}
 
 
-def _az_collect_storage_series(turso_map: dict) -> dict:
-    """Groups all series stored across storage channels into {'0-9': [...], 'A': [...], ..., 'Z': [...]}."""
+async def _az_fetch_web_series_fallback() -> dict:
+    """Fallback if Turso env vars are not set on Render: pulls all TV Shows & Anime series from thebackroom.lol API."""
+    by_key, records, seen_ids = {}, [], set()
     web_base = (WEB_API_URL or "https://thebackroom.lol").rstrip("/")
+    try:
+        async with aiohttp.ClientSession() as session:
+            for cat in ("TV Show", "Anime"):
+                for pg in range(1, 35):
+                    url = f"{web_base}/api/v1/movies/search?category={quote_plus(cat)}&limit=60&page={pg}&sort=title&order=asc"
+                    async with session.get(url, timeout=12) as resp:
+                        if resp.status != 200:
+                            break
+                        payload = await resp.json(content_type=None)
+                        data = (payload or {}).get("data") or {}
+                        items = data.get("items") or []
+                        if not items:
+                            break
+                        for it in items:
+                            mid = int(it.get("id") or 0)
+                            title = str(it.get("title") or "").strip()
+                            if not mid or mid >= 600000 or not title or mid in seen_ids:
+                                continue
+                            if cat == "Anime" and str(it.get("media_type") or "").lower() == "movie":
+                                continue
+                            seen_ids.add(mid)
+                            yr_v = it.get("release_year")
+                            rec = {
+                                "id": mid,
+                                "title": title,
+                                "year": int(yr_v) if str(yr_v or "").isdigit() and int(yr_v) > 1900 else None,
+                            }
+                            records.append(rec)
+                            for k in (make_slug_key(title), normalize_title_key(title)):
+                                if k and k != "unknown" and k not in by_key:
+                                    by_key[k] = rec
+                        if not data.get("has_more"):
+                            break
+                    await asyncio.sleep(0.15)
+    except Exception as e:
+        print(f"⚠️ AZ web API fallback skipped: {redact_secrets(e)}")
+    return {"by_key": by_key, "records": records}
+
+
+async def _az_recover_existing_posts(cid: int) -> dict:
+    """Recovers existing A–Z letter posts & pinned NAV from the channel after a Render restart."""
+    recovered = {}
+    try:
+        async for m in client.iter_messages(cid, limit=100):
+            txt = (m.raw_text or m.text or "").strip()
+            if not txt:
+                continue
+            first_ln = txt.splitlines()[0].strip()
+            if "Alphabetical Series Index Navigation" in first_ln:
+                recovered.setdefault("NAV", {})[0] = {"mid": int(m.id), "hash": ""}
+                continue
+            m_hdr = re.match(r"^[—–\-]+\s*(0\s*-\s*9|[A-Z])(?:\s*\(Part\s*(\d+)/\d+\))?\s*[—–\-]+", first_ln)
+            if m_hdr:
+                bk = "0-9" if m_hdr.group(1).startswith("0") else m_hdr.group(1).upper()
+                pidx = max(0, int(m_hdr.group(2)) - 1) if m_hdr.group(2) else 0
+                recovered.setdefault(bk, {}).setdefault(pidx, {"mid": int(m.id), "hash": ""})
+    except Exception as e:
+        print(f"⚠️ AZ post recovery skipped: {redact_secrets(e)}")
+    return recovered
+
+
+def _az_collect_storage_series(remote_data: dict) -> dict:
+    """Merges ALL series from Turso/Website + local SQLite storage channels into {'0-9': [...], 'A': ..., 'Z': ...}."""
+    web_base = (WEB_API_URL or "https://thebackroom.lol").rstrip("/")
+    turso_map = (remote_data or {}).get("by_key") or {}
+    remote_records = (remote_data or {}).get("records") or []
+
     conn = sqlite3.connect("storage_index.db", timeout=30.0)
     card_titles = {
         r[0]: (r[1], r[2])
@@ -5299,6 +5372,24 @@ def _az_collect_storage_series(turso_map: dict) -> dict:
     conn.close()
 
     by_slug = {}
+
+    # 1. Seed directly from Turso / Website catalog (works immediately even right after Render restarts)
+    for rec in remote_records:
+        disp_title = str(rec.get("title") or "").strip()
+        if not disp_title or _is_junk_series_title(normalize_title_key(disp_title)):
+            continue
+        canon_slug = make_slug_key(disp_title)
+        if canon_slug in by_slug:
+            continue
+        by_slug[canon_slug] = {
+            "slug": canon_slug,
+            "title": disp_title,
+            "year": rec.get("year"),
+            "url": f"{web_base}/?movie={int(rec['id'])}",
+            "bucket": _az_bucket_for_title(disp_title),
+        }
+
+    # 2. Merge any newly uploaded series from local SQLite storage channels
     for (ct,) in raw_rows:
         if not ct or _is_junk_series_title(ct):
             continue
@@ -5315,11 +5406,7 @@ def _az_collect_storage_series(turso_map: dict) -> dict:
             continue
 
         yr = t_hit.get("year") if t_hit else None
-        if t_hit and t_hit.get("id"):
-            url = f"{web_base}/?movie={t_hit['id']}"
-        else:
-            url = f"{web_base}/?q={quote_plus(disp_title)}"
-
+        url = f"{web_base}/?movie={t_hit['id']}" if (t_hit and t_hit.get("id")) else f"{web_base}/?q={quote_plus(disp_title)}"
         by_slug[canon_slug] = {
             "slug": canon_slug,
             "title": disp_title,
@@ -5377,9 +5464,8 @@ def _az_render_bucket_chunks(bucket: str, items: list) -> list:
 async def sync_az_series_index(only_buckets: set = None, force_rebuild: bool = False) -> str:
     """
     Maintains an Alphabetical A–Z Series Index channel:
-    - Pinned inline-button keyboard ('0-9', 'A'..'Z', 'ALL IN ONE WEBSITE')
-    - Clickable '▶️ Series Title' links pointing straight to thebackroom.lol
-    - Incremental hash-checked edits (0 API calls for unchanged letters)
+    - Pulls from Turso (or Website API fallback) + Local SQLite so it is never empty after restarts
+    - Recovers existing channel post IDs automatically so posts edit in-place
     """
     if MOVIES_ONLY:
         return "⚠️ Skipped A–Z Series Index in MOVIES_ONLY mode."
@@ -5393,26 +5479,34 @@ async def sync_az_series_index(only_buckets: set = None, force_rebuild: bool = F
             return "⚠️ Set <code>AZ_SERIES_INDEX_CHANNEL</code> or join <code>@thebackroomseries</code> first."
 
         await promote_all_bots_in_channel(cid)
-        turso_map = await _az_fetch_turso_series_ids()
-        grouped = _az_collect_storage_series(turso_map)
+        remote_data = await _az_fetch_turso_series_ids()
+        if not remote_data.get("records"):
+            remote_data = await _az_fetch_web_series_fallback()
+        grouped = _az_collect_storage_series(remote_data)
 
         conn = sqlite3.connect("storage_index.db", timeout=30.0)
-        if force_rebuild:
-            old_mids = [r[0] for r in conn.execute("SELECT message_id FROM az_index_posts WHERE channel_id=?", (cid,)).fetchall()]
-            conn.execute("DELETE FROM az_index_posts WHERE channel_id=?", (cid,))
-            conn.commit()
-            for i in range(0, len(old_mids), 100):
-                try:
-                    await client.delete_messages(cid, old_mids[i:i + 100])
-                except Exception:
-                    pass
-
         saved = {}
         for bk, pidx, mid, chash in conn.execute(
             "SELECT bucket_key, part_idx, message_id, content_hash FROM az_index_posts WHERE channel_id=?", (cid,)
         ).fetchall():
             saved.setdefault(bk, {})[int(pidx)] = {"mid": int(mid), "hash": chash}
         conn.close()
+
+        if not saved:
+            saved = await _az_recover_existing_posts(cid)
+
+        if force_rebuild:
+            old_mids = [p["mid"] for parts in saved.values() for p in parts.values() if p.get("mid")]
+            conn = sqlite3.connect("storage_index.db", timeout=30.0)
+            conn.execute("DELETE FROM az_index_posts WHERE channel_id=?", (cid,))
+            conn.commit()
+            conn.close()
+            for i in range(0, len(old_mids), 100):
+                try:
+                    await client.delete_messages(cid, old_mids[i:i + 100])
+                except Exception:
+                    pass
+            saved = {}
 
         target_buckets = [b for b in AZ_BUCKETS if (not only_buckets or b in only_buckets or b not in saved)]
         created_n, updated_n, nav_dirty = 0, 0, bool(force_rebuild or "NAV" not in saved)
@@ -5467,7 +5561,6 @@ async def sync_az_series_index(only_buckets: set = None, force_rebuild: bool = F
                         conn.close()
                     await asyncio.sleep(0.45)
 
-                # Remove surplus parts if a bucket shrank
                 extra_parts = [p for p in prev_parts if p >= len(chunks)]
                 if extra_parts:
                     del_mids = [prev_parts[p]["mid"] for p in extra_parts if prev_parts[p]["mid"]]
@@ -5484,7 +5577,6 @@ async def sync_az_series_index(only_buckets: set = None, force_rebuild: bool = F
                     conn.commit()
                     conn.close()
 
-            # Build & Pin the A-Z inline keyboard navigation post (0-9, 3-col A-X, Y-Z, ALL IN ONE WEBSITE)
             web_url = (WEB_API_URL or "https://thebackroom.lol").rstrip("/")
             def _btn(label):
                 mid0 = ((saved.get(label) or {}).get(0) or {}).get("mid", 0)
