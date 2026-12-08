@@ -5182,7 +5182,7 @@ async def rebuild_series_index_channel(refill_missing: bool = True, force_recrea
             "channels_scanned": len(scan_results), "movies_linked": movies_linked,
             "summary": "\n".join(lines)
         }
-   finally:
+    finally:
         REBUILD_RUNNING = False
         LIVE_STATUS["rebuild"] = "Idle"
 
