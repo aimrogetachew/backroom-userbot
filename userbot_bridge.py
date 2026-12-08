@@ -55,6 +55,7 @@ BACKUP_BOT = BACKUP_BOTS[0] if BACKUP_BOTS else ""
 EXTRA_MOVIE_BOTS = [b.lstrip("@").strip() for b in re.split(r"[\s,]+", os.environ.get("MOVIE_BOTS", "")) if b.lstrip("@").strip()]
 SERIES_INDEX_CHANNEL = int(os.environ.get("SERIES_INDEX_CHANNEL", "0"))
 BACKROOM_SERIES_CHANNEL = os.environ.get("BACKROOM_SERIES_CHANNEL", "thebackroomseries").lstrip("@")
+AZ_SERIES_INDEX_CHANNEL = os.environ.get("AZ_SERIES_INDEX_CHANNEL", "").strip()
 TV_SERIES_INDEX_HINT = os.environ.get("TV_SERIES_INDEX_CHANNEL", "Series Index Cards").strip()
 AUTO_DELETE_SECONDS = max(60, int(os.environ.get("AUTO_DELETE_SECONDS", "600")))
 BANNER_IMAGE_URL = os.environ.get("BANNER_IMAGE_URL", "").strip()
@@ -755,6 +756,17 @@ def init_storage_db():
         )
     """)
     conn.execute("CREATE TABLE IF NOT EXISTS series_index_cards (slug_key TEXT PRIMARY KEY, clean_title TEXT NOT NULL, public_title TEXT NOT NULL, index_channel_id INTEGER NOT NULL, index_message_id INTEGER NOT NULL, seasons_json TEXT NOT NULL)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS az_index_posts (
+            channel_id INTEGER NOT NULL,
+            bucket_key TEXT NOT NULL,
+            part_idx INTEGER NOT NULL DEFAULT 0,
+            message_id INTEGER NOT NULL,
+            content_hash TEXT NOT NULL DEFAULT '',
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (channel_id, bucket_key, part_idx)
+        )
+    """)
     conn.execute("CREATE TABLE IF NOT EXISTS series_bot_assignments (slug_key TEXT PRIMARY KEY, bot_username TEXT NOT NULL, assigned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
     conn.execute("CREATE TABLE IF NOT EXISTS delivery_cb_tokens (token TEXT PRIMARY KEY, slug_key TEXT NOT NULL, season_code TEXT NOT NULL, variant_key TEXT NOT NULL, display_label TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
     conn.execute("CREATE TABLE IF NOT EXISTS pending_auto_deletes (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_username TEXT NOT NULL, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, delete_at REAL NOT NULL, UNIQUE(bot_username, chat_id, message_id))")
@@ -2366,6 +2378,8 @@ async def scan_all_channels_detailed(target_filter: str = "all", force_full: boo
         lines.append(f"\n🏁 <b>Grand Total:</b> <code>{grand_total}</code> files indexed (<code>+{grand_added}</code> this run) across <code>{len(targets)}</code> channel(s).")
         if WEBHOOK_SECRET and not SCAN_STOP:
             _schedule_web_sync(delay_sec=3.0)
+        if not MOVIES_ONLY and not SCAN_STOP:
+            _schedule_az_index_update("", delay_sec=25.0)
         return "\n".join(lines)
 
     finally:
@@ -2424,6 +2438,7 @@ def register_live_delta_listeners():
         conn.commit(); conn.close()
         if not MOVIES_ONLY and rec[7] and rec[7] != "unknown" and re.match(r"^S\d{2}E\d{2,4}$", (rec[8] or "").upper()):
             _schedule_auto_series_card(rec[7], rec[8])
+            _schedule_az_index_update(rec[7], delay_sec=28.0)
         _schedule_web_sync(delay_sec=12.0)
 
 
@@ -2444,6 +2459,8 @@ def register_live_delta_listeners():
         conn.executemany("DELETE FROM media_mirror WHERE channel_id=? AND msg_id=?", [(ev.chat_id, mid) for mid in ev.deleted_ids])
         conn.executemany("DELETE FROM indexed_files_v4 WHERE channel_id=? AND message_id=?", [(ev.chat_id, mid) for mid in ev.deleted_ids])
         conn.commit(); conn.close()
+        if not MOVIES_ONLY:
+            _schedule_az_index_update("", delay_sec=30.0)
 
 init_fts_mirror_db()
 
@@ -3893,6 +3910,10 @@ async def _stop_everything_now() -> str:
         if t and not t.done():
             t.cancel()
     AUTO_CARD_TIMERS.clear()
+    global AZ_INDEX_TIMER
+    if AZ_INDEX_TIMER and not AZ_INDEX_TIMER.done():
+        AZ_INDEX_TIMER.cancel()
+    AZ_PENDING_BUCKETS.clear()
 
     REBUILD_RUNNING = False
     REFILL_RUNNING = False
@@ -5161,9 +5182,425 @@ async def rebuild_series_index_channel(refill_missing: bool = True, force_recrea
             "channels_scanned": len(scan_results), "movies_linked": movies_linked,
             "summary": "\n".join(lines)
         }
-    finally:
+        finally:
         REBUILD_RUNNING = False
         LIVE_STATUS["rebuild"] = "Idle"
+
+
+AZ_BUCKETS = ["0-9"] + [chr(c) for c in range(ord("A"), ord("Z") + 1)]
+AZ_INDEX_LOCK = asyncio.Lock()
+AZ_INDEX_TIMER = None
+AZ_PENDING_BUCKETS = set()
+
+
+def _az_bucket_for_title(title: str) -> str:
+    s = strip_emojis_and_diacritics(str(title or "")).strip()
+    if not s:
+        return "0-9"
+    ch = s[0].upper()
+    return ch if ("A" <= ch <= "Z") else "0-9"
+
+
+async def _az_resolve_target_channel():
+    """Resolves AZ_SERIES_INDEX_CHANNEL (or @thebackroomseries fallback) -> (channel_id, public_username)."""
+    spec = AZ_SERIES_INDEX_CHANNEL or BACKROOM_SERIES_CHANNEL
+    if not spec:
+        return 0, ""
+    if re.fullmatch(r"-100\d{6,}", spec):
+        cid = int(spec)
+        try:
+            ent = await client.get_entity(cid)
+            return cid, (getattr(ent, "username", "") or "")
+        except Exception:
+            return cid, ""
+    try:
+        ent = await client.get_entity(spec.lstrip("@"))
+        eid = int(getattr(ent, "id", 0) or 0)
+        cid = int(f"-100{eid}") if eid > 0 and (getattr(ent, "broadcast", False) or getattr(ent, "megagroup", False)) else eid
+        return cid, (getattr(ent, "username", "") or spec.lstrip("@"))
+    except Exception:
+        ms = await resolve_dialog_or_channel(spec)
+        if ms:
+            uname = ms[0][0] if (ms[0][0] and " " not in str(ms[0][0])) else ""
+            return int(ms[0][1]), uname
+    return 0, ""
+
+
+def _az_msg_jump_url(channel_id: int, username: str, msg_id: int) -> str:
+    if username:
+        return f"https://t.me/{username.lstrip('@')}/{int(msg_id)}"
+    raw_cid = str(abs(int(channel_id)))
+    if raw_cid.startswith("100"):
+        raw_cid = raw_cid[3:]
+    return f"https://t.me/c/{raw_cid}/{int(msg_id)}"
+
+
+async def _az_fetch_turso_series_ids() -> dict:
+    """Fetches {slug_key / normalized_title -> {id, title, year}} from Turso in 1 lightweight HTTP call."""
+    out = {}
+    if not TURSO_DATABASE_URL or not TURSO_AUTH_TOKEN:
+        return out
+    base = re.sub(r"^(?:libsql|turso)://", "https://", TURSO_DATABASE_URL.strip(), flags=re.I).rstrip("/")
+    sql = (
+        "SELECT id, title, normalized_title, slug_key, release_year FROM movies "
+        "WHERE (media_type='tv' OR content_type='series') "
+        "AND EXISTS (SELECT 1 FROM movie_files mf WHERE mf.movie_id=movies.id AND mf.is_available=1)"
+    )
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"{base}/v2/pipeline",
+                headers={"Authorization": f"Bearer {TURSO_AUTH_TOKEN}", "Content-Type": "application/json"},
+                json={"requests": [{"type": "execute", "stmt": {"sql": sql}}, {"type": "close"}]},
+                timeout=10,
+            ) as resp:
+                if resp.status != 200:
+                    return out
+                data = await resp.json()
+                res = (((data.get("results") or [{}])[0].get("response") or {}).get("result") or {})
+                cols = [c.get("name") for c in (res.get("cols") or [])]
+                for row in (res.get("rows") or []):
+                    obj = {}
+                    for i, c in enumerate(cols):
+                        cell = row[i] if i < len(row) else {}
+                        obj[c] = None if (not cell or cell.get("type") == "null") else cell.get("value")
+                    mid = int(obj["id"]) if str(obj.get("id") or "").isdigit() else 0
+                    if not mid:
+                        continue
+                    rec = {
+                        "id": mid,
+                        "title": str(obj.get("title") or "").strip(),
+                        "year": int(obj["release_year"]) if str(obj.get("release_year") or "").isdigit() and int(obj["release_year"]) > 1900 else None,
+                    }
+                    for k in (
+                        str(obj.get("slug_key") or "").strip().lower(),
+                        make_slug_key(obj.get("normalized_title") or obj.get("title") or ""),
+                        normalize_title_key(obj.get("title") or ""),
+                    ):
+                        if k and k != "unknown" and k not in out:
+                            out[k] = rec
+    except Exception as e:
+        print(f"⚠️ AZ Turso lookup skipped: {redact_secrets(e)}")
+    return out
+
+
+def _az_collect_storage_series(turso_map: dict) -> dict:
+    """Groups all series stored across storage channels into {'0-9': [...], 'A': [...], ..., 'Z': [...]}."""
+    web_base = (WEB_API_URL or "https://thebackroom.lol").rstrip("/")
+    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+    card_titles = {
+        r[0]: (r[1], r[2])
+        for r in conn.execute("SELECT slug_key, clean_title, public_title FROM series_index_cards").fetchall()
+    }
+    raw_rows = conn.execute(
+        "SELECT DISTINCT clean_title FROM indexed_files_v4 WHERE ep_tag LIKE 'S%E%' AND message_id > 0 "
+        "UNION SELECT DISTINCT clean_title FROM media_mirror WHERE ep_tag LIKE 'S%E%' AND msg_id > 0"
+    ).fetchall()
+    conn.close()
+
+    by_slug = {}
+    for (ct,) in raw_rows:
+        if not ct or _is_junk_series_title(ct):
+            continue
+        base_ct = re.sub(r"^the\s+", "", ct).strip() or ct
+        slug = make_slug_key(ct)
+        base_slug = make_slug_key(base_ct)
+
+        t_hit = turso_map.get(slug) or turso_map.get(base_slug) or turso_map.get(ct) or turso_map.get(base_ct)
+        card_hit = card_titles.get(slug) or card_titles.get(base_slug)
+
+        disp_title = (t_hit["title"] if t_hit and t_hit.get("title") else None) or (card_hit[1] if card_hit and card_hit[1] else ct.title())
+        canon_slug = make_slug_key(disp_title)
+        if canon_slug in by_slug:
+            continue
+
+        yr = t_hit.get("year") if t_hit else None
+        if t_hit and t_hit.get("id"):
+            url = f"{web_base}/?movie={t_hit['id']}"
+        else:
+            url = f"{web_base}/?q={quote_plus(disp_title)}"
+
+        by_slug[canon_slug] = {
+            "slug": canon_slug,
+            "title": disp_title,
+            "year": yr,
+            "url": url,
+            "bucket": _az_bucket_for_title(disp_title),
+        }
+
+    grouped = {b: [] for b in AZ_BUCKETS}
+    for item in by_slug.values():
+        grouped[item["bucket"]].append(item)
+    for b in AZ_BUCKETS:
+        grouped[b].sort(key=lambda x: strip_emojis_and_diacritics(x["title"]).lower())
+    return grouped
+
+
+def _az_render_bucket_chunks(bucket: str, items: list) -> list:
+    """Renders 1+ HTML messages per letter bucket matching the clean '— A —' + '▶️ Title' hyperlink layout."""
+    header = "0 - 9" if bucket == "0-9" else bucket
+    if not items:
+        return [f"— <b>{header}</b> —\n\n<i>No series indexed under {header} yet.</i>"]
+
+    chunks, cur_lines, cur_len, prev_digit = [], [], 0, ""
+    max_lines, max_chars = 75, 3400
+
+    for it in items:
+        line = f'▶️ <a href="{_esc_html(it["url"])}">{_esc_html(it["title"])}</a>'
+        sep = ""
+        if bucket == "0-9":
+            lead = (it["title"][0] if it["title"] else "#")
+            lead_grp = lead if lead.isdigit() else "#"
+            if prev_digit and lead_grp != prev_digit and cur_lines:
+                sep = "\n"
+            prev_digit = lead_grp
+
+        add_len = len(line) + len(sep) + 1
+        if cur_lines and (len(cur_lines) >= max_lines or (cur_len + add_len) > max_chars):
+            chunks.append(cur_lines)
+            cur_lines, cur_len = [], 0
+            sep = ""
+        cur_lines.append(f"{sep}{line}")
+        cur_len += len(line) + len(sep) + 1
+
+    if cur_lines:
+        chunks.append(cur_lines)
+
+    out = []
+    total_parts = len(chunks)
+    for idx, lines in enumerate(chunks):
+        part_tag = f" (Part {idx + 1}/{total_parts})" if total_parts > 1 else ""
+        out.append(f"— <b>{header}{part_tag}</b> —\n\n" + "\n".join(lines))
+    return out
+
+
+async def sync_az_series_index(only_buckets: set = None, force_rebuild: bool = False) -> str:
+    """
+    Maintains an Alphabetical A–Z Series Index channel:
+    - Pinned inline-button keyboard ('0-9', 'A'..'Z', 'ALL IN ONE WEBSITE')
+    - Clickable '▶️ Series Title' links pointing straight to thebackroom.lol
+    - Incremental hash-checked edits (0 API calls for unchanged letters)
+    """
+    if MOVIES_ONLY:
+        return "⚠️ Skipped A–Z Series Index in MOVIES_ONLY mode."
+    tok = (BOT_POOL[0]["token"] if BOT_POOL else "") or WEBSITE_BOT_TOKEN or BOT_TOKEN
+    if not tok:
+        return "⚠️ No Bot API token available to send inline buttons."
+
+    async with AZ_INDEX_LOCK:
+        cid, uname = await _az_resolve_target_channel()
+        if not cid:
+            return "⚠️ Set <code>AZ_SERIES_INDEX_CHANNEL</code> or join <code>@thebackroomseries</code> first."
+
+        await promote_all_bots_in_channel(cid)
+        turso_map = await _az_fetch_turso_series_ids()
+        grouped = _az_collect_storage_series(turso_map)
+
+        conn = sqlite3.connect("storage_index.db", timeout=30.0)
+        if force_rebuild:
+            old_mids = [r[0] for r in conn.execute("SELECT message_id FROM az_index_posts WHERE channel_id=?", (cid,)).fetchall()]
+            conn.execute("DELETE FROM az_index_posts WHERE channel_id=?", (cid,))
+            conn.commit()
+            for i in range(0, len(old_mids), 100):
+                try:
+                    await client.delete_messages(cid, old_mids[i:i + 100])
+                except Exception:
+                    pass
+
+        saved = {}
+        for bk, pidx, mid, chash in conn.execute(
+            "SELECT bucket_key, part_idx, message_id, content_hash FROM az_index_posts WHERE channel_id=?", (cid,)
+        ).fetchall():
+            saved.setdefault(bk, {})[int(pidx)] = {"mid": int(mid), "hash": chash}
+        conn.close()
+
+        target_buckets = [b for b in AZ_BUCKETS if (not only_buckets or b in only_buckets or b not in saved)]
+        created_n, updated_n, nav_dirty = 0, 0, bool(force_rebuild or "NAV" not in saved)
+
+        async with aiohttp.ClientSession() as session:
+            for b in target_buckets:
+                chunks = _az_render_bucket_chunks(b, grouped.get(b, []))
+                prev_parts = saved.get(b, {})
+
+                for pidx, html_txt in enumerate(chunks):
+                    h = hashlib.sha1(html_txt.encode()).hexdigest()
+                    old = prev_parts.get(pidx)
+                    if old and old["hash"] == h and not force_rebuild:
+                        continue
+
+                    new_mid = 0
+                    if old and old["mid"]:
+                        res = await _bot_api_post_retry429(session, tok, "editMessageText", {
+                            "chat_id": cid,
+                            "message_id": old["mid"],
+                            "text": html_txt,
+                            "parse_mode": "HTML",
+                            "disable_web_page_preview": "true",
+                        })
+                        desc = (res.get("description") or "").lower()
+                        if res.get("ok") or "not modified" in desc:
+                            new_mid = old["mid"]
+                            updated_n += 1
+
+                    if not new_mid:
+                        res = await _bot_api_post_retry429(session, tok, "sendMessage", {
+                            "chat_id": cid,
+                            "text": html_txt,
+                            "parse_mode": "HTML",
+                            "disable_web_page_preview": "true",
+                        })
+                        if res.get("ok") and (res.get("result") or {}).get("message_id"):
+                            new_mid = int(res["result"]["message_id"])
+                            created_n += 1
+                            if pidx == 0:
+                                nav_dirty = True
+
+                    if new_mid:
+                        saved.setdefault(b, {})[pidx] = {"mid": new_mid, "hash": h}
+                        conn = sqlite3.connect("storage_index.db", timeout=30.0)
+                        conn.execute(
+                            "INSERT OR REPLACE INTO az_index_posts (channel_id, bucket_key, part_idx, message_id, content_hash, updated_at) "
+                            "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+                            (cid, b, pidx, new_mid, h),
+                        )
+                        conn.commit()
+                        conn.close()
+                    await asyncio.sleep(0.45)
+
+                # Remove surplus parts if a bucket shrank
+                extra_parts = [p for p in prev_parts if p >= len(chunks)]
+                if extra_parts:
+                    del_mids = [prev_parts[p]["mid"] for p in extra_parts if prev_parts[p]["mid"]]
+                    if del_mids:
+                        try:
+                            await client.delete_messages(cid, del_mids)
+                        except Exception:
+                            pass
+                    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+                    conn.executemany(
+                        "DELETE FROM az_index_posts WHERE channel_id=? AND bucket_key=? AND part_idx=?",
+                        [(cid, b, p) for p in extra_parts],
+                    )
+                    conn.commit()
+                    conn.close()
+
+            # Build & Pin the A-Z inline keyboard navigation post (0-9, 3-col A-X, Y-Z, ALL IN ONE WEBSITE)
+            web_url = (WEB_API_URL or "https://thebackroom.lol").rstrip("/")
+            def _btn(label):
+                mid0 = ((saved.get(label) or {}).get(0) or {}).get("mid", 0)
+                return {"text": label, "url": _az_msg_jump_url(cid, uname, mid0) if mid0 else web_url}
+
+            kb_rows = [[_btn("0-9")]]
+            letters = [chr(c) for c in range(ord("A"), ord("X") + 1)]
+            for i in range(0, len(letters), 3):
+                kb_rows.append([_btn(letters[i]), _btn(letters[i + 1]), _btn(letters[i + 2])])
+            kb_rows.append([_btn("Y"), _btn("Z")])
+            kb_rows.append([{"text": "ALL IN ONE WEBSITE", "url": web_url}])
+
+            nav_text = "📍 <b>Alphabetical Series Index Navigation</b>"
+            nav_markup = json.dumps({"inline_keyboard": kb_rows})
+            nav_hash = hashlib.sha1(f"{nav_text}|{nav_markup}".encode()).hexdigest()
+            prev_nav = (saved.get("NAV") or {}).get(0)
+
+            if nav_dirty or not prev_nav or prev_nav["hash"] != nav_hash:
+                nav_mid = 0
+                if prev_nav and prev_nav["mid"]:
+                    r_nav = await _bot_api_post_retry429(session, tok, "editMessageText", {
+                        "chat_id": cid,
+                        "message_id": prev_nav["mid"],
+                        "text": nav_text,
+                        "parse_mode": "HTML",
+                        "reply_markup": nav_markup,
+                    })
+                    if r_nav.get("ok") or "not modified" in (r_nav.get("description") or "").lower():
+                        nav_mid = prev_nav["mid"]
+                if not nav_mid:
+                    r_nav = await _bot_api_post_retry429(session, tok, "sendMessage", {
+                        "chat_id": cid,
+                        "text": nav_text,
+                        "parse_mode": "HTML",
+                        "reply_markup": nav_markup,
+                    })
+                    if r_nav.get("ok") and (r_nav.get("result") or {}).get("message_id"):
+                        nav_mid = int(r_nav["result"]["message_id"])
+                        await _bot_api_post_retry429(session, tok, "pinChatMessage", {
+                            "chat_id": cid,
+                            "message_id": nav_mid,
+                            "disable_notification": "true",
+                        })
+                if nav_mid:
+                    conn = sqlite3.connect("storage_index.db", timeout=30.0)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO az_index_posts (channel_id, bucket_key, part_idx, message_id, content_hash, updated_at) "
+                        "VALUES (?, 'NAV', 0, ?, ?, CURRENT_TIMESTAMP)",
+                        (cid, nav_mid, nav_hash),
+                    )
+                    conn.commit()
+                    conn.close()
+
+        total_series = sum(len(v) for v in grouped.values())
+        return (
+            f"📍 <b>A–Z Series Index Synced</b>\n"
+            f"• <b>Total Series Listed:</b> <code>{total_series}</code>\n"
+            f"• <b>Created Posts:</b> <code>{created_n}</code> | <b>Updated Posts:</b> <code>{updated_n}</code>"
+        )
+
+
+def _schedule_az_index_update(title: str = "", delay_sec: float = 25.0):
+    """Debounced auto-updater: batches new uploads & updates only affected letter post(s) after Turso sync."""
+    global AZ_INDEX_TIMER
+    if MOVIES_ONLY:
+        return
+    if title:
+        AZ_PENDING_BUCKETS.add(_az_bucket_for_title(title))
+    else:
+        AZ_PENDING_BUCKETS.clear()
+
+    if AZ_INDEX_TIMER and not AZ_INDEX_TIMER.done():
+        AZ_INDEX_TIMER.cancel()
+
+    async def _run_debounced():
+        try:
+            await asyncio.sleep(max(5.0, float(delay_sec)))
+            buckets = set(AZ_PENDING_BUCKETS) if AZ_PENDING_BUCKETS else None
+            AZ_PENDING_BUCKETS.clear()
+            await sync_az_series_index(only_buckets=buckets, force_rebuild=False)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            print(f"⚠️ Auto A-Z index update skipped: {redact_secrets(e)}")
+
+        AZ_INDEX_TIMER = asyncio.create_task(_run_debounced())
+
+
+def handle_azindex_command(raw_text: str):
+    """Launches manual .azindex commands in the background (tracks in ACTIVE_BG_TASKS so .stop cancels it)."""
+    arg = re.sub(r"^\.azindex\b", "", (raw_text or "").strip(), flags=re.I).strip()
+    arg_low = arg.lower()
+
+    async def _run_manual():
+        try:
+            if arg_low == "scan":
+                await client.send_message("me", "📡 <b>A–Z Index:</b> Scanning all storage channels first...", parse_mode="HTML")
+                await _ensure_all_storage_channels_scanned_full()
+                res = await sync_az_series_index(only_buckets=None, force_rebuild=False)
+            elif arg_low in ("fresh", "rebuild", "reset"):
+                await client.send_message("me", "♻️ <b>A–Z Index:</b> Rebuilding all 27 letter posts &amp; pinned navigation from scratch...", parse_mode="HTML")
+                res = await sync_az_series_index(only_buckets=None, force_rebuild=True)
+            elif arg and (arg_low in ("0-9", "09", "#") or re.fullmatch(r"[a-z]", arg_low)):
+                b = "0-9" if arg_low in ("0-9", "09", "#") else arg.upper()
+                await client.send_message("me", f"🔄 <b>A–Z Index:</b> Updating bucket <code>{b}</code>...", parse_mode="HTML")
+                res = await sync_az_series_index(only_buckets={b}, force_rebuild=False)
+            else:
+                await client.send_message("me", "🔄 <b>A–Z Index:</b> Syncing changed letters &amp; pinned navigation...", parse_mode="HTML")
+                res = await sync_az_series_index(only_buckets=None, force_rebuild=False)
+            await client.send_message("me", res, parse_mode="HTML")
+        except asyncio.CancelledError:
+            await client.send_message("me", "🛑 <b>A–Z Index</b> cancelled by <code>.stop</code>.", parse_mode="HTML")
+        except Exception as e:
+            await client.send_message("me", f"⚠️ <b>A–Z Index Error:</b> <code>{redact_secrets(e)[:300]}</code>", parse_mode="HTML")
+
+    _register_bg_task("azindex", _run_manual())
 
 # ============================================================================
 # 6. DELIVERY BOTS: EXACT REFERENCE MENU (SERIES & MOVIES) + PROFESSIONAL UI
@@ -7951,6 +8388,11 @@ ADV_CMD_HELP = (
     "• <code>.rebuild</code> — Scan every channel + build 16:9 cards + auto-refill\n"
     "• <code>.rebuild cards</code> — Scan every channel + 16:9 cards only (fastest)\n"
     "• <code>.rebuild fresh</code> — Wipe &amp; recreate all 16:9 cards + refill\n\n"
+    "<b>📍 Alphabetical A–Z Website Index</b>\n"
+    "• <code>.azindex</code> — Sync changed A–Z posts &amp; pinned nav\n"
+    "• <code>.azindex fresh</code> — Wipe &amp; rebuild all A–Z posts cleanly\n"
+    "• <code>.azindex A</code> / <code>.azindex 0-9</code> — Update a single letter\n"
+    "• <code>.azindex scan</code> — Scan storage channels then sync A–Z\n\n"
     "<b>🗑️ Delete Commands</b>\n"
     "• <code>.delcard &lt;title&gt;</code> — Delete Series Index card only\n"
     "• <code>.delcards empty</code> — Purge cards with 0 verified files\n"
@@ -8416,7 +8858,7 @@ async def _advanced_manual_commands_router(event):
         ".tvget", ".webget", ".hlget", ".chget", ".bothget", ".animeget",
         ".tvsearch", ".websearch", ".hlsearch", ".chsearch", ".bothsearch", ".animesearch",
         ".chrefill", ".chtrend", ".chstatus", ".chstop",
-        ".refill", ".botrefill", ".rebuild", ".delcard", ".delcards", ".delseries", ".fixarcs",
+        ".refill", ".botrefill", ".rebuild", ".delcard", ".delcards", ".delseries", ".fixarcs", ".azindex",
     }:
         await client.send_message(
             "me",
@@ -8928,6 +9370,10 @@ async def _advanced_manual_commands_router(event):
             except Exception as e:
                 await client.send_message("me", f"⚠️ <b>Rebuild Crashed:</b> <code>{redact_secrets(e)[:300]}</code>", parse_mode="HTML")
         _register_bg_task("rebuild", _run_rebuild())
+        raise events.StopPropagation
+
+    if cmd == ".azindex":
+        handle_azindex_command(f".azindex {arg}".strip())
         raise events.StopPropagation
 
     if cmd == ".delcard":
@@ -14984,11 +15430,53 @@ async def handle_ping(request):
 
 async def main():
     global ME_USER_ID
+    import signal
+    from telethon.errors import AuthKeyDuplicatedError
+
     app = web.Application(); app.router.add_get("/", handle_ping)
     runner = web.AppRunner(app); await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
-    if not SESSION_STRING: print("❌ Missing SESSION_STRING!"); return
-    await client.start()
+    if not SESSION_STRING:
+        print("❌ Missing SESSION_STRING!")
+        return
+
+    shutting_down = asyncio.Event()
+
+    def _on_shutdown_signal():
+        if not shutting_down.is_set():
+            shutting_down.set()
+            print("🛑 Shutdown signal received — disconnecting Telegram client immediately...")
+            asyncio.create_task(client.disconnect())
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _on_shutdown_signal)
+        except NotImplementedError:
+            pass
+
+    start_delay = int(os.environ.get("TELEGRAM_START_DELAY", "25" if os.environ.get("RENDER") else "0"))
+    if start_delay > 0:
+        print(f"⏳ Waiting {start_delay}s for previous Render instance to disconnect before connecting Telegram...")
+        try:
+            await asyncio.wait_for(shutting_down.wait(), timeout=start_delay)
+            return
+        except asyncio.TimeoutError:
+            pass
+
+    if shutting_down.is_set():
+        return
+
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            print("❌ SESSION_STRING is unauthorized or expired. Generate a fresh StringSession in Termux.")
+            await shutting_down.wait()
+            return
+    except AuthKeyDuplicatedError:
+        print("❌ AuthKeyDuplicatedError: SESSION_STRING was used by two IPs simultaneously. Generate a new unique StringSession per service.")
+        await shutting_down.wait()
+        return
+
     ME_USER_ID = (await client.get_me()).id
     await sync_created_channels_from_dialogs()
     await init_all_delivery_bots()
