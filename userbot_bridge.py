@@ -10322,13 +10322,13 @@ async def init_all_delivery_bots():
                             asyncio.create_task(poll_single_delivery_bot(b))
             except Exception:
                 pass
-        if os.environ.get("PROMOTE_BOTS_ON_BOOT", "false").strip().lower() in ("1", "true", "yes"):
-        for cid in set(load_all_channels_from_db().values()):
-            if MOVIES_ONLY and int(cid) in SERIES_CHANNEL_IDS:
-                continue
-            await promote_all_bots_in_channel(cid)
-            await asyncio.sleep(1.5)
-    asyncio.create_task(button_repair_worker())
+        if os.environ.get("PROMOTE_BOTS_ON_BOOT", "").strip().lower() in ("1", "true", "yes"):
+            for cid in set(load_all_channels_from_db() or []):
+                if MOVIES_ONLY and int(cid) in SERIES_CHANNELS:
+                    continue
+                await promote_all_bots_in_channel(cid)
+                await asyncio.sleep(1.5)
+        asyncio.create_task(button_repair_worker())
 
 # ============================================================================
 # 6B. @BACKROOMSTOREBOT — MULTI-FILE/SERIES BATCH UPLOADER & LIVE EDIT STUDIO
