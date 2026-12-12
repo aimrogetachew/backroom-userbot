@@ -2,8 +2,9 @@
 import os, sys, re, ast, json, time, shutil, random, hashlib, difflib, asyncio, sqlite3, unicodedata
 from datetime import datetime, timezone
 from collections import deque
-from urllib.parse import urlparse, parse_qs, quote_plus
+from urllib.parse import urlparse, parse_qs, quote_plus, quote
 from aiohttp import web
+from urllib.parse import quote
 import aiohttp
 
 loop = asyncio.new_event_loop()
@@ -3100,7 +3101,7 @@ async def discover_franchise_movies_one_by_one(
     async with aiohttp.ClientSession() as session:
         async with TMDB_SEMAPHORE:
             if not col_id:
-                s_url = f"https://api.themoviedb.org/3/search/collection?api_key={TMDB_API_KEY}&query={urllib.parse.quote(q)}"
+                s_url = f"https://api.themoviedb.org/3/search/collection?api_key={TMDB_API_KEY}&query={quote(q)}"
                 try:
                     async with session.get(s_url, timeout=15) as r:
                         if r.status == 200:
@@ -3112,7 +3113,7 @@ async def discover_franchise_movies_one_by_one(
                     pass
 
             if not col_id:
-                m_url = f"https://api.themoviedb.org/3/search/movie?api_key={TMDB_API_KEY}&query={urllib.parse.quote(q)}"
+                m_url = f"https://api.themoviedb.org/3/search/movie?api_key={TMDB_API_KEY}&query={quote(q)}"
                 try:
                     async with session.get(m_url, timeout=15) as r:
                         if r.status == 200:
