@@ -6019,6 +6019,46 @@ def _schedule_az_index_update(title: str = "", delay_sec: float = 25.0):
 
         AZ_INDEX_TIMER = asyncio.create_task(_run_debounced())
 
+def handle_one_by_one_movie_command(raw_text: str):
+    """Launches one-by-one movie auto-look for .hindi, .trending, or .franchise."""
+    txt = (raw_text or "").strip()
+    low = txt.lower()
+
+    mode = None
+    query = ""
+    limit = 25
+    pages = 10
+
+    m_hindi = re.match(r"^(?:[./!]?(?:all\s+)?hindi(?:\s+movies?)?)(?:\s+(\d+))?$", low, flags=re.I)
+    m_trend = re.match(r"^(?:[./!]?trending(?:\s+movies?)?)(?:\s+(\d+))?$", low, flags=re.I)
+    m_fran = re.match(r"^(?:[./!]?franchise)\s+(.+)$", txt, flags=re.I)
+
+    if m_hindi:
+        mode = "hindi"
+        limit = int(m_hindi.group(1) or 25)
+        pages = 15
+    elif m_trend:
+        mode = "trending"
+        limit = int(m_trend.group(1) or 25)
+        pages = 3
+    elif m_fran:
+        mode = "franchise"
+        query = m_fran.group(1).strip()
+        limit = 50
+        pages = 5
+    else:
+        return False
+
+    async def _run_movie_job():
+        try:
+            await client.send_message("me", f"🎬 Running one-by-one movie discovery: <code>{txt}</code>...", parse_mode="html")
+            report = await run_one_by_one_movie_action(mode=mode, query=query, limit=limit, pages=pages)
+            await client.send_message("me", report, parse_mode="html")
+        except Exception as e:
+            await client.send_message("me", f"❌ One-by-one movie command error: <code>{e}</code>", parse_mode="html")
+
+    asyncio.create_task(_run_movie_job())
+    return True
 
 def handle_azindex_command(raw_text: str):
     """Launches manual .azindex commands in the background (tracks in ACTIVE_BG_TASKS so .stop cancels it)."""
@@ -15591,6 +15631,9 @@ async def on_outgoing_trigger(event):
     if ME_USER_ID is None: ME_USER_ID = (await client.get_me()).id
 
     if event.chat_id == ME_USER_ID:
+        if handle_one_by_one_movie_command(text):
+            return
+
         low = text.lower()
         if MOVIES_ONLY and low.startswith((".rebuildindex", ".refillindex", ".chcrawl", ".chget", ".chstatus", ".chstop", ".refill")):
             await event.reply("🎬 <b>Movies-Only Account:</b> Run series commands on your main userbot.", parse_mode="HTML")
