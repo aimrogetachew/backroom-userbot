@@ -178,7 +178,17 @@ RESOLUTION_RANK = {"144P": 1, "240P": 2, "360P": 3, "480P": 4, "540P": 5, "576P"
 INDIAN_LANG_CODES = {"hi", "te", "ta", "ml", "kn", "bn", "mr", "pa", "gu", "ur"}
 AD_PROMO_WORDS = ["adult channel", "click here for our", "18+", "🔞", "sponsor", "promo", "casino", "betting", "1xbet", "earn money", "free bonus", "vip group"]
 
-client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH, loop=loop)
+client = TelegramClient(
+    StringSession(SESSION_STRING),
+    API_ID,
+    API_HASH,
+    loop=loop,
+    device_model="Samsung Galaxy S24",
+    system_version="Android 14",
+    app_version="11.4.2",
+    lang_code="en",
+    system_lang_code="en-US",
+)
 
 FILE_COMPLETED_EVENT = asyncio.Event()
 LAST_DELIVERED_MEDIA = {}
@@ -2666,37 +2676,337 @@ async def ask_gemini_json(prompt: str, cache_key: str = None):
             except Exception: pass
     return None
 
-async def tmdb_discover_or_trending(media_type: str = "tv", year: int = None, genre: str = None, language: str = None, query: str = None, limit: int = 12) -> list:
-    """Real-time TMDB Trending / Discover / Search tool (powers 'trending series in 2025', etc.)."""
-    if not TMDB_API_KEY: return []
-    ep = "tv" if str(media_type or "tv").lower() in ("tv", "series", "anime", "show") else "movie"
-    lim = min(max(1, int(limit or 12)), 20)
+# --- FROM HERE (replaces tmdb_discover_or_trending around line 2679) ---
+FRANCHISE_COLLECTION_SEEDS = {
+    "fast and furious": "The Fast and the Furious Collection",
+    "fast & furious": "The Fast and the Furious Collection",
+    "john wick": "John Wick Collection",
+    "mission impossible": "Mission: Impossible Collection",
+    "mission: impossible": "Mission: Impossible Collection",
+    "avengers": "The Avengers Collection",
+    "spider-man": "Spider-Man (MCU) Collection",
+    "spider man": "Spider-Man (MCU) Collection",
+    "batman": "The Dark Knight Collection",
+    "harry potter": "Harry Potter Collection",
+    "lord of the rings": "The Lord of the Rings Collection",
+    "star wars": "Star Wars Collection",
+    "jurassic": "Jurassic Park Collection",
+    "transformer": "Transformers Collection",
+    "conjuring": "The Conjuring Collection",
+    "insidious": "Insidious Collection",
+    "scream": "Scream Collection",
+    "pirates of the caribbean": "Pirates of the Caribbean Collection",
+    "dhoom": "Dhoom Collection",
+    "housefull": "Housefull Collection",
+    "golmaal": "Golmaal Collection",
+    "baaghi": "Baaghi Collection",
+    "krrish": "Krrish Collection",
+    "hera pheri": "Hera Pheri Collection",
+    "stree": "Stree Collection",
+    "bhool bhulaiyaa": "Bhool Bhulaiyaa Collection",
+}
+
+
+def _normalize_movie_item(item: dict, ep_type: str = "movie", source_tag: str = "discover", franchise_name: str = "") -> dict:
+    title = str(item.get("title") or item.get("name") or "").strip()
+    rel = str(item.get("release_date") or item.get("first_air_date") or "").strip()
+    yr = rel[:4] if len(rel) >= 4 and rel[:4].isdigit() else ""
+    return {
+        "title": title,
+        "year": yr,
+        "release_date": rel,
+        "tmdb_id": item.get("id"),
+        "media_type": ep_type,
+        "original_language": (item.get("original_language") or "").lower(),
+        "vote_average": round(float(item.get("vote_average") or 0.0), 1),
+        "source_tag": source_tag,
+        "franchise_name": franchise_name,
+    }
+
+
+async def tmdb_discover_or_trending(
+    media_type="movie",
+    query=None,
+    year=None,
+    genre=None,
+    language=None,
+    limit=12,
+    page=1,
+    all_hindi=False,
+    include_dubbed_india=True,
+):
+    """Real-time TMDB Trending / Discover / Search returning individual items one by one."""
+    if not TMDB_API_KEY:
+        return []
+    m_type = "tv" if str(media_type or "").lower() in ("tv", "series", "show") else "movie"
+    lim = min(max(1, int(limit or 12)), 100)
+    pg = max(1, int(page or 1))
+    lang_norm = (str(language or "").strip().lower() or ("hi" if all_hindi else ""))
+
     async with aiohttp.ClientSession() as session:
         async with TMDB_SEMAPHORE:
             try:
                 if query:
-                    url = f"https://api.themoviedb.org/3/search/{ep}?api_key={TMDB_API_KEY}&language=en-US&query={quote_plus(query)}"
-                elif year or genre or language:
-                    yk = "first_air_date_year" if ep == "tv" else "primary_release_year"
-                    qp = [f"api_key={TMDB_API_KEY}", "language=en-US", "sort_by=popularity.desc"]
-                    if year: qp.append(f"{yk}={int(year)}")
+                    url = (
+                        f"https://api.themoviedb.org/3/search/{m_type}"
+                        f"?api_key={TMDB_API_KEY}&language=en-US"
+                        f"&query={quote_plus(str(query))}&page={pg}"
+                    )
+                elif all_hindi or lang_norm == "hi":
+                    url = (
+                        f"https://api.themoviedb.org/3/discover/movie"
+                        f"?api_key={TMDB_API_KEY}&language=en-US"
+                        f"&with_original_language=hi&sort_by=popularity.desc&page={pg}"
+                    )
+                elif year or genre or lang_norm:
+                    yk = "first_air_date_year" if m_type == "tv" else "primary_release_year"
+                    qp = [f"api_key={TMDB_API_KEY}", "language=en-US", f"page={pg}", "sort_by=popularity.desc"]
+                    if year:
+                        qp.append(f"{yk}={quote_plus(str(year))}")
                     if genre:
-                        gid = GENRE_NAME_TO_ID.get(genre.lower().strip())
-                        if gid: qp.append(f"with_genres={gid}")
-                    if language: qp.append(f"with_original_language={quote_plus(language.lower()[:2])}")
-                    if str(media_type or "").lower() == "anime": qp.append("with_genres=16&with_original_language=ja")
-                    url = f"https://api.themoviedb.org/3/discover/{ep}?{'&'.join(qp)}"
+                        gid = GENRE_NAME_TO_ID.get(str(genre).lower().strip()) if "GENRE_NAME_TO_ID" in globals() else None
+                        if gid:
+                            qp.append(f"with_genres={gid}")
+                    if lang_norm:
+                        qp.append(f"with_original_language={quote_plus(lang_norm)}")
+                    url = f"https://api.themoviedb.org/3/discover/{m_type}?" + "&".join(qp)
                 else:
-                    url = f"https://api.themoviedb.org/3/trending/{ep}/week?api_key={TMDB_API_KEY}&language=en-US"
-                async with session.get(url, timeout=6) as r:
-                    if r.status == 200:
-                        out = []
-                        for it in ((await r.json()).get("results") or [])[:lim]:
-                            rel = it.get("first_air_date") or it.get("release_date") or ""
-                            out.append({"title": it.get("name") or it.get("title"), "year": int(rel[:4]) if len(rel) >= 4 and rel[:4].isdigit() else None, "rating": round(float(it.get("vote_average") or 0), 1), "media_type": "series" if ep == "tv" else "movie", "genres": [TMDB_GENRE_MAP[g] for g in (it.get("genre_ids") or []) if g in TMDB_GENRE_MAP], "overview": (it.get("overview") or "")[:140]})
-                        return out
-            except Exception: pass
+                    url = (
+                        f"https://api.themoviedb.org/3/trending/{m_type}/week"
+                        f"?api_key={TMDB_API_KEY}&language=en-US&page={pg}"
+                    )
+
+                async with session.get(url, timeout=10) as r:
+                    if r.status != 200:
+                        return []
+                    payload = await r.json()
+                    raw_items = payload.get("results") or []
+
+                out, seen = [], set()
+                for it in raw_items:
+                    norm = _normalize_movie_item(it, ep_type=m_type, source_tag="hindi_all" if (all_hindi or lang_norm == "hi") else "tmdb_feed")
+                    nk = normalize_title_key(norm["title"]) if "normalize_title_key" in globals() else norm["title"].lower()
+                    key = f"{nk}:{norm['year']}"
+                    if not norm["title"] or key in seen:
+                        continue
+                    seen.add(key)
+                    out.append(norm)
+                    if len(out) >= lim:
+                        break
+
+                if (all_hindi or lang_norm == "hi") and include_dubbed_india and len(out) < lim:
+                    dub_url = (
+                        f"https://api.themoviedb.org/3/discover/movie"
+                        f"?api_key={TMDB_API_KEY}&language=hi-IN&region=IN"
+                        f"&sort_by=popularity.desc&page={pg}"
+                    )
+                    async with session.get(dub_url, timeout=10) as dr:
+                        if dr.status == 200:
+                            for it in ((await dr.json()).get("results") or []):
+                                norm = _normalize_movie_item(it, ep_type="movie", source_tag="hindi_dub")
+                                nk = normalize_title_key(norm["title"]) if "normalize_title_key" in globals() else norm["title"].lower()
+                                key = f"{nk}:{norm['year']}"
+                                if not norm["title"] or key in seen:
+                                    continue
+                                seen.add(key)
+                                out.append(norm)
+                                if len(out) >= lim:
+                                    break
+
+                return out
+            except Exception:
+                pass
     return []
+
+
+async def discover_all_hindi_movies_one_by_one(max_pages: int = 20, per_page: int = 20, include_dubbed_india: bool = True) -> list:
+    """Fetches Hindi movies across pages and returns each individual movie in order."""
+    all_movies, seen = [], set()
+    for p in range(1, max(1, min(int(max_pages or 20), 100)) + 1):
+        batch = await tmdb_discover_or_trending(
+            media_type="movie",
+            language="hi",
+            limit=per_page,
+            page=p,
+            all_hindi=True,
+            include_dubbed_india=include_dubbed_india,
+        )
+        if not batch:
+            break
+        added_this_page = 0
+        for m in batch:
+            nk = normalize_title_key(m["title"]) if "normalize_title_key" in globals() else m["title"].lower()
+            k = f"{nk}:{m['year']}"
+            if k not in seen:
+                seen.add(k)
+                all_movies.append(m)
+                added_this_page += 1
+        if added_this_page == 0:
+            break
+        await asyncio.sleep(0.15)
+    return all_movies
+
+
+async def discover_trending_movies_one_by_one(limit: int = 20, pages: int = 2) -> list:
+    """Fetches trending movies one by one."""
+    all_movies, seen = [], set()
+    for p in range(1, max(1, min(int(pages or 2), 10)) + 1):
+        batch = await tmdb_discover_or_trending(media_type="movie", limit=limit, page=p)
+        if not batch:
+            break
+        for m in batch:
+            nk = normalize_title_key(m["title"]) if "normalize_title_key" in globals() else m["title"].lower()
+            k = f"{nk}:{m['year']}"
+            if k not in seen:
+                seen.add(k)
+                all_movies.append(m)
+    return all_movies[:max(1, int(limit or 20))]
+
+
+async def discover_franchise_movies_one_by_one(franchise_or_movie: str, include_upcoming: bool = False) -> dict:
+    """Resolves a movie franchise/collection on TMDB and returns each movie one by one in release order."""
+    q = re.sub(r"\b(?:franchise|collection|series|all\s+movies|movies)\b", " ", str(franchise_or_movie or ""), flags=re.I)
+    q = re.sub(r"\s+", " ", q).strip()
+    if not q or not TMDB_API_KEY:
+        return {"franchise_name": q.title(), "movies": []}
+
+    seed = FRANCHISE_COLLECTION_SEEDS.get(q.lower(), q)
+    collection_id = None
+    collection_name = seed.title()
+    parts_raw = []
+
+    async with aiohttp.ClientSession() as session:
+        async with TMDB_SEMAPHORE:
+            try:
+                c_url = f"https://api.themoviedb.org/3/search/collection?api_key={TMDB_API_KEY}&language=en-US&query={quote_plus(seed)}"
+                async with session.get(c_url, timeout=10) as r:
+                    if r.status == 200:
+                        hits = (await r.json()).get("results") or []
+                        if hits:
+                            collection_id = hits[0].get("id")
+                            collection_name = hits[0].get("name") or collection_name
+
+                if not collection_id:
+                    m_url = f"https://api.themoviedb.org/3/search/movie?api_key={TMDB_API_KEY}&language=en-US&query={quote_plus(q)}"
+                    async with session.get(m_url, timeout=10) as r:
+                        if r.status == 200:
+                            for mh in ((await r.json()).get("results") or [])[:5]:
+                                mid = mh.get("id")
+                                if not mid:
+                                    continue
+                                d_url = f"https://api.themoviedb.org/3/movie/{mid}?api_key={TMDB_API_KEY}&language=en-US"
+                                async with session.get(d_url, timeout=10) as dr:
+                                    if dr.status == 200:
+                                        btc = (await dr.json()).get("belongs_to_collection") or {}
+                                        if btc.get("id"):
+                                            collection_id = btc["id"]
+                                            collection_name = btc.get("name") or collection_name
+                                            break
+
+                if collection_id:
+                    col_url = f"https://api.themoviedb.org/3/collection/{collection_id}?api_key={TMDB_API_KEY}&language=en-US"
+                    async with session.get(col_url, timeout=10) as r:
+                        if r.status == 200:
+                            col_json = await r.json()
+                            collection_name = col_json.get("name") or collection_name
+                            parts_raw = col_json.get("parts") or []
+            except Exception:
+                pass
+
+    today_str = current_utc_date_str() if "current_utc_date_str" in globals() else "2026-12-12"
+    movies, seen = [], set()
+    for part in parts_raw:
+        norm = _normalize_movie_item(part, ep_type="movie", source_tag="franchise", franchise_name=collection_name)
+        if not norm["title"]:
+            continue
+        if not include_upcoming and norm["release_date"] and norm["release_date"] > today_str:
+            continue
+        nk = normalize_title_key(norm["title"]) if "normalize_title_key" in globals() else norm["title"].lower()
+        k = f"{nk}:{norm['year']}"
+        if k in seen:
+            continue
+        seen.add(k)
+        movies.append(norm)
+
+    movies.sort(key=lambda x: (x["release_date"] or "9999-99-99", x["title"].lower()))
+    return {"franchise_name": collection_name, "movies": movies}
+
+
+async def auto_look_enqueue_one_by_one(movies: list, label: str = "Movies", limit: int = 25, skip_existing: bool = True) -> dict:
+    """Enqueues individual movies one by one into TITLE_QUEUE and triggers process_queue()."""
+    queued, skipped = [], []
+    target_list = list(movies or [])[:int(limit)] if (limit and int(limit) > 0) else list(movies or [])
+
+    for idx, item in enumerate(target_list, 1):
+        title = str(item.get("title") or "").strip()
+        yr_raw = item.get("year")
+        yr = int(str(yr_raw)[:4]) if yr_raw and str(yr_raw)[:4].isdigit() else None
+        if not title:
+            continue
+
+        if skip_existing and "is_already_in_any_channel" in globals():
+            if is_already_in_any_channel(title, "MOVIE", "ANY"):
+                skipped.append(title)
+                continue
+
+        spec = {
+            "raw": f"{title} {yr}".strip() if yr else title,
+            "title": title,
+            "year": yr,
+            "media_type": "movie",
+            "seasons": None,
+            "season": None,
+            "episodes": None,
+            "all_qualities": True,
+            "manual": True,
+            "source_tag": item.get("source_tag") or "auto_look",
+            "franchise_name": item.get("franchise_name") or "",
+            "step_index": idx,
+        }
+        if "TITLE_QUEUE" in globals():
+            TITLE_QUEUE.append((spec, True))
+        queued.append(f"{title} ({yr})" if yr else title)
+
+    if queued and not globals().get("CURRENT_PIPELINE_ACTIVE") and "process_queue" in globals():
+        asyncio.create_task(process_queue())
+
+    return {
+        "label": label,
+        "checked": len(target_list),
+        "queued_count": len(queued),
+        "skipped_count": len(skipped),
+        "queued": queued,
+        "skipped": skipped,
+    }
+
+
+async def run_one_by_one_movie_action(mode: str, query: str = "", limit: int = 25, pages: int = 10) -> str:
+    """Runs 'hindi', 'trending', or 'franchise' one by one and returns an HTML summary."""
+    m = (mode or "").strip().lower()
+    if m in ("hindi", "all_hindi", "bollywood"):
+        items = await discover_all_hindi_movies_one_by_one(max_pages=pages, per_page=20, include_dubbed_india=True)
+        res = await auto_look_enqueue_one_by_one(items, label="All Hindi Movies", limit=limit)
+    elif m in ("trending", "trend"):
+        items = await discover_trending_movies_one_by_one(limit=limit, pages=max(1, min(pages, 5)))
+        res = await auto_look_enqueue_one_by_one(items, label="Trending Movies", limit=limit)
+    elif m in ("franchise", "collection"):
+        pack = await discover_franchise_movies_one_by_one(query, include_upcoming=False)
+        res = await auto_look_enqueue_one_by_one(
+            pack.get("movies") or [],
+            label=f"Franchise: {pack.get('franchise_name') or query}",
+            limit=limit,
+        )
+    else:
+        return f"⚠️ Unknown mode <code>{mode}</code>."
+
+    lines = "\n".join(f"  {i}. <code>{t}</code>" for i, t in enumerate(res["queued"][:15], 1))
+    more = f"\n  <i>...+{len(res['queued']) - 15} more</i>" if len(res["queued"]) > 15 else ""
+    return (
+        f"🎬 <b>One-by-One Auto-Look: {res['label']}</b>\n"
+        f"• Checked: <code>{res['checked']}</code> | Queued: <code>{res['queued_count']}</code> | Skipped: <code>{res['skipped_count']}</code>\n"
+        + (f"\n<b>Queued One-by-One:</b>\n{lines}{more}" if lines else "\n<i>Nothing new to queue.</i>")
+    )
+# --- TO HERE (right before async def fetch_meta) ---
 
 async def fetch_meta(title: str, target_year: int = None, force_type: str = None):
     global OMDB_CALL_DAY, OMDB_CALL_COUNT
@@ -10012,13 +10322,13 @@ async def init_all_delivery_bots():
                             asyncio.create_task(poll_single_delivery_bot(b))
             except Exception:
                 pass
-    for cid in set(load_all_channels_from_db().values()):
-        if MOVIES_ONLY and int(cid) in SERIES_CHANNEL_IDS:
-            continue
-        await promote_all_bots_in_channel(cid)
+        if os.environ.get("PROMOTE_BOTS_ON_BOOT", "false").strip().lower() in ("1", "true", "yes"):
+        for cid in set(load_all_channels_from_db().values()):
+            if MOVIES_ONLY and int(cid) in SERIES_CHANNEL_IDS:
+                continue
+            await promote_all_bots_in_channel(cid)
+            await asyncio.sleep(1.5)
     asyncio.create_task(button_repair_worker())
-    if ENABLE_RELEASE_CHECKER:
-        asyncio.create_task(release_checker_scheduler_loop())
 
 # ============================================================================
 # 6B. @BACKROOMSTOREBOT — MULTI-FILE/SERIES BATCH UPLOADER & LIVE EDIT STUDIO
@@ -15568,7 +15878,7 @@ async def handle_ping(request):
 async def main():
     global ME_USER_ID
     import signal
-    from telethon.errors import AuthKeyDuplicatedError
+    from telethon.errors import AuthKeyDuplicatedError, AuthKeyUnregisteredError
 
     app = web.Application(); app.router.add_get("/", handle_ping)
     runner = web.AppRunner(app); await runner.setup()
@@ -15621,13 +15931,23 @@ async def main():
     asyncio.create_task(poll_store_bot())
     asyncio.create_task(auto_delete_worker())
     register_live_delta_listeners()
-    asyncio.create_task(scan_all_channels_detailed("all", force_full=False, silent=True))
+    async def _delayed_startup_scan():
+        await asyncio.sleep(45.0)
+        if not shutting_down.is_set():
+            await scan_all_channels_detailed("all", force_full=False, silent=True)
+
+    asyncio.create_task(_delayed_startup_scan())
     asyncio.create_task(periodic_incremental_scan_worker())
     asyncio.create_task(scheduled_jobs_worker())
     asyncio.create_task(keep_alive_worker())
     asyncio.create_task(auto_discovery_crawler_worker())
     print(f"🚀 THE BACKROOM AUTONOMOUS AI AGENT LIVE! Delivery Bots: {len(BOT_POOL)} | Search Pool: {get_configured_search_bots()} | AutoDelete: {AUTO_DELETE_SECONDS}s | AutoCrawler: {AUTO_DISCOVERY_ENABLED}")
-    await client.run_until_disconnected()
+    try:
+        await client.run_until_disconnected()
+    except (AuthKeyUnregisteredError, AuthKeyDuplicatedError) as auth_err:
+        print(f"❌ Telegram session revoked ({type(auth_err).__name__}). Generate a fresh unique SESSION_STRING in Termux and update Render.")
+        await shutting_down.wait()
+
 
 if __name__ == "__main__":
     loop.run_until_complete(main())
