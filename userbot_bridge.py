@@ -2821,19 +2821,69 @@ async def tmdb_discover_or_trending(
 
 async def discover_all_hindi_movies_one_by_one(
     max_pages: int = 500,
-    limit: int = 10000,
+    limit: int = 15000,
     include_dubbed_india: bool = True,
 ) -> list[dict]:
-    """Fetches Bollywood / Hindi movies one by one up to TMDB's 500-page max."""
+    """Starts with Trending Bollywood (day/week), then sweeps all Hindi/Bollywood movies up to TMDB's 500-page max."""
     if not TMDB_API_KEY:
         return []
     out: list[dict] = []
     seen: set[str] = set()
     cap_pages = max(1, min(int(max_pages or 500), 500))
-    cap_limit = max(1, int(limit or 10000))
+    cap_limit = max(1, int(limit or 15000))
+
+    def _add_item(it: dict, default_lang: str = "hi") -> bool:
+        title = (it.get("title") or it.get("original_title") or "").strip()
+        if not title:
+            return False
+        rel = (it.get("release_date") or "").strip()
+        yr = rel[:4] if len(rel) >= 4 else ""
+        key = f"{normalize_title_key(title)}:{yr}"
+        if key in seen:
+            return False
+        seen.add(key)
+        out.append({
+            "title": title,
+            "year": yr,
+            "release_date": rel,
+            "tmdb_id": it.get("id"),
+            "original_language": it.get("original_language") or default_lang,
+            "vote_average": it.get("vote_average") or 0,
+        })
+        return True
 
     async with aiohttp.ClientSession() as session:
         async with TMDB_SEMAPHORE:
+            # 1. Start with Trending Bollywood (day & week filtered for Hindi)
+            for window in ("day", "week"):
+                if len(out) >= cap_limit:
+                    break
+                for page in range(1, 11):
+                    if len(out) >= cap_limit:
+                        break
+                    url = (
+                        f"https://api.themoviedb.org/3/trending/movie/{window}"
+                        f"?api_key={TMDB_API_KEY}&page={page}"
+                    )
+                    try:
+                        async with session.get(url, timeout=15) as r:
+                            if r.status != 200:
+                                break
+                            data = await r.json()
+                            results = data.get("results") or []
+                            if not results:
+                                break
+                            for it in results:
+                                if (it.get("original_language") or "").lower() == "hi":
+                                    _add_item(it, "hi")
+                                    if len(out) >= cap_limit:
+                                        break
+                            if page >= int(data.get("total_pages") or 1):
+                                break
+                    except Exception:
+                        break
+
+            # 2. Sweep full Bollywood / Hindi catalog (popularity -> vote_count -> release_date)
             for sort_by in ("popularity.desc", "vote_count.desc", "primary_release_date.desc"):
                 if len(out) >= cap_limit:
                     break
@@ -2854,23 +2904,7 @@ async def discover_all_hindi_movies_one_by_one(
                             if not results:
                                 break
                             for it in results:
-                                title = (it.get("title") or it.get("original_title") or "").strip()
-                                if not title:
-                                    continue
-                                rel = (it.get("release_date") or "").strip()
-                                yr = rel[:4] if len(rel) >= 4 else ""
-                                key = f"{normalize_title_key(title)}:{yr}"
-                                if key in seen:
-                                    continue
-                                seen.add(key)
-                                out.append({
-                                    "title": title,
-                                    "year": yr,
-                                    "release_date": rel,
-                                    "tmdb_id": it.get("id"),
-                                    "original_language": it.get("original_language") or "hi",
-                                    "vote_average": it.get("vote_average") or 0,
-                                })
+                                _add_item(it, "hi")
                                 if len(out) >= cap_limit:
                                     break
                             if page >= int(data.get("total_pages") or 1):
@@ -2878,6 +2912,7 @@ async def discover_all_hindi_movies_one_by_one(
                     except Exception:
                         break
 
+            # 3. Optional India Hindi-dubbed sweep
             if include_dubbed_india and len(out) < cap_limit:
                 for page in range(1, cap_pages + 1):
                     if len(out) >= cap_limit:
@@ -2896,23 +2931,7 @@ async def discover_all_hindi_movies_one_by_one(
                             if not results:
                                 break
                             for it in results:
-                                title = (it.get("title") or it.get("original_title") or "").strip()
-                                if not title:
-                                    continue
-                                rel = (it.get("release_date") or "").strip()
-                                yr = rel[:4] if len(rel) >= 4 else ""
-                                key = f"{normalize_title_key(title)}:{yr}"
-                                if key in seen:
-                                    continue
-                                seen.add(key)
-                                out.append({
-                                    "title": title,
-                                    "year": yr,
-                                    "release_date": rel,
-                                    "tmdb_id": it.get("id"),
-                                    "original_language": it.get("original_language") or "hi",
-                                    "vote_average": it.get("vote_average") or 0,
-                                })
+                                _add_item(it, "hi")
                                 if len(out) >= cap_limit:
                                     break
                             if page >= int(data.get("total_pages") or 1):
