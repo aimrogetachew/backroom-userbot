@@ -3242,7 +3242,7 @@ async def auto_look_enqueue_one_by_one(
 
         if skip_existing:
             try:
-                if await is_already_in_any_channel(
+                if is_already_in_any_channel(
                     title, "MOVIE", "ANY"
                 ):
                     skipped += 1
