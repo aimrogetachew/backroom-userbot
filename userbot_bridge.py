@@ -2820,126 +2820,148 @@ async def tmdb_discover_or_trending(
     return []
 
 
+
 async def discover_all_hindi_movies_one_by_one(
     max_pages: int = 500,
     limit: int = 15000,
-    include_dubbed_india: bool = True,
+    include_dubbed_india: bool = False,
 ) -> list[dict]:
-    """Starts with Trending Bollywood (day/week), then sweeps all Hindi/Bollywood movies up to TMDB's 500-page max."""
+    """Discovers original Hindi movies: trending first, then newest, popular and older catalog."""
     if not TMDB_API_KEY:
         return []
+
     out: list[dict] = []
-    seen: set[str] = set()
+    seen_ids: set[int] = set()
+    seen_keys: set[str] = set()
+
     cap_pages = max(1, min(int(max_pages or 500), 500))
     cap_limit = max(1, int(limit or 15000))
 
-    def _add_item(it: dict, default_lang: str = "hi") -> bool:
+    def _add_item(it: dict) -> bool:
+        # STRICT: only movies originally produced in Hindi.
+        if (it.get("original_language") or "").lower() != "hi":
+            return False
+
         title = (it.get("title") or it.get("original_title") or "").strip()
         if not title:
             return False
-        rel = (it.get("release_date") or "").strip()
-        yr = rel[:4] if len(rel) >= 4 else ""
-        key = f"{normalize_title_key(title)}:{yr}"
-        if key in seen:
+
+        tmdb_id = it.get("id")
+        if tmdb_id:
+            try:
+                tmdb_id = int(tmdb_id)
+                if tmdb_id in seen_ids:
+                    return False
+                seen_ids.add(tmdb_id)
+            except (TypeError, ValueError):
+                tmdb_id = None
+
+        release_date = (it.get("release_date") or "").strip()
+        year = release_date[:4] if len(release_date) >= 4 else ""
+
+        key = f"{normalize_title_key(title)}:{year}"
+        if key in seen_keys:
             return False
-        seen.add(key)
+
+        seen_keys.add(key)
+
         out.append({
             "title": title,
-            "year": yr,
-            "release_date": rel,
-            "tmdb_id": it.get("id"),
-            "original_language": it.get("original_language") or default_lang,
+            "year": year,
+            "release_date": release_date,
+            "tmdb_id": tmdb_id,
+            "original_language": "hi",
             "vote_average": it.get("vote_average") or 0,
         })
         return True
 
     async with aiohttp.ClientSession() as session:
         async with TMDB_SEMAPHORE:
-            # 1. Start with Trending Bollywood (day & week filtered for Hindi)
+
+            # 1. REAL-TIME TRENDING: Hindi movies only.
             for window in ("day", "week"):
                 if len(out) >= cap_limit:
                     break
+
                 for page in range(1, 11):
                     if len(out) >= cap_limit:
                         break
+
                     url = (
                         f"https://api.themoviedb.org/3/trending/movie/{window}"
                         f"?api_key={TMDB_API_KEY}&page={page}"
                     )
+
                     try:
-                        async with session.get(url, timeout=15) as r:
+                        async with session.get(url, timeout=20) as r:
                             if r.status != 200:
                                 break
+
                             data = await r.json()
                             results = data.get("results") or []
+
                             if not results:
                                 break
-                            for it in results:
-                                if (it.get("original_language") or "").lower() == "hi":
-                                    _add_item(it, "hi")
-                                    if len(out) >= cap_limit:
-                                        break
+
+                            for item in results:
+                                _add_item(item)
+                                if len(out) >= cap_limit:
+                                    break
+
                             if page >= int(data.get("total_pages") or 1):
                                 break
-                    except Exception:
+
+                    except Exception as e:
+                        print(f"Hindi trending discovery error: {redact_secrets(e)}")
                         break
 
-            # 2. Sweep full Bollywood / Hindi catalog (popularity -> vote_count -> release_date)
-            for sort_by in ("popularity.desc", "vote_count.desc", "primary_release_date.desc"):
+            # 2. FULL HINDI CATALOG: Popular movies first.
+            for sort_by in (
+                "popularity.desc",
+                "vote_count.desc",
+                "primary_release_date.desc",
+            ):
                 if len(out) >= cap_limit:
                     break
+
                 for page in range(1, cap_pages + 1):
                     if len(out) >= cap_limit:
-                        break
-                    url = (
-                        f"https://api.themoviedb.org/3/discover/movie"
-                        f"?api_key={TMDB_API_KEY}&with_original_language=hi"
-                        f"&sort_by={sort_by}&include_adult=false&page={page}"
-                    )
-                    try:
-                        async with session.get(url, timeout=15) as r:
-                            if r.status != 200:
-                                break
-                            data = await r.json()
-                            results = data.get("results") or []
-                            if not results:
-                                break
-                            for it in results:
-                                _add_item(it, "hi")
-                                if len(out) >= cap_limit:
-                                    break
-                            if page >= int(data.get("total_pages") or 1):
-                                break
-                    except Exception:
                         break
 
-            # 3. Optional India Hindi-dubbed sweep
-            if include_dubbed_india and len(out) < cap_limit:
-                for page in range(1, cap_pages + 1):
-                    if len(out) >= cap_limit:
-                        break
                     url = (
                         f"https://api.themoviedb.org/3/discover/movie"
-                        f"?api_key={TMDB_API_KEY}&language=hi-IN&region=IN"
-                        f"&sort_by=popularity.desc&include_adult=false&page={page}"
+                        f"?api_key={TMDB_API_KEY}"
+                        f"&with_original_language=hi"
+                        f"&sort_by={sort_by}"
+                        f"&include_adult=false"
+                        f"&page={page}"
                     )
+
                     try:
-                        async with session.get(url, timeout=15) as r:
+                        async with session.get(url, timeout=20) as r:
                             if r.status != 200:
                                 break
+
                             data = await r.json()
                             results = data.get("results") or []
+
                             if not results:
                                 break
-                            for it in results:
-                                _add_item(it, "hi")
+
+                            for item in results:
+                                _add_item(item)
                                 if len(out) >= cap_limit:
                                     break
+
                             if page >= int(data.get("total_pages") or 1):
                                 break
-                    except Exception:
+
+                    except Exception as e:
+                        print(f"Hindi catalog discovery error: {redact_secrets(e)}")
                         break
+
     return out
+
 
 
 async def discover_world_movies_one_by_one(
@@ -2956,7 +2978,7 @@ async def discover_world_movies_one_by_one(
 
     async with aiohttp.ClientSession() as session:
         async with TMDB_SEMAPHORE:
-            for sort_by in ("popularity.desc", "vote_count.desc", "primary_release_date.desc"):
+            for sort_by in ("primary_release_date.desc", "popularity.desc", "vote_count.desc"):
                 if len(out) >= cap_limit:
                     break
                 for page in range(1, cap_pages + 1):
@@ -3175,43 +3197,79 @@ async def discover_franchise_movies_one_by_one(
     return col_name, out
 
 
+
 async def auto_look_enqueue_one_by_one(
     movies: list[dict],
     source_tag: str = "discover",
     franchise_name: str = "",
     skip_existing: bool = True,
 ) -> dict:
-    """Enqueues each discovered movie individually into TITLE_QUEUE and starts process_queue()."""
+    """Queues unique movies while avoiding uploaded and pending duplicates."""
+
     queued = 0
     skipped = 0
     queued_titles: list[str] = []
+    queued_keys: set[str] = set()
 
-    for m in movies or []:
-        title = (m.get("title") or "").strip()
+    # Collect movies already waiting in TITLE_QUEUE.
+    for entry in list(TITLE_QUEUE):
+        try:
+            spec = entry[0]
+            old_title = (spec.get("title") or "").strip()
+            old_year = (spec.get("year") or "").strip()
+
+            if old_title:
+                queued_keys.add(
+                    f"{normalize_title_key(old_title)}:{old_year}"
+                )
+        except (TypeError, AttributeError, IndexError):
+            continue
+
+    for movie in movies or []:
+        title = (movie.get("title") or "").strip()
         if not title:
             continue
-        yr = (m.get("year") or "").strip()
+
+        year = (movie.get("year") or "").strip()
+        key = f"{normalize_title_key(title)}:{year}"
+
+        # Avoid duplicate titles in this batch or pending queue.
+        if key in queued_keys:
+            skipped += 1
+            continue
+
+        queued_keys.add(key)
+
         if skip_existing:
             try:
-                if await is_already_in_any_channel(title, "MOVIE", "ANY"):
+                if await is_already_in_any_channel(
+                    title, "MOVIE", "ANY"
+                ):
                     skipped += 1
                     continue
-            except Exception:
-                pass
+            except Exception as e:
+                print(
+                    f"Existing movie check warning: "
+                    f"{redact_secrets(e)}"
+                )
 
         job_spec = {
             "title": title,
-            "year": yr,
+            "year": year,
             "media_type": "movie",
             "all_qualities": True,
             "manual": True,
             "source_tag": source_tag,
             "franchise_name": franchise_name,
         }
+
         TITLE_QUEUE.append((job_spec, True))
         queued += 1
+
         if len(queued_titles) < 15:
-            queued_titles.append(f"{title} ({yr})" if yr else title)
+            queued_titles.append(
+                f"{title} ({year})" if year else title
+            )
 
     if queued > 0 and not globals().get("CURRENT_PIPELINE_ACTIVE"):
         asyncio.create_task(process_queue())
@@ -6276,8 +6334,10 @@ def _schedule_az_index_update(title: str = "", delay_sec: float = 25.0):
 
         AZ_INDEX_TIMER = asyncio.create_task(_run_debounced())
 
+
 def handle_one_by_one_movie_command(raw_text: str):
-    """Launches max one-by-one movie auto-look for .hindi, .world, .trending, or .franchise."""
+    """Launches one protected MAX movie discovery job per command."""
+
     txt = (raw_text or "").strip()
     low = txt.lower()
 
@@ -6286,50 +6346,117 @@ def handle_one_by_one_movie_command(raw_text: str):
     limit = 10000
     pages = 500
 
-    m_hindi = re.match(r"^(?:[./!]?(?:all\s+)?(?:hindi|bollywood)(?:\s+movies?)?)(?:\s+(\d+))?$", low, flags=re.I)
-    m_world = re.match(r"^(?:[./!]?(?:all\s+)?(?:world|global|all)(?:\s+movies?)?)(?:\s+(\d+))?$", low, flags=re.I)
-    m_trend = re.match(r"^(?:[./!]?trending(?:\s+movies?)?)(?:\s+(\d+))?$", low, flags=re.I)
-    m_fran = re.match(r"^(?:[./!]?franchise)\s+(.+)$", txt, flags=re.I)
+    m_hindi = re.match(
+        r"^(?:[./!]?(?:all\s+)?(?:hindi|bollywood)(?:\s+movies?)?)(?:\s+(\d+))?$",
+        low, flags=re.I
+    )
+    m_world = re.match(
+        r"^(?:[./!]?(?:all\s+)?(?:world|global|all)(?:\s+movies?)?)(?:\s+(\d+))?$",
+        low, flags=re.I
+    )
+    m_trend = re.match(
+        r"^(?:[./!]?trending(?:\s+movies?)?)(?:\s+(\d+))?$",
+        low, flags=re.I
+    )
+    m_fran = re.match(
+        r"^(?:[./!]?franchise)\s+(.+)$",
+        txt, flags=re.I
+    )
 
     if m_hindi:
         mode = "hindi"
         limit = int(m_hindi.group(1) or 15000)
         pages = 500
+
     elif m_world:
         mode = "world"
         limit = int(m_world.group(1) or 25000)
         pages = 500
+
     elif m_trend:
         mode = "trending"
         limit = int(m_trend.group(1) or 500)
         pages = 25
+
     elif m_fran:
         mode = "franchise"
         query = m_fran.group(1).strip()
         limit = 200
         pages = 20
+
     else:
         return False
 
+    # Prevent duplicate simultaneous commands.
+    active_jobs = globals().setdefault(
+        "_ACTIVE_MOVIE_DISCOVERY_COMMANDS", set()
+    )
+
+    job_key = f"{mode}:{query.strip().casefold()}"
+
+    if job_key in active_jobs:
+        return True
+
+    active_jobs.add(job_key)
+
     async def _run_movie_job():
         try:
-            await client.send_message("me", f"🚀 Running MAX one-by-one movie discovery: <code>{txt}</code>...", parse_mode="html")
+            await client.send_message(
+                "me",
+                f"🚀 Running MAX one-by-one movie discovery: "
+                f"<code>{txt}</code>...",
+                parse_mode="html"
+            )
+
             if mode == "world":
-                items = await discover_world_movies_one_by_one(max_pages=pages, limit=limit)
-                res = await auto_look_enqueue_one_by_one(items, source_tag="world_max")
+                items = await discover_world_movies_one_by_one(
+                    max_pages=pages,
+                    limit=limit
+                )
+
+                res = await auto_look_enqueue_one_by_one(
+                    items,
+                    source_tag="world_max"
+                )
+
                 report = (
                     f"🌍 <b>MAX Worldwide Movies Queued One-by-One</b>\n"
                     f"• Discovered: <b>{len(items)}</b>\n"
-                    f"• Queued: <b>{res.get('queued', 0)}</b> | Skipped: <b>{res.get('skipped', 0)}</b>"
+                    f"• Queued: <b>{res.get('queued', 0)}</b>\n"
+                    f"• Skipped: <b>{res.get('skipped', 0)}</b>"
                 )
+
             else:
-                report = await run_one_by_one_movie_action(mode=mode, query=query, limit=limit, pages=pages)
-            await client.send_message("me", report, parse_mode="html")
+                report = await run_one_by_one_movie_action(
+                    mode=mode,
+                    query=query,
+                    limit=limit,
+                    pages=pages
+                )
+
+            await client.send_message(
+                "me",
+                report,
+                parse_mode="html"
+            )
+
+        except asyncio.CancelledError:
+            raise
+
         except Exception as e:
-            await client.send_message("me", f"❌ One-by-one movie command error: <code>{e}</code>", parse_mode="html")
+            await client.send_message(
+                "me",
+                f"❌ One-by-one movie command error: "
+                f"<code>{redact_secrets(e)}</code>",
+                parse_mode="html"
+            )
+
+        finally:
+            active_jobs.discard(job_key)
 
     asyncio.create_task(_run_movie_job())
     return True
+
 
 def handle_azindex_command(raw_text: str):
     """Launches manual .azindex commands in the background (tracks in ACTIVE_BG_TASKS so .stop cancels it)."""
