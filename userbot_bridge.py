@@ -10323,8 +10323,9 @@ async def init_all_delivery_bots():
             except Exception:
                 pass
         if os.environ.get("PROMOTE_BOTS_ON_BOOT", "").strip().lower() in ("1", "true", "yes"):
+            _series_chs = globals().get("SERIES_CHANNELS") or set()
             for cid in set(load_all_channels_from_db() or []):
-                if MOVIES_ONLY and int(cid) in SERIES_CHANNELS:
+                if MOVIES_ONLY and int(cid) in _series_chs:
                     continue
                 await promote_all_bots_in_channel(cid)
                 await asyncio.sleep(1.5)
