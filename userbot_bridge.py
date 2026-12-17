@@ -17860,7 +17860,8 @@ async def main():
     await ensure_backroom_banner_ready()
     asyncio.create_task(poll_store_bot())
     asyncio.create_task(auto_delete_worker())
-    register_live_delta_listeners()
+    # Live indexing fallback: periodic_incremental_scan_worker()
+    # handles storage updates until live event listeners are registered.
     async def _delayed_startup_scan():
         await asyncio.sleep(45.0)
         if not shutting_down.is_set():
