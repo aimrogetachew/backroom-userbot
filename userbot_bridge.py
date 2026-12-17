@@ -1,4 +1,4 @@
-content://com.android.providers.downloads.documents/document/msf%3A5454import os, sys, re, ast, json, time, shutil, random, hashlib, difflib, asyncio, sqlite3, unicodedata
+import os, sys, re, ast, json, time, shutil, random, hashlib, difflib, asyncio, sqlite3, unicodedata
 from datetime import datetime, timezone
 from collections import deque
 from urllib.parse import urlparse, parse_qs, quote_plus, quote
