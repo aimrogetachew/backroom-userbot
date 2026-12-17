@@ -1,5 +1,4 @@
-
-import os, sys, re, ast, json, time, shutil, random, hashlib, difflib, asyncio, sqlite3, unicodedata
+content://com.android.providers.downloads.documents/document/msf%3A5454import os, sys, re, ast, json, time, shutil, random, hashlib, difflib, asyncio, sqlite3, unicodedata
 from datetime import datetime, timezone
 from collections import deque
 from urllib.parse import urlparse, parse_qs, quote_plus, quote
@@ -233,7 +232,7 @@ CHCRAWL_MAX_SHOWS_PER_RUN = 15
 
 
 
-ME_USER_ID = None
+ME_USER_ID = None  # In-memory channel registry: no SQLite reads/writes per Telegram event. TRACKED_STORAGE_IDS: set[int] = set()
 ACTIVE_QUALITY_OFFER = None
 PENDING_CONFIRMATION = None
 LAST_GEMINI_ERROR = "None"
@@ -963,11 +962,27 @@ def register_storage_channel(channel_id: int, channel_title: str = "", enabled: 
         (int(channel_id), channel_title or str(channel_id), int(enabled), lsm, lfs)
     )
     conn.commit(); conn.close()
-
+  
+    if enabled:
+        TRACKED_STORAGE_IDS.add(int(channel_id))
+    else:
+        TRACKED_STORAGE_IDS.discard(int(channel_id))
+      
 def unregister_storage_channel(channel_id: int):
-    conn = sqlite3.connect("storage_index.db")
-    conn.execute("UPDATE storage_channels SET enabled=0 WHERE channel_id=?", (int(channel_id),))
-    conn.commit(); conn.close()
+    conn = sqlite3.connect(
+        "storage_index.db",
+        timeout=30.0
+    )
+    try:
+        conn.execute(
+            "UPDATE storage_channels SET enabled=0 WHERE channel_id=?",
+            (int(channel_id),)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    TRACKED_STORAGE_IDS.discard(int(channel_id))
 
 def get_all_registered_storage_channels(include_disabled: bool = False) -> list:
     """Returns [(channel_id, title, enabled, last_scanned_message_id, last_full_scan_at), ...] from storage_channels + dynamic_channels."""
@@ -2457,13 +2472,24 @@ def search_all_channels_fts(query: str, channel_id: int = None, ep_prefix: str =
     conn.close()
     return [{"channel_id": r[0], "msg_id": r[1], "title": r[2], "ep": r[3], "res": r[4], "variant": r[5], "size_mb": round(r[6] / 1048576, 1), "file_name": r[7]} for r in rows]
 
-def register_live_delta_listeners():
-    """Keeps media_mirror + indexed_files_v4 synced in real time on every upload, edit, or delete."""
+    global TRACKED_STORAGE_IDS
+
+    # Load registered channels once during listener initialization.
+    global TRACKED_STORAGE_IDS
+
+    TRACKED_STORAGE_IDS = {
+    int(cid)
+    for cid in load_all_channels_from_db().values()
+    if cid
+}
+
+    for row in get_all_registered_storage_channels(
+        include_disabled=False
+    ):
+        TRACKED_STORAGE_IDS.add(int(row[0]))
+
     def _tracked_storage_ids() -> set:
-        ids = set(load_all_channels_from_db().values())
-        for r in get_all_registered_storage_channels(include_disabled=False):
-            ids.add(int(r[0]))
-        return ids
+        return TRACKED_STORAGE_IDS
 
     @client.on(events.NewMessage())
     async def _on_chan_new(ev):
@@ -16037,6 +16063,10 @@ async def on_outgoing_trigger(event):
             await event.reply("🎬 <b>Movies-Only Account:</b> Run series commands on your main userbot.", parse_mode="HTML")
             return
 
+        # PRIME87 owner tools (.tools .grid .gaps .radar .wanted .ask .dupes .rn .merge .del .undo .stats .health …)
+        if await p87_owner_command(event, text):
+            return
+
         if PENDING_CONFIRMATION:
             if time.time() > PENDING_CONFIRMATION["expires_at"]:
                 PENDING_CONFIRMATION = None
@@ -16302,6 +16332,1464 @@ async def on_outgoing_trigger(event):
         cmd = parse_smart_user_command(text); cmd["manual"] = True; cmd["bot_entity"] = cu; cmd["all_qualities"] = True
         TITLE_QUEUE.appendleft((cmd, False)); asyncio.create_task(process_queue())
 
+# =====================================================================================
+# 11b. PRIME87 OWNER TOOLS (add-on: nothing above is removed, only wrapped or extended)
+#      Quality grid, region radar, AI assistant (.ask), learning from corrections,
+#      title naming test, duplicate finder, rename / merge / delete with preview + undo,
+#      flood-safe Bot API sending, website sync after every change, daily report.
+# =====================================================================================
+import html as _p87_html
+
+P87_DB = "storage_index.db"
+P87_READY = False
+P87_PENDING = None            # one staged change waiting for .yes / .no
+P87_LAST_DUPES = []           # last .dupes result (for .dupes fix N)
+P87_LEARN_CACHE = {"alias": {}, "junk": [], "junk_re": None, "at": 0.0}
+P87_TITLE_CACHE = {"set": set(), "at": 0.0}
+P87_BOT_STATS = {}            # per bot: ok, fail, r429, last_retry, waited
+P87_LAST_SEND = {}            # pacing clocks
+P87_RES = ["360P", "480P", "720P", "1080P"]
+P87_CODECS = ["x264", "x265"]
+P87_SEND_METHODS = {
+    "sendMessage", "sendDocument", "sendVideo", "sendPhoto", "sendAudio", "sendAnimation",
+    "sendMediaGroup", "copyMessage", "copyMessages", "forwardMessage", "forwardMessages",
+    "editMessageText", "editMessageCaption", "editMessageReplyMarkup", "editMessageMedia",
+}
+P87_REGIONS = {
+    "hollywood": {"label": "Hollywood", "langs": "en"},
+    "bollywood": {"label": "Bollywood", "langs": "hi"},
+    "south":     {"label": "South Indian", "langs": "ta|te|ml|kn"},
+    "korean":    {"label": "Korean", "langs": "ko"},
+    "japanese":  {"label": "Japanese", "langs": "ja", "without_genres": "16"},
+    "anime":     {"label": "Anime", "langs": "ja", "with_genres": "16"},
+    "chinese":   {"label": "Chinese", "langs": "zh|cn"},
+    "thai":      {"label": "Thai", "langs": "th"},
+    "turkish":   {"label": "Turkish", "langs": "tr"},
+    "asian":     {"label": "Asian", "langs": "ko|ja|zh|cn|th|id|tl|vi"},
+    "spanish":   {"label": "Spanish", "langs": "es"},
+}
+P87_REGION_ALIASES = {
+    "hw": "hollywood", "english": "hollywood", "us": "hollywood",
+    "bw": "bollywood", "hindi": "bollywood", "india": "bollywood",
+    "tamil": "south", "telugu": "south", "malayalam": "south", "kannada": "south", "tollywood": "south",
+    "kdrama": "korean", "korea": "korean", "k-drama": "korean",
+    "japan": "japanese", "jdrama": "japanese",
+    "china": "chinese", "cdrama": "chinese",
+    "turkey": "turkish", "dizi": "turkish",
+    "asia": "asian", "thailand": "thai", "lakorn": "thai",
+}
+P87_DEFAULT_WATCH = "hollywood,bollywood,south,korean,japanese,anime,chinese,thai,turkish,asian,spanish"
+P87_RADAR_FLOOR_YEAR = 1990
+
+
+def _p87_db():
+    conn = sqlite3.connect(P87_DB, timeout=30)
+    return conn
+
+
+def p87_init_db():
+    global P87_READY
+    if P87_READY:
+        return
+    conn = _p87_db()
+    conn.execute("CREATE TABLE IF NOT EXISTS p87_learn (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL DEFAULT '', hits INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE(kind, key))")
+    conn.execute("CREATE TABLE IF NOT EXISTS p87_ops (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, summary TEXT NOT NULL, undo_json TEXT NOT NULL DEFAULT '{}', undone INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+    conn.execute("CREATE TABLE IF NOT EXISTS p87_wanted (region TEXT NOT NULL, media_type TEXT NOT NULL, tmdb_id INTEGER NOT NULL, title TEXT NOT NULL, year TEXT DEFAULT '', popularity REAL DEFAULT 0, vote REAL DEFAULT 0, first_seen REAL DEFAULT 0, status TEXT DEFAULT 'missing', notified INTEGER DEFAULT 0, PRIMARY KEY (media_type, tmdb_id))")
+    conn.execute("CREATE TABLE IF NOT EXISTS p87_radar_state (region TEXT NOT NULL, media_type TEXT NOT NULL, year INTEGER NOT NULL, page INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (region, media_type))")
+    conn.execute("CREATE TABLE IF NOT EXISTS p87_settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_p87_wanted_status ON p87_wanted(status, region)")
+    conn.commit()
+    conn.close()
+    P87_READY = True
+
+
+def _p87_get(k: str, default: str = "") -> str:
+    try:
+        p87_init_db()
+        conn = _p87_db()
+        row = conn.execute("SELECT v FROM p87_settings WHERE k=?", (k,)).fetchone()
+        conn.close()
+        return row[0] if row else default
+    except Exception:
+        return default
+
+
+def _p87_set(k: str, v) -> None:
+    p87_init_db()
+    conn = _p87_db()
+    conn.execute("INSERT OR REPLACE INTO p87_settings (k, v) VALUES (?, ?)", (k, str(v)))
+    conn.commit()
+    conn.close()
+
+
+def _e(x) -> str:
+    return _p87_html.escape(str(x if x is not None else ""), quote=False)
+
+
+# ---------- 4. LEARNING: aliases and junk words that you teach (or that it learns from your fixes) ----------
+def _p87_learn_load(force: bool = False):
+    now = time.time()
+    if not force and now - P87_LEARN_CACHE["at"] < 60:
+        return P87_LEARN_CACHE
+    P87_LEARN_CACHE["at"] = now
+    try:
+        p87_init_db()
+        conn = _p87_db()
+        rows = conn.execute("SELECT kind, key, value FROM p87_learn").fetchall()
+        conn.close()
+        P87_LEARN_CACHE["alias"] = {k: v for kind, k, v in rows if kind == "alias" and k and v and k != v}
+        P87_LEARN_CACHE["junk"] = sorted({k for kind, k, v in rows if kind == "junk" and k and len(k) >= 3}, key=len, reverse=True)
+        P87_LEARN_CACHE["junk_re"] = re.compile(
+            r"(?<![A-Za-z0-9])(?:" + "|".join(re.escape(k) for k in P87_LEARN_CACHE["junk"]) + r")(?![A-Za-z0-9])", re.I
+        ) if P87_LEARN_CACHE["junk"] else None
+    except Exception:
+        pass
+    return P87_LEARN_CACHE
+
+
+def p87_learn_add(kind: str, key: str, value: str = "") -> bool:
+    key = (key or "").strip()
+    value = (value or "").strip()
+    if not key or (kind == "alias" and (not value or key == value)) or (kind == "junk" and len(key) < 3):
+        return False
+    p87_init_db()
+    conn = _p87_db()
+    conn.execute(
+        "INSERT INTO p87_learn (kind, key, value) VALUES (?, ?, ?) ON CONFLICT(kind, key) DO UPDATE SET value=excluded.value",
+        (kind, key, value),
+    )
+    if kind == "alias":
+        # never keep a chain or loop: anything that pointed to the old name now points to the new one
+        conn.execute("UPDATE p87_learn SET value=? WHERE kind='alias' AND value=?", (value, key))
+        conn.execute("DELETE FROM p87_learn WHERE kind='alias' AND key=value")
+    conn.commit()
+    conn.close()
+    _p87_learn_load(force=True)
+    return True
+
+
+_p87_orig_normalize_title_key = normalize_title_key
+_p87_orig_strip_uploader_and_junk = strip_uploader_and_junk
+
+# Only obvious site tags: "www.anything.tld" or "Name.com" standing alone (never "720p.Org" inside a dotted file name)
+P87_SITE_RE = re.compile(
+    r"\bwww\.[A-Za-z0-9\-]+\.[A-Za-z]{2,6}\b"
+    # letters-only site names: only when standing alone ("[TamilBlasters.net]", " Name.com ")
+    r"|(?:(?<=\s)|(?<=[\[\(\{]))[A-Za-z][A-Za-z\-]{2,}\.(?:com|net|xyz|lol|click|site|link|club|pw|cc|vip|icu)(?=[\s\]\)\}]|$)"
+    # letters+digits site names (hdhub4u.com, 7StarHD.com, 1TamilMV.xyz) anywhere as their own token
+    r"|(?:^|(?<=[\s._\[\(\{\-]))(?=[A-Za-z0-9]*[A-Za-z])(?=[A-Za-z]*\d)[A-Za-z0-9]{4,}\.(?:com|net|xyz|lol|click|site|link|club|pw|cc|vip|icu)(?![A-Za-z0-9])",
+    re.I,
+)
+
+
+def strip_uploader_and_junk(raw_str: str) -> str:
+    s = _p87_orig_strip_uploader_and_junk(raw_str)
+    try:
+        s = P87_SITE_RE.sub(" ", s)
+        jre = _p87_learn_load().get("junk_re")
+        if jre is not None:
+            s = jre.sub(" ", s)
+        s = re.sub(r"\s{2,}", " ", s).strip()
+    except Exception:
+        pass
+    return s
+
+
+def normalize_title_key(title: str) -> str:
+    out = _p87_orig_normalize_title_key(title)
+    try:
+        al = _p87_learn_load()["alias"]
+        if al and out in al:
+            return al[out]
+    except Exception:
+        pass
+    return out
+
+
+def _p87_auto_learn_from_rename(old_key: str, new_key: str) -> list:
+    """If a rename only cut one uploader-looking word off the front or end (e.g. 'dune hdhub4u' -> 'dune'), learn it as junk.
+    Real words like 'returns' or 'extended' are never learned automatically."""
+    learned = []
+    cands = []
+    if old_key.startswith(new_key + " "):
+        cands.append(old_key[len(new_key):].strip())
+    if old_key.endswith(" " + new_key):
+        cands.append(old_key[:-len(new_key)].strip())
+    for extra in cands:
+        if not extra or " " in extra or extra.isdigit() or len(extra) < 4:
+            continue
+        looks_like_tag = (re.search(r"[a-z]", extra) and re.search(r"\d", extra)) or re.search(r"(?:hub|mv|cinemas?|flix|rips?|tgx|movies?hd|mkv\w*)$", extra)
+        if looks_like_tag and p87_learn_add("junk", extra):
+            learned.append(extra)
+    return learned
+
+
+# ---------- 8. FLOOD-SAFE SENDING for your own bots (wraps _bot_api_post) ----------
+_p87_orig_bot_api_post = _bot_api_post
+
+
+def _p87_bot_name(token: str) -> str:
+    for b in BOT_POOL:
+        if b.get("token") == token:
+            return "@" + str(b.get("username") or "bot")
+    return "bot#" + hashlib.sha1(str(token).encode()).hexdigest()[:6]
+
+
+async def _p87_pace(token: str, chat_id) -> float:
+    now = time.monotonic()
+    waits = []
+    k_bot = ("bot", token)
+    waits.append(P87_LAST_SEND.get(k_bot, 0.0) + 0.045 - now)          # ~22 msgs/s per bot (Telegram limit is 30)
+    if chat_id is not None:
+        try:
+            neg = int(chat_id) < 0
+        except Exception:
+            neg = str(chat_id).startswith("@")
+        k_chat = ("chat", token, str(chat_id))
+        waits.append(P87_LAST_SEND.get(k_chat, 0.0) + (1.05 if neg else 0.35) - now)
+    wait = max(0.0, max(waits))
+    P87_LAST_SEND[k_bot] = now + wait
+    if chat_id is not None:
+        P87_LAST_SEND[("chat", token, str(chat_id))] = now + wait
+    if len(P87_LAST_SEND) > 5000:
+        cutoff = now - 120
+        for kk in [kk for kk, vv in P87_LAST_SEND.items() if vv < cutoff]:
+            P87_LAST_SEND.pop(kk, None)
+    if wait > 0:
+        await asyncio.sleep(wait)
+    return wait
+
+
+async def _bot_api_post(session: aiohttp.ClientSession, token: str, method: str, data: dict) -> dict:
+    st = P87_BOT_STATS.setdefault(token, {"ok": 0, "fail": 0, "r429": 0, "last_retry": 0, "waited": 0.0, "last_at": 0.0})
+    is_dict = isinstance(data, dict)
+    chat_id = data.get("chat_id") if is_dict else None
+    res = {}
+    for attempt in range(4):
+        if method in P87_SEND_METHODS:
+            st["waited"] += await _p87_pace(token, chat_id)
+        res = await _p87_orig_bot_api_post(session, token, method, data)
+        st["last_at"] = time.time()
+        if isinstance(res, dict) and res.get("error_code") == 429:
+            ra = int(((res.get("parameters") or {}).get("retry_after")) or 3)
+            st["r429"] += 1
+            st["last_retry"] = ra
+            # Uploads (form data) cannot be re-sent safely; long waits go back to the caller's own fallback.
+            if not is_dict or ra > 45 or attempt == 3:
+                return res
+            P87_LAST_SEND[("bot", token)] = time.monotonic() + ra
+            await asyncio.sleep(ra + 0.4)
+            continue
+        if isinstance(res, dict) and res.get("ok"):
+            st["ok"] += 1
+        else:
+            st["fail"] += 1
+        return res
+    return res
+
+
+# ---------- library helpers ----------
+def _p87_library_titles(force: bool = False) -> set:
+    now = time.time()
+    if not force and P87_TITLE_CACHE["set"] and now - P87_TITLE_CACHE["at"] < 300:
+        return P87_TITLE_CACHE["set"]
+    s = set()
+    try:
+        conn = _p87_db()
+        for (t,) in conn.execute("SELECT DISTINCT clean_title FROM media_mirror WHERE clean_title IS NOT NULL AND clean_title != '' AND clean_title != 'unknown'"):
+            s.add(t)
+        for (t,) in conn.execute("SELECT DISTINCT clean_title FROM indexed_files_v4 WHERE clean_title != 'unknown'"):
+            s.add(t)
+        conn.close()
+    except Exception:
+        pass
+    P87_TITLE_CACHE["set"], P87_TITLE_CACHE["at"] = s, now
+    return s
+
+
+def _p87_have(title: str, original_title: str = "") -> bool:
+    lib = _p87_library_titles()
+    for t in (title, original_title):
+        if not t:
+            continue
+        k = normalize_title_key(t)
+        if k and k != "unknown" and (k in lib or re.sub(r"^the ", "", k) in lib or ("the " + k) in lib):
+            return True
+    return False
+
+
+def _p87_find_title_key(user_title: str) -> tuple:
+    """Returns (key, candidates). key is the exact library title if found."""
+    raw = (user_title or "").strip()
+    lib = _p87_library_titles()
+    for k in (normalize_title_key(raw), _p87_orig_normalize_title_key(raw), re.sub(r"\s+", " ", raw.lower()).strip()):
+        if k and k in lib:
+            return k, []
+    k = normalize_title_key(raw)
+    close = difflib.get_close_matches(k, list(lib), n=6, cutoff=0.72) if lib else []
+    if not close and len(k) >= 3:
+        close = sorted([t for t in lib if k in t], key=len)[:6]
+    return "", close
+
+
+def _p87_codec_of(variant_key: str, raw: str) -> str:
+    vk = (variant_key or "").upper()
+    if "X265" in vk or "HEVC" in vk:
+        return "x265"
+    if "X264" in vk:
+        return "x264"
+    d = parse_quality_descriptor(raw or "") or {}
+    c = d.get("codec") or ""
+    return c if c else "x264"
+
+
+def _p87_res_of(res_tag: str, variant_key: str, raw: str) -> str:
+    r = (res_tag or "").upper()
+    if not r:
+        m = re.match(r"^(\d{3,4}P)", (variant_key or "").upper())
+        r = m.group(1) if m else extract_resolution_tag(raw or "", "")
+    return r or "STD"
+
+
+def _p87_size(n) -> str:
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+        n /= 1024.0
+    return "0 B"
+
+
+# Your outgoing-message trigger ignores texts that start with these, so our replies never loop into the AI agent.
+P87_SAFE_START = ("✅", "⏳", "🏁", "⚠️", "🔗", "📋", "🛑", "🔎", "🎬", "🤖", "⚡", "♻️", "🆕", "📖", "🌐", "🧠", "🗑️", "🧹",
+                  "✏️", "🔑", "📜", "🧬", "🔍", "⏰", "📡", "📂", "🎞️", "📺", "🎯", "🔄", "▶️", "ℹ️", "🔥", "🔁", "✨")
+
+
+async def _p87_reply(event, text: str):
+    """Sends long replies in safe chunks. Every chunk starts with an emoji the trigger ignores."""
+    text = text or "ℹ️ Done."
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        if len(cur) + len(line) + 1 > 3800:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    if cur.strip():
+        chunks.append(cur)
+    chunks = [c if c.startswith(P87_SAFE_START) else "ℹ️ " + c for c in chunks]
+    for i, c in enumerate(chunks):
+        try:
+            if event is not None and i == 0:
+                await event.reply(c.rstrip(), parse_mode="HTML", link_preview=False)
+            else:
+                await client.send_message("me", c.rstrip(), parse_mode="HTML", link_preview=False)
+        except FloodWaitError as fw:
+            await asyncio.sleep(fw.seconds + 1)
+        except Exception as ex:
+            print(f"⚠️ p87 reply error: {redact_secrets(ex)}")
+        if i:
+            await asyncio.sleep(0.6)
+
+
+def _p87_log_op(kind: str, summary: str, undo: dict) -> int:
+    p87_init_db()
+    conn = _p87_db()
+    cur = conn.execute("INSERT INTO p87_ops (kind, summary, undo_json) VALUES (?, ?, ?)", (kind, summary[:400], json.dumps(undo)))
+    op_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    try:
+        log_audit_event(summary, "p87_" + kind, "medium", "done")
+    except Exception:
+        pass
+    return op_id
+
+
+def _p87_resync(pairs: list, delay: float = 8.0) -> int:
+    """Marks files as not-yet-synced so the website gets the new name, then schedules the normal web sync."""
+    if not pairs:
+        return 0
+    conn = _p87_db()
+    conn.executemany("DELETE FROM synced_to_web_bot WHERE channel_id=? AND message_id=?", [(int(c), int(m)) for c, m in pairs])
+    conn.commit()
+    conn.close()
+    try:
+        _schedule_web_sync(delay)
+    except Exception:
+        pass
+    return len(pairs)
+
+
+# ---------- 1. QUALITY / CODEC GRID ----------
+def p87_quality_grid(title: str) -> str:
+    key, cands = _p87_find_title_key(title)
+    if not key:
+        if cands:
+            return "🔎 <b>Not found exactly.</b> Did you mean:\n" + "\n".join(f"• <code>{_e(c)}</code>" for c in cands)
+        return f"⚠️ <b>{_e(title)}</b> is not in your library yet."
+    conn = _p87_db()
+    rows = conn.execute(
+        "SELECT ep_tag, res_tag, variant_key, raw_filename, COALESCE(file_size,0) FROM media_mirror WHERE clean_title=?",
+        (key,),
+    ).fetchall()
+    if not rows:
+        rows = [(ep, rs, vk, fn, 0) for ep, rs, vk, fn in conn.execute(
+            "SELECT ep_tag, res_tag, variant_key, file_name FROM indexed_files_v4 WHERE clean_title=?", (key,)).fetchall()]
+    conn.close()
+    groups = {}
+    extra = {}
+    total = 0
+    for ep, rs, vk, fn, sz in rows:
+        ep = (ep or "MOVIE").upper()
+        grp = "Movie" if ep == "MOVIE" else (ep[:3] if re.match(r"^S\d{2}", ep) else ep)
+        r = _p87_res_of(rs, vk, fn)
+        c = _p87_codec_of(vk, fn)
+        g = groups.setdefault(grp, {})
+        cell = g.setdefault((r, c), {"n": 0, "eps": set(), "size": 0})
+        cell["n"] += 1
+        cell["size"] += int(sz or 0)
+        if ep != "MOVIE":
+            cell["eps"].add(ep)
+        if r not in P87_RES or c not in P87_CODECS:
+            extra.setdefault(grp, set()).add(f"{r.lower()} {c}")
+        total += 1
+    lines = [f"🎯 <b>{_e(key.title())}</b> • <code>{total}</code> file(s)"]
+    missing_total = 0
+    for grp in sorted(groups):
+        g = groups[grp]
+        all_eps = set()
+        for cell in g.values():
+            all_eps |= cell["eps"]
+        lines.append(f"\n<b>{_e(grp)}</b>" + (f" • {len(all_eps)} ep" if all_eps else ""))
+        lines.append("<code>       x264    x265</code>")
+        for r in P87_RES:
+            parts = []
+            for c in P87_CODECS:
+                cell = g.get((r, c))
+                if not cell:
+                    parts.append("❌".ljust(8))
+                    missing_total += 1
+                elif all_eps and len(cell["eps"]) < len(all_eps):
+                    parts.append(f"◐{len(cell['eps'])}/{len(all_eps)}".ljust(8))
+                else:
+                    parts.append(f"✅{cell['n']}".ljust(8))
+            lines.append(f"<code>{r.lower():>5}  {parts[0]}{parts[1]}</code>")
+        if extra.get(grp):
+            lines.append("➕ Also: " + ", ".join(sorted(extra[grp]))[:300])
+    lines.append(f"\n❌ = missing slot ({missing_total}) • ◐ = some episodes only")
+    return "\n".join(lines)
+
+
+def p87_quality_gaps(args: str) -> str:
+    a = (args or "").lower().split()
+    want_res = next((x.upper() if x.endswith("p") else x.upper() + "P" for x in a if re.fullmatch(r"(360|480|720|1080)p?", x)), None)
+    want_codec = next((("x265" if x in ("x265", "265", "hevc") else "x264") for x in a if x in ("x264", "264", "x265", "265", "hevc")), None)
+    kind = "series" if any(x in ("series", "tv", "shows") for x in a) else ("movies" if any(x in ("movies", "movie", "films") for x in a) else "all")
+    conn = _p87_db()
+    q = "SELECT clean_title, ep_tag, res_tag, variant_key, raw_filename FROM media_mirror WHERE clean_title IS NOT NULL AND clean_title != '' AND clean_title != 'unknown'"
+    if kind == "movies":
+        q += " AND ep_tag='MOVIE'"
+    elif kind == "series":
+        q += " AND ep_tag != 'MOVIE'"
+    have = {}
+    for t, ep, rs, vk, fn in conn.execute(q):
+        have.setdefault(t, set()).add((_p87_res_of(rs, vk, fn), _p87_codec_of(vk, fn)))
+    conn.close()
+    slots = [(r, c) for r in ([want_res] if want_res else P87_RES) for c in ([want_codec] if want_codec else P87_CODECS)]
+    miss = []
+    for t, got in have.items():
+        m = [s for s in slots if s not in got]
+        if m:
+            miss.append((len(m), t, m))
+    miss.sort(key=lambda x: (-x[0], x[1]))
+    label = " ".join(x for x in [want_res.lower() if want_res else "", want_codec or "", kind if kind != "all" else ""] if x) or "all slots"
+    lines = [f"🎯 <b>Missing qualities</b> ({_e(label)}): <code>{len(miss)}</code> of <code>{len(have)}</code> titles"]
+    for n, t, m in miss[:40]:
+        lines.append(f"• <b>{_e(t.title())}</b> — " + ", ".join(f"{r.lower()} {c}" for r, c in m[:8]))
+    if len(miss) > 40:
+        lines.append(f"… and {len(miss) - 40} more. Narrow it: <code>.gaps 1080p x265 movies</code>")
+    return "\n".join(lines)
+
+
+# ---------- 2. REAL-TIME REGION RADAR (TMDB) ----------
+def _p87_region(word: str):
+    w = (word or "").lower().strip()
+    w = P87_REGION_ALIASES.get(w, w)
+    return w if w in P87_REGIONS else None
+
+
+async def _p87_tmdb(path: str, params: dict) -> dict:
+    if not TMDB_API_KEY:
+        return {}
+    qs = "&".join(f"{k}={quote_plus(str(v))}" for k, v in params.items() if v not in (None, ""))
+    url = f"https://api.themoviedb.org/3/{path}?api_key={TMDB_API_KEY}&language=en-US" + (("&" + qs) if qs else "")
+    for attempt in range(3):
+        try:
+            async with TMDB_SEMAPHORE:
+                async with aiohttp.ClientSession() as s:
+                    async with s.get(url, timeout=12) as r:
+                        if r.status == 429:
+                            await asyncio.sleep(2 + attempt * 2)
+                            continue
+                        if r.status != 200:
+                            return {}
+                        return await r.json()
+        except Exception:
+            await asyncio.sleep(1 + attempt)
+    return {}
+
+
+def _p87_item(it: dict, mtype: str) -> dict:
+    title = str(it.get("title") or it.get("name") or "").strip()
+    orig = str(it.get("original_title") or it.get("original_name") or "").strip()
+    rel = str(it.get("release_date") or it.get("first_air_date") or "")
+    return {
+        "tmdb_id": int(it.get("id") or 0), "title": title, "original": orig, "year": rel[:4] if rel[:4].isdigit() else "",
+        "date": rel, "lang": (it.get("original_language") or "").lower(), "pop": float(it.get("popularity") or 0),
+        "vote": round(float(it.get("vote_average") or 0), 1), "media_type": mtype, "genres": it.get("genre_ids") or [],
+    }
+
+
+def _p87_region_ok(item: dict, reg: dict) -> bool:
+    if item["lang"] not in reg["langs"].split("|"):
+        return False
+    if reg.get("with_genres") and int(reg["with_genres"]) not in item["genres"]:
+        return False
+    if reg.get("without_genres") and int(reg["without_genres"]) in item["genres"]:
+        return False
+    return True
+
+
+async def p87_radar_fetch(region: str, mtype: str = "movie", mode: str = "now", year: int = None, page: int = 1) -> list:
+    """mode now = trending this week + newest releases; mode year = popular titles of that year."""
+    reg = P87_REGIONS[region]
+    m = "tv" if mtype == "tv" else "movie"
+    datek = "first_air_date" if m == "tv" else "primary_release_date"
+    base = {"with_original_language": reg["langs"], "with_genres": reg.get("with_genres"), "without_genres": reg.get("without_genres"), "include_adult": "false"}
+    out, seen = [], set()
+
+    def add(results):
+        for it in results or []:
+            x = _p87_item(it, m)
+            if x["tmdb_id"] and x["title"] and x["tmdb_id"] not in seen and _p87_region_ok(x, reg):
+                seen.add(x["tmdb_id"])
+                out.append(x)
+
+    if mode == "now":
+        for pg in (1, 2, 3):
+            add((await _p87_tmdb(f"trending/{m}/week", {"page": pg})).get("results"))
+        today = datetime.now(timezone.utc).date()
+        since = today.fromordinal(today.toordinal() - 60)
+        p = dict(base, sort_by="popularity.desc", page=1)
+        p[f"{datek}.gte"] = since.isoformat()
+        p[f"{datek}.lte"] = today.isoformat()
+        add((await _p87_tmdb(f"discover/{m}", p)).get("results"))
+        p["page"] = 2
+        add((await _p87_tmdb(f"discover/{m}", p)).get("results"))
+    else:
+        p = dict(base, sort_by="popularity.desc", page=max(1, int(page or 1)))
+        p["vote_count.gte"] = 15
+        if m == "tv":
+            p["first_air_date_year"] = int(year)
+        else:
+            p["primary_release_year"] = int(year)
+        add((await _p87_tmdb(f"discover/{m}", p)).get("results"))
+    return out
+
+
+def _p87_record_wanted(region: str, items: list) -> tuple:
+    """Saves missing titles in the wanted list. Returns (have, missing, new_missing)."""
+    p87_init_db()
+    have, missing, new_missing = [], [], []
+    conn = _p87_db()
+    now = time.time()
+    for x in items:
+        if _p87_have(x["title"], x["original"]):
+            have.append(x)
+            conn.execute("UPDATE p87_wanted SET status='have' WHERE media_type=? AND tmdb_id=? AND status='missing'", (x["media_type"], x["tmdb_id"]))
+            continue
+        missing.append(x)
+        row = conn.execute("SELECT status FROM p87_wanted WHERE media_type=? AND tmdb_id=?", (x["media_type"], x["tmdb_id"])).fetchone()
+        if not row:
+            conn.execute(
+                "INSERT INTO p87_wanted (region, media_type, tmdb_id, title, year, popularity, vote, first_seen, status) VALUES (?,?,?,?,?,?,?,?,'missing')",
+                (region, x["media_type"], x["tmdb_id"], x["title"], x["year"], x["pop"], x["vote"], now),
+            )
+            new_missing.append(x)
+        else:
+            conn.execute("UPDATE p87_wanted SET popularity=?, vote=? WHERE media_type=? AND tmdb_id=?", (x["pop"], x["vote"], x["media_type"], x["tmdb_id"]))
+    conn.commit()
+    conn.close()
+    return have, missing, new_missing
+
+
+async def p87_radar(args: str) -> str:
+    if not TMDB_API_KEY:
+        return "⚠️ <b>Radar needs TMDB_API_KEY</b> in your environment."
+    a = (args or "").lower().split()
+    if not a or a[0] in ("list", "regions", "help"):
+        return ("📡 <b>Radar regions:</b> " + ", ".join(f"<code>{k}</code>" for k in P87_REGIONS) +
+                "\n\n<code>.radar korean</code> — trending + newest now\n<code>.radar korean tv</code> — series\n"
+                "<code>.radar korean 2016</code> — popular titles of a year\n<code>.radar korean next</code> — keep walking back to 1990\n"
+                "<code>.radar watch on|off</code> • <code>.radar watch walk on|off</code> — latest + 1990 back-catalogue auto scan\n"
+                "<code>.radar watch korean,turkish</code> — choose regions (6-hour cycle)")
+    if a[0] == "watch":
+        if len(a) == 1:
+            on = _p87_get("radar_watch", "1") == "1"
+            walk = _p87_get("radar_walk", "1") == "1"
+            return (f"📡 <b>Latest radar:</b> {'ON' if on else 'OFF'} • "
+                    f"<b>1990 back-catalogue:</b> {'ON' if walk else 'OFF'} • "
+                    f"regions: <code>{_e(_p87_get('radar_regions', P87_DEFAULT_WATCH))}</code>")
+        if a[1] in ("on", "off"):
+            _p87_set("radar_watch", "1" if a[1] == "on" else "0")
+            return f"✅ <b>Latest radar {a[1].upper()}</b> (checks every 6 hours)."
+        if a[1] == "walk" and len(a) >= 3 and a[2] in ("on", "off"):
+            _p87_set("radar_walk", "1" if a[2] == "on" else "0")
+            return f"✅ <b>1990 back-catalogue walk {a[2].upper()}</b> (one bounded page per region/media type every 6 hours)."
+        regs = [r for r in (_p87_region(x) for x in re.split(r"[,\s]+", " ".join(a[1:]))) if r]
+        if not regs:
+            return "⚠️ No valid regions. Try <code>.radar watch korean,turkish,bollywood</code>"
+        _p87_set("radar_regions", ",".join(dict.fromkeys(regs)))
+        return f"✅ <b>Radar watch regions:</b> <code>{_e(','.join(dict.fromkeys(regs)))}</code>"
+    region = _p87_region(a[0])
+    if not region:
+        return f"⚠️ Unknown region <code>{_e(a[0])}</code>. Send <code>.radar list</code>"
+    mtype = "tv" if any(x in ("tv", "series", "show", "shows", "drama") for x in a[1:]) else "movie"
+    yr_arg = next((int(x) for x in a[1:] if re.fullmatch(r"(19|20)\d\d", x)), None)
+    nxt = "next" in a[1:]
+    reset = "reset" in a[1:]
+    reg = P87_REGIONS[region]
+    label = f"{reg['label']} {'Series' if mtype == 'tv' else 'Movies'}"
+    if reset:
+        conn = _p87_db()
+        conn.execute("DELETE FROM p87_radar_state WHERE region=? AND media_type=?", (region, mtype))
+        conn.commit()
+        conn.close()
+        return f"🔄 <b>{_e(label)}</b> back-catalogue walk restarted from {current_utc_year()}."
+    if nxt:
+        p87_init_db()
+        conn = _p87_db()
+        row = conn.execute("SELECT year, page FROM p87_radar_state WHERE region=? AND media_type=?", (region, mtype)).fetchone()
+        year, page = (row if row else (current_utc_year(), 1))
+        if year < P87_RADAR_FLOOR_YEAR:
+            conn.close()
+            return f"🏁 <b>{_e(label)}</b>: reached {P87_RADAR_FLOOR_YEAR}. Send <code>.radar {region} {'tv ' if mtype == 'tv' else ''}reset</code> to start again."
+        items = await p87_radar_fetch(region, mtype, "year", year, page)
+        if page >= 3 or len(items) < 8:
+            n_year, n_page = year - 1, 1
+        else:
+            n_year, n_page = year, page + 1
+        conn.execute("INSERT OR REPLACE INTO p87_radar_state (region, media_type, year, page) VALUES (?,?,?,?)", (region, mtype, n_year, n_page))
+        conn.commit()
+        conn.close()
+        head = f"{label} • {year} (page {page})"
+    elif yr_arg:
+        items = await p87_radar_fetch(region, mtype, "year", yr_arg, 1)
+        head = f"{label} • {yr_arg}"
+    else:
+        items = await p87_radar_fetch(region, mtype, "now")
+        items.sort(key=lambda x: -x["pop"])
+        head = f"{label} • trending + newest"
+    if not items:
+        return f"ℹ️ <b>{_e(head)}</b>: nothing returned right now. Try again in a minute."
+    have, missing, new_m = _p87_record_wanted(region, items)
+    lines = [f"📡 <b>{_e(head)}</b>", f"✅ Have <code>{len(have)}</code> • ❌ Missing <code>{len(missing)}</code>" + (f" • 🆕 <code>{len(new_m)}</code> new" if new_m else "")]
+    for x in missing[:18]:
+        lines.append(f"❌ {_e(x['title'])}" + (f" ({x['year']})" if x["year"] else "") + (f" ⭐{x['vote']}" if x["vote"] else ""))
+    if have:
+        lines.append("✅ " + ", ".join(_e(x["title"]) for x in have[:12]) + (" …" if len(have) > 12 else ""))
+    if nxt:
+        lines.append(f"\n▶️ Continue: <code>.radar {region}{' tv' if mtype == 'tv' else ''} next</code>")
+    lines.append("📋 Full list: <code>.wanted " + region + "</code>")
+    return "\n".join(lines)
+
+
+def p87_wanted(args: str) -> str:
+    p87_init_db()
+    a = (args or "").lower().split()
+    conn = _p87_db()
+    if a and a[0] == "clear":
+        region = _p87_region(a[1]) if len(a) > 1 else None
+        if region:
+            n = conn.execute("DELETE FROM p87_wanted WHERE status='missing' AND region=?", (region,)).rowcount
+        else:
+            n = conn.execute("DELETE FROM p87_wanted WHERE status='missing'").rowcount
+        conn.commit()
+        conn.close()
+        return f"🧹 Cleared <code>{n}</code> wanted title(s)."
+    if a and a[0] in ("skip", "done") and len(a) > 1 and a[1].isdigit():
+        n = conn.execute("UPDATE p87_wanted SET status=? WHERE tmdb_id=?", ("skip" if a[0] == "skip" else "have", int(a[1]))).rowcount
+        conn.commit()
+        conn.close()
+        return f"✅ Updated <code>{n}</code> wanted title(s)."
+    region = _p87_region(a[0]) if a else None
+    # refresh: anything that arrived since is moved to 'have'
+    rows = conn.execute(
+        "SELECT region, media_type, tmdb_id, title, year, vote FROM p87_wanted WHERE status='missing'"
+        + (" AND region=?" if region else "") + " ORDER BY popularity DESC LIMIT 400",
+        (region,) if region else (),
+    ).fetchall()
+    still, arrived = [], []
+    for r in rows:
+        (arrived if _p87_have(r[3]) else still).append(r)
+    if arrived:
+        conn.executemany("UPDATE p87_wanted SET status='have' WHERE media_type=? AND tmdb_id=?", [(r[1], r[2]) for r in arrived])
+        conn.commit()
+    conn.close()
+    lines = [f"📋 <b>Wanted</b>{(' • ' + _e(P87_REGIONS[region]['label'])) if region else ''}: <code>{len(still)}</code> missing" + (f" • ✅ {len(arrived)} arrived" if arrived else "")]
+    for reg, mt, tid, t, y, v in still[:40]:
+        lines.append(f"• {'📺' if mt == 'tv' else '🎬'} {_e(t)}" + (f" ({y})" if y else "") + (f" ⭐{v}" if v else "") + f" <code>{tid}</code>")
+    if len(still) > 40:
+        lines.append(f"… and {len(still) - 40} more")
+    lines.append("<code>.wanted skip ID</code> hides one • <code>.wanted clear [region]</code>")
+    return "\n".join(lines)
+
+
+# ---------- 5. TITLE EXTRACTION / NAMING TEST ----------
+def p87_name_test(raw: str) -> str:
+    raw = (raw or "").strip()
+    if not raw:
+        return "ℹ️ Send <code>.name Some.Movie.2023.1080p.x265.mkv</code>"
+    base = _p87_orig_normalize_title_key(raw)
+    final = normalize_title_key(raw)
+    d = parse_quality_descriptor(raw) or {}
+    ep = extract_season_ep_tag(raw, "S01")
+    if not detect_series_signal(raw) and not re.match(r"^S\d{2}E\d", ep or ""):
+        ep = "MOVIE"
+    yr = extract_year_from_text(raw)
+    cleaned = strip_uploader_and_junk(raw)
+    lines = [
+        "🧬 <b>Name check</b>",
+        f"• Title key: <code>{_e(final)}</code>" + (f" (learned from <code>{_e(base)}</code>)" if final != base else ""),
+        f"• Shown as: <b>{_e(final.title())}</b>" + (f" ({yr})" if yr else ""),
+        f"• Type: <code>{_e(ep)}</code>",
+        f"• Quality: <code>{_e(d.get('display_label') or 'unknown')}</code> • codec <code>{_e(d.get('codec') or '-')}</code> • audio tier <code>{d.get('audio_tier', 1)}</code>",
+        f"• Slug: <code>{_e(make_slug_key(raw))}</code>",
+        f"• Cleaned text: <code>{_e(cleaned[:120])}</code>",
+        f"• In library: {'✅ yes' if final in _p87_library_titles() else '❌ no'}",
+        "Wrong? Teach it: <code>.learn alias " + _e(final) + " =&gt; correct name</code>",
+    ]
+    return "\n".join(lines)
+
+
+# ---------- 6. DUPLICATES ----------
+def _p87_compact(t: str) -> str:
+    return re.sub(r"[^a-z0-9\u1200-\u137f]", "", re.sub(r"^the\s+|\s+the$", "", t or ""))
+
+
+def p87_find_dupes(mode: str = "all") -> list:
+    """Returns clusters: {'kind': 'file'|'title'|'index', 'items': [...], 'note': str}."""
+    out = []
+    conn = _p87_db()
+    if mode in ("all", "files"):
+        for fuid, n in conn.execute(
+            "SELECT file_unique_id, COUNT(*) FROM media_mirror WHERE file_unique_id IS NOT NULL AND file_unique_id != '' GROUP BY file_unique_id HAVING COUNT(*) > 1 ORDER BY COUNT(*) DESC LIMIT 200"
+        ).fetchall():
+            rows = conn.execute("SELECT channel_id, msg_id, raw_filename, file_size, clean_title FROM media_mirror WHERE file_unique_id=? ORDER BY msg_id ASC", (fuid,)).fetchall()
+            out.append({"kind": "file", "items": rows, "note": f"same file ×{n}"})
+        seen_pairs = {(r[0], r[1]) for c in out for r in c["items"]}
+        for t, ep, vk, sz, n in conn.execute(
+            "SELECT clean_title, ep_tag, variant_key, file_size, COUNT(*) FROM media_mirror WHERE file_size > 1048576 AND clean_title != 'unknown' "
+            "GROUP BY clean_title, ep_tag, variant_key, file_size HAVING COUNT(*) > 1 ORDER BY COUNT(*) DESC LIMIT 200"
+        ).fetchall():
+            rows = conn.execute(
+                "SELECT channel_id, msg_id, raw_filename, file_size, clean_title FROM media_mirror WHERE clean_title=? AND ep_tag=? AND variant_key=? AND file_size=? ORDER BY msg_id ASC",
+                (t, ep, vk, sz),
+            ).fetchall()
+            if all((r[0], r[1]) in seen_pairs for r in rows):
+                continue
+            out.append({"kind": "file", "items": rows, "note": f"same title/episode/quality/size ×{n}"})
+    if mode in ("all", "titles"):
+        counts = {}
+        for t, n in conn.execute("SELECT clean_title, COUNT(*) FROM media_mirror WHERE clean_title IS NOT NULL AND clean_title != '' AND clean_title != 'unknown' GROUP BY clean_title"):
+            counts[t] = n
+        buckets = {}
+        for t in counts:
+            c = _p87_compact(t)
+            if len(c) >= 3:
+                buckets.setdefault(c[:3], []).append((t, c))
+        used = set()
+        for _, lst in buckets.items():
+            if len(lst) < 2:
+                continue
+            for i in range(len(lst)):
+                ti, ci = lst[i]
+                if ti in used:
+                    continue
+                group = [ti]
+                di = re.findall(r"\d+", ti)
+                for j in range(i + 1, len(lst)):
+                    tj, cj = lst[j]
+                    if tj in used or re.findall(r"\d+", tj) != di:
+                        continue
+                    if ci == cj:
+                        group.append(tj)
+                        continue
+                    if abs(len(ci) - len(cj)) > 3:
+                        continue
+                    sm = difflib.SequenceMatcher(None, ci, cj)
+                    if sm.quick_ratio() >= 0.92 and sm.ratio() >= 0.92:
+                        group.append(tj)
+                if len(group) > 1:
+                    used.update(group)
+                    group.sort(key=lambda x: -counts.get(x, 0))
+                    out.append({"kind": "title", "items": [(g, counts.get(g, 0)) for g in group], "note": "near-identical names"})
+    if mode in ("all", "index"):
+        try:
+            rows = conn.execute("SELECT slug_key, clean_title, public_title, index_message_id FROM series_index_cards").fetchall()
+            by = {}
+            for slug, ct, pub, mid in rows:
+                by.setdefault(_p87_compact(normalize_title_key(ct or pub)), []).append((slug, ct, pub, mid))
+            for k, lst in by.items():
+                if len(lst) > 1 and k:
+                    out.append({"kind": "index", "items": lst, "note": "series index card doubles"})
+        except Exception:
+            pass
+    conn.close()
+    return out
+
+
+def p87_dupes_text(mode: str) -> str:
+    global P87_LAST_DUPES
+    P87_LAST_DUPES = p87_find_dupes(mode)
+    if not P87_LAST_DUPES:
+        return "✅ <b>No duplicates found</b> (" + _e(mode) + ")."
+    lines = [f"🧬 <b>Duplicates</b> ({_e(mode)}): <code>{len(P87_LAST_DUPES)}</code> group(s)"]
+    for i, c in enumerate(P87_LAST_DUPES[:30], 1):
+        if c["kind"] == "file":
+            r0 = c["items"][0]
+            lines.append(f"{i}. 📂 <b>{_e((r0[4] or '').title())}</b> — {_e(c['note'])} • {_p87_size(r0[3])}\n   <code>{_e((r0[2] or '')[:70])}</code>")
+        elif c["kind"] == "title":
+            lines.append(f"{i}. ✏️ " + " | ".join(f"<code>{_e(t)}</code> ({n})" for t, n in c["items"]))
+        else:
+            lines.append(f"{i}. 📺 Index: " + " | ".join(f"<code>{_e(s)}</code>" for s, _, _, _ in c["items"]))
+    if len(P87_LAST_DUPES) > 30:
+        lines.append(f"… and {len(P87_LAST_DUPES) - 30} more")
+    lines.append("\n<code>.dupes fix N</code> — files: keep the oldest copy, delete the rest • names: merge into the biggest • index: shows the cards")
+    return "\n".join(lines)
+
+
+# ---------- 7. RENAME / MERGE / DELETE (preview -> .yes -> undo) ----------
+def _p87_rows_for_title(key: str):
+    conn = _p87_db()
+    mm = conn.execute("SELECT id, channel_id, msg_id FROM media_mirror WHERE clean_title=?", (key,)).fetchall()
+    iv = conn.execute("SELECT id, channel_id, message_id FROM indexed_files_v4 WHERE clean_title=?", (key,)).fetchall()
+    conn.close()
+    return mm, iv
+
+
+def p87_stage_rename(old: str, new: str, kind: str = "rename", captions: bool = False) -> str:
+    global P87_PENDING
+    old_key, cands = _p87_find_title_key(old)
+    if not old_key:
+        if cands:
+            return "🔎 <b>Which one?</b>\n" + "\n".join(f"• <code>{_e(c)}</code>" for c in cands)
+        return f"⚠️ <code>{_e(old)}</code> is not in your library."
+    new_key = _p87_orig_normalize_title_key(new)
+    if not new_key or new_key == "unknown":
+        return "⚠️ The new name is empty after cleaning."
+    if new_key == old_key:
+        return "ℹ️ Both names are already the same title."
+    mm, iv = _p87_rows_for_title(old_key)
+    lib = _p87_library_titles()
+    if kind == "merge" and new_key not in lib:
+        return f"⚠️ <code>{_e(new_key)}</code> does not exist yet. Use <code>.rn</code> to rename instead."
+    P87_PENDING = {"kind": "rename", "old": old_key, "new": new_key, "new_display": new.strip(), "captions": captions,
+                   "expires": time.time() + 300, "op": kind}
+    return (f"✏️ <b>{'Merge' if kind == 'merge' else 'Rename'} preview</b>\n"
+            f"<code>{_e(old_key)}</code> ➔ <code>{_e(new_key)}</code>" + (" (already exists, files will join it)" if new_key in lib else "") +
+            f"\n• Files: <code>{len(mm)}</code> • index rows: <code>{len(iv)}</code>" +
+            ("\n• Captions on your channel posts will be rewritten" if captions else "") +
+            "\n• Future uploads named like the old title will use the new one" +
+            "\n• Website gets the new name on the next sync" +
+            "\n\n✅ Send <code>.yes</code> to apply or <code>.no</code> to cancel (5 min). Undo later with <code>.undo</code>.")
+
+
+async def p87_apply_rename(p: dict) -> str:
+    old_key, new_key = p["old"], p["new"]
+    conn = _p87_db()
+    mm = conn.execute("SELECT id, channel_id, msg_id FROM media_mirror WHERE clean_title=?", (old_key,)).fetchall()
+    iv = conn.execute("SELECT id FROM indexed_files_v4 WHERE clean_title=?", (old_key,)).fetchall()
+    conn.execute("UPDATE media_mirror SET clean_title=? WHERE clean_title=?", (new_key, old_key))
+    new_slug = make_slug_key(new_key)
+    old_slug = make_slug_key(old_key)
+    moved_iv = []
+    for (rid,) in iv:
+        cur = conn.execute("UPDATE OR IGNORE indexed_files_v4 SET clean_title=?, slug_key=? WHERE id=?", (new_key, new_slug, rid))
+        if cur.rowcount:
+            moved_iv.append(rid)
+    conn.commit()
+    conn.close()
+    learned_alias = p87_learn_add("alias", old_key, new_key)
+    learned_junk = _p87_auto_learn_from_rename(old_key, new_key)
+    P87_TITLE_CACHE["at"] = 0
+    pairs = [(c, m) for _, c, m in mm]
+    _p87_resync(pairs)
+    op_id = _p87_log_op(p.get("op", "rename"), f"{p.get('op', 'rename')}: {old_key} -> {new_key} ({len(mm)} files)", {
+        "old": old_key, "new": new_key, "old_slug": old_slug, "mm": [r[0] for r in mm], "iv": moved_iv,
+        "alias": old_key if learned_alias else "", "junk": learned_junk, "pairs": pairs,
+    })
+    cap_note = ""
+    if p.get("captions") and pairs:
+        cap_note = "\n" + await _p87_rewrite_captions(pairs, p.get("new_display") or new_key)
+    left = len(iv) - len(moved_iv)
+    return (f"✅ <b>{'Merged' if p.get('op') == 'merge' else 'Renamed'}</b> <code>{_e(old_key)}</code> ➔ <code>{_e(new_key)}</code>\n"
+            f"• Files moved: <code>{len(mm)}</code> • index rows: <code>{len(moved_iv)}</code>" + (f" (kept {left} that already existed under the new name)" if left else "") +
+            (f"\n🧠 Learned junk word(s): <code>{_e(', '.join(learned_junk))}</code>" if learned_junk else "") +
+            f"\n🌐 Website update queued • Undo: <code>.undo {op_id}</code>" + cap_note)
+
+
+async def _p87_rewrite_captions(pairs: list, new_title: str) -> str:
+    """Rewrites captions only on the exact posts we know about (your own storage channels)."""
+    try:
+        meta = await fetch_meta(new_title)
+        if not isinstance(meta, dict):
+            meta = {}
+        meta["public_title"] = new_title.strip().title() if new_title.islower() else new_title.strip()
+    except Exception:
+        meta = {"public_title": new_title}
+    by_ch = {}
+    for c, m in pairs[:300]:
+        by_ch.setdefault(c, []).append(m)
+    done = 0
+    for cid, ids in by_ch.items():
+        for i in range(0, len(ids), 50):
+            try:
+                msgs = await client.get_messages(cid, ids=ids[i:i + 50])
+            except Exception:
+                continue
+            for msg in msgs or []:
+                if not msg or not (msg.video or msg.document):
+                    continue
+                fn, txt = (msg.file.name if msg.file else "") or "", msg.text or ""
+                ep = extract_season_ep_tag(f"{fn}\n{txt}", "S01")
+                try:
+                    cap = build_final_caption(fn, txt, meta, msg.file.size if msg.file else 0, ep)
+                    await client.edit_message(cid, msg.id, cap, buttons=INLINE_BUTTONS, parse_mode="HTML")
+                    done += 1
+                    await asyncio.sleep(1.2)
+                except FloodWaitError as fw:
+                    await asyncio.sleep(fw.seconds + 2)
+                except Exception:
+                    pass
+    return f"✏️ Captions updated: <code>{done}</code>" + (" (first 300)" if len(pairs) > 300 else "")
+
+
+def _p87_parse_filters(words: list) -> dict:
+    f = {"season": None, "episode": None, "res": None, "codec": None}
+    rest = []
+    for w in words:
+        lw = w.lower()
+        m = re.fullmatch(r"s(\d{1,2})(?:e(\d{1,4}))?", lw)
+        if m:
+            f["season"] = int(m.group(1))
+            if m.group(2):
+                f["episode"] = int(m.group(2))
+            continue
+        m = re.fullmatch(r"e(?:p)?(\d{1,4})", lw)
+        if m:
+            f["episode"] = int(m.group(1))
+            continue
+        if re.fullmatch(r"(360|480|540|576|720|1080|2160)p", lw):
+            f["res"] = lw.upper()
+            continue
+        if lw in ("x264", "x265", "hevc", "h264", "h265"):
+            f["codec"] = "x265" if lw in ("x265", "hevc", "h265") else "x264"
+            continue
+        rest.append(w)
+    f["title"] = " ".join(rest).strip()
+    return f
+
+
+def p87_stage_delete(arg: str) -> str:
+    global P87_PENDING
+    f = _p87_parse_filters((arg or "").split())
+    if not f["title"]:
+        return "ℹ️ <code>.del Title [S01] [E05] [720p] [x265]</code>"
+    key, cands = _p87_find_title_key(f["title"])
+    if not key:
+        if cands:
+            return "🔎 <b>Which one?</b>\n" + "\n".join(f"• <code>{_e(c)}</code>" for c in cands)
+        return f"⚠️ <code>{_e(f['title'])}</code> is not in your library."
+    conn = _p87_db()
+    rows = conn.execute("SELECT channel_id, msg_id, raw_filename, file_size, ep_tag, res_tag, variant_key FROM media_mirror WHERE clean_title=? ORDER BY ep_tag, msg_id", (key,)).fetchall()
+    conn.close()
+    pick = []
+    for cid, mid, fn, sz, ep, rs, vk in rows:
+        ep = (ep or "MOVIE").upper()
+        if f["season"] is not None and not ep.startswith(f"S{f['season']:02d}"):
+            continue
+        if f["episode"] is not None:
+            m = re.match(r"^S\d{2}E0*(\d+)$", ep)
+            if not m or int(m.group(1)) != f["episode"]:
+                continue
+        if f["res"] and _p87_res_of(rs, vk, fn) != f["res"]:
+            continue
+        if f["codec"] and _p87_codec_of(vk, fn) != f["codec"]:
+            continue
+        pick.append((cid, mid, fn, sz))
+    if not pick:
+        return f"ℹ️ No files of <b>{_e(key.title())}</b> match those filters."
+    P87_PENDING = {"kind": "delete", "title": key, "pairs": [(c, m) for c, m, _, _ in pick], "expires": time.time() + 300}
+    total = sum(int(s or 0) for _, _, _, s in pick)
+    lines = [f"🗑️ <b>Delete preview</b> • <b>{_e(key.title())}</b>",
+             f"• Files: <code>{len(pick)}</code> • size: <code>{_p87_size(total)}</code> • from your storage channels only"]
+    for _, _, fn, sz in pick[:10]:
+        lines.append(f"  – <code>{_e((fn or '')[:70])}</code> {_p87_size(sz)}")
+    if len(pick) > 10:
+        lines.append(f"  … and {len(pick) - 10} more")
+    lines.append("\n⚠️ This cannot be undone. Send <code>.yes</code> to delete or <code>.no</code> to cancel (5 min).")
+    return "\n".join(lines)
+
+
+async def p87_apply_delete(p: dict) -> str:
+    by = {}
+    for c, m in p["pairs"]:
+        by.setdefault(int(c), []).append(int(m))
+    res = await execute_advanced_file_delete([(c, ids) for c, ids in by.items()])
+    conn = _p87_db()
+    conn.executemany("DELETE FROM synced_to_web_bot WHERE channel_id=? AND message_id=?", p["pairs"])
+    conn.commit()
+    conn.close()
+    P87_TITLE_CACHE["at"] = 0
+    _p87_log_op("delete", f"delete: {p['title']} ({len(p['pairs'])} files)", {"pairs": p["pairs"], "irreversible": True})
+    return res + "\nℹ️ If the title still shows on the website, remove it there from the admin panel."
+
+
+def p87_ops_text() -> str:
+    p87_init_db()
+    conn = _p87_db()
+    rows = conn.execute("SELECT id, kind, summary, undone, created_at FROM p87_ops ORDER BY id DESC LIMIT 15").fetchall()
+    conn.close()
+    if not rows:
+        return "ℹ️ No changes recorded yet."
+    lines = ["📜 <b>Recent changes</b>"]
+    for i, k, s, u, at in rows:
+        lines.append(f"<code>{i}</code> {'↩️ ' if u else ''}{_e(s)} • {_e(str(at)[:16])}")
+    lines.append("<code>.undo ID</code> reverses a rename or merge")
+    return "\n".join(lines)
+
+
+def p87_undo(arg: str) -> str:
+    p87_init_db()
+    conn = _p87_db()
+    if arg and arg.strip().isdigit():
+        row = conn.execute("SELECT id, kind, summary, undo_json, undone FROM p87_ops WHERE id=?", (int(arg),)).fetchone()
+    else:
+        row = conn.execute("SELECT id, kind, summary, undo_json, undone FROM p87_ops WHERE undone=0 AND kind IN ('rename','merge') ORDER BY id DESC LIMIT 1").fetchone()
+    if not row:
+        conn.close()
+        return "ℹ️ Nothing to undo."
+    op_id, kind, summ, uj, undone = row
+    if undone:
+        conn.close()
+        return f"ℹ️ Change <code>{op_id}</code> was already undone."
+    u = json.loads(uj or "{}")
+    if kind not in ("rename", "merge"):
+        conn.close()
+        return f"⚠️ Change <code>{op_id}</code> ({_e(kind)}) cannot be undone."
+    mm_ids, iv_ids = u.get("mm") or [], u.get("iv") or []
+    for i in range(0, len(mm_ids), 500):
+        ch = mm_ids[i:i + 500]
+        conn.execute(f"UPDATE media_mirror SET clean_title=? WHERE id IN ({','.join('?' * len(ch))})", [u["old"]] + ch)
+    for i in range(0, len(iv_ids), 500):
+        ch = iv_ids[i:i + 500]
+        conn.execute(f"UPDATE OR IGNORE indexed_files_v4 SET clean_title=?, slug_key=? WHERE id IN ({','.join('?' * len(ch))})", [u["old"], u.get("old_slug") or make_slug_key(u["old"])] + ch)
+    if u.get("alias"):
+        conn.execute("DELETE FROM p87_learn WHERE kind='alias' AND key=?", (u["alias"],))
+    for j in u.get("junk") or []:
+        conn.execute("DELETE FROM p87_learn WHERE kind='junk' AND key=?", (j,))
+    conn.execute("UPDATE p87_ops SET undone=1 WHERE id=?", (op_id,))
+    conn.commit()
+    conn.close()
+    _p87_learn_load(force=True)
+    P87_TITLE_CACHE["at"] = 0
+    _p87_resync([tuple(x) for x in (u.get("pairs") or [])])
+    return f"🔄 <b>Undone:</b> {_e(summ)}\n🌐 Website update queued."
+
+
+# ---------- stats / health ----------
+def p87_stats() -> str:
+    conn = _p87_db()
+    tot, size = conn.execute("SELECT COUNT(*), COALESCE(SUM(file_size),0) FROM media_mirror").fetchone()
+    mov = conn.execute("SELECT COUNT(DISTINCT clean_title) FROM media_mirror WHERE ep_tag='MOVIE' AND clean_title != 'unknown'").fetchone()[0]
+    ser = conn.execute("SELECT COUNT(DISTINCT clean_title) FROM media_mirror WHERE ep_tag != 'MOVIE' AND clean_title != 'unknown'").fetchone()[0]
+    unk = conn.execute("SELECT COUNT(*) FROM media_mirror WHERE clean_title IS NULL OR clean_title IN ('', 'unknown')").fetchone()[0]
+    day = conn.execute("SELECT COUNT(*) FROM media_mirror WHERE msg_date > ?", (int(time.time()) - 86400,)).fetchone()[0]
+    week = conn.execute("SELECT COUNT(*) FROM media_mirror WHERE msg_date > ?", (int(time.time()) - 7 * 86400,)).fetchone()[0]
+    try:
+        chans = conn.execute("SELECT COUNT(*) FROM storage_channels WHERE enabled=1").fetchone()[0]
+    except Exception:
+        chans = 0
+    unsynced = conn.execute(
+        "SELECT COUNT(*) FROM media_mirror m WHERE m.clean_title NOT IN ('', 'unknown') AND NOT EXISTS (SELECT 1 FROM synced_to_web_bot s WHERE s.channel_id=m.channel_id AND s.message_id=m.msg_id)"
+    ).fetchone()[0]
+    res_c, cod_c = {}, {}
+    for rs, vk, fn in conn.execute("SELECT res_tag, variant_key, raw_filename FROM media_mirror"):
+        r = _p87_res_of(rs, vk, fn)
+        res_c[r] = res_c.get(r, 0) + 1
+        c = _p87_codec_of(vk, fn)
+        cod_c[c] = cod_c.get(c, 0) + 1
+    try:
+        wanted = conn.execute("SELECT COUNT(*) FROM p87_wanted WHERE status='missing'").fetchone()[0]
+    except Exception:
+        wanted = 0
+    conn.close()
+    order = ["2160P", "1080P", "720P", "480P", "360P"]
+    res_line = " • ".join(f"{r.lower()} {res_c[r]}" for r in order if r in res_c)
+    other = sum(v for k, v in res_c.items() if k not in order)
+    return "\n".join([
+        "📋 <b>Library dashboard</b>",
+        f"• Files: <code>{tot}</code> • size <code>{_p87_size(size)}</code> • channels <code>{chans}</code>",
+        f"• Movies: <code>{mov}</code> • Series: <code>{ser}</code> • Unnamed files: <code>{unk}</code>",
+        f"• Added: 24h <code>{day}</code> • 7 days <code>{week}</code>",
+        f"• Quality: {res_line}" + (f" • other {other}" if other else ""),
+        "• Codec: " + " • ".join(f"{k} {v}" for k, v in sorted(cod_c.items(), key=lambda x: -x[1])),
+        f"• Website: <code>{unsynced}</code> file(s) waiting to sync" + (" — send <code>.syncweb</code>" if unsynced else " ✅"),
+        f"• Wanted (radar): <code>{wanted}</code>",
+    ])
+
+
+def p87_health() -> str:
+    if not P87_BOT_STATS:
+        return "ℹ️ <b>Bot sending:</b> no Bot API calls since start."
+    lines = ["⚡ <b>Bot sending health</b> (since start)"]
+    for tok, st in P87_BOT_STATS.items():
+        lines.append(f"• {_e(_p87_bot_name(tok))}: ok <code>{st['ok']}</code> • fail <code>{st['fail']}</code> • slow-down hits <code>{st['r429']}</code>"
+                     + (f" (last wait {st['last_retry']}s)" if st["r429"] else "") + f" • paced <code>{st['waited']:.0f}s</code>")
+    lines.append("Sending is paced per bot and per chat; Telegram slow-downs are waited out and retried automatically.")
+    return "\n".join(lines)
+
+
+def p87_learned_text() -> str:
+    p87_init_db()
+    conn = _p87_db()
+    rows = conn.execute("SELECT id, kind, key, value FROM p87_learn ORDER BY id DESC LIMIT 60").fetchall()
+    conn.close()
+    if not rows:
+        return "🧠 Nothing learned yet. Teach: <code>.learn alias old name =&gt; new name</code> or <code>.learn junk WORD</code>"
+    lines = ["🧠 <b>What I learned</b>"]
+    for i, k, key, v in rows:
+        lines.append(f"<code>{i}</code> " + (f"name <code>{_e(key)}</code> ➔ <code>{_e(v)}</code>" if k == "alias" else f"junk word <code>{_e(key)}</code>"))
+    lines.append("<code>.forget ID</code> removes one")
+    return "\n".join(lines)
+
+
+P87_HELP = "\n".join([
+    "📖 <b>Owner tools (PRIME87)</b>",
+    "🎯 <code>.grid Title</code> — 360/480/720/1080 × x264/x265 grid (per season)",
+    "🎯 <code>.gaps [1080p] [x265] [movies|series]</code> — titles missing qualities",
+    "📡 <code>.radar korean [tv] [2016|next]</code> — trending/new vs your library (back to 1990)",
+    "📡 <code>.radar watch on|off</code> • <code>.radar watch walk on|off</code> • <code>.wanted [region]</code>",
+    "🤖 <code>.ask …</code> — plain language, e.g. <code>.ask what turkish series am I missing</code>",
+    "🧬 <code>.name file.name.2023.1080p.mkv</code> — how a name will be read",
+    "🧠 <code>.learn alias old =&gt; new</code> • <code>.learn junk WORD</code> • <code>.learned</code> • <code>.forget ID</code>",
+    "🧬 <code>.dupes [files|titles|index]</code> • <code>.dupes fix N</code>",
+    "✏️ <code>.rn old =&gt; new [+captions]</code> • <code>.merge A =&gt; B</code>",
+    "🗑️ <code>.del Title [S01] [E05] [720p] [x265]</code>",
+    "✅ <code>.yes</code> / <code>.no</code> • ↩️ <code>.undo [ID]</code> • 📜 <code>.ops</code>",
+    "📋 <code>.stats</code> — library dashboard • ⚡ <code>.health</code> — bot sending",
+])
+
+
+# ---------- 3. AI ASSISTANT (.ask) ----------
+P87_ASK_ACTIONS = {
+    "grid": ".grid {title}", "gaps": ".gaps {args}", "radar": ".radar {region} {args}", "wanted": ".wanted {region}",
+    "dupes": ".dupes {args}", "rename": ".rn {title} => {new_title}", "merge": ".merge {title} => {new_title}",
+    "delete": ".del {title} {args}", "stats": ".stats", "health": ".health", "name": ".name {title}",
+    "learn_alias": ".learn alias {title} => {new_title}", "learn_junk": ".learn junk {args}", "ops": ".ops", "undo": ".undo",
+    "help": ".tools",
+}
+
+
+def _p87_ask_fallback(q: str) -> str:
+    low = q.lower()
+    reg = next((r for w in re.findall(r"[a-z\-]+", low) for r in [_p87_region(w)] if r), None)
+    tv = any(w in low for w in ("series", "show", "drama", " tv"))
+    if reg and any(w in low for w in ("missing", "new", "latest", "trending", "radar", "have")):
+        return f".radar {reg}{' tv' if tv else ''}"
+    if "duplicate" in low or "dupe" in low or "double" in low:
+        return ".dupes"
+    if "stat" in low or "how many" in low or "dashboard" in low:
+        return ".stats"
+    if "health" in low or "flood" in low or "429" in low:
+        return ".health"
+    m = re.search(r"(?:rename|change)\s+(.+?)\s+(?:to|=>|->)\s+(.+)$", q, re.I)
+    if m:
+        return f".rn {m.group(1)} => {m.group(2)}"
+    m = re.search(r"(?:delete|remove)\s+(.+)$", q, re.I)
+    if m:
+        return f".del {m.group(1)}"
+    m = re.search(r"(?:quality|qualities|grid|which versions?)\s+(?:of|for)?\s*(.+)$", q, re.I)
+    if m:
+        return f".grid {m.group(1)}"
+    if "missing" in low and ("quality" in low or "1080" in low or "x265" in low or "720" in low):
+        return ".gaps " + " ".join(re.findall(r"\b(?:360p|480p|720p|1080p|x264|x265|movies|series)\b", low))
+    return ""
+
+
+async def p87_ask(q: str):
+    q = (q or "").strip()
+    if not q:
+        return ".tools", "Tell me what you need, e.g. <code>.ask which korean movies am I missing</code>"
+    cmd, say = "", ""
+    try:
+        prompt = (
+            "You turn an owner's request about their Telegram movie/series library into ONE tool call.\n"
+            f"Actions: {', '.join(P87_ASK_ACTIONS)}.\n"
+            f"Regions: {', '.join(P87_REGIONS)}.\n"
+            "Return JSON: {\"action\": str, \"title\": str, \"new_title\": str, \"region\": str, \"args\": str, \"say\": str}.\n"
+            "args may hold: tv, a year like 2015, next, 720p, x265, S01, E05, movies, series, files, titles, index.\n"
+            "say = one short friendly sentence. If nothing fits, action=help.\n"
+            f"Request: {q}"
+        )
+        js = await asyncio.wait_for(ask_gemini_json(prompt), timeout=25)
+        if isinstance(js, dict) and js.get("action") in P87_ASK_ACTIONS:
+            tpl = P87_ASK_ACTIONS[js["action"]]
+            cmd = tpl.format(title=str(js.get("title") or "").strip(), new_title=str(js.get("new_title") or "").strip(),
+                             region=str(js.get("region") or "").strip(), args=str(js.get("args") or "").strip())
+            cmd = re.sub(r"\s+", " ", cmd).strip()
+            say = str(js.get("say") or "")[:200]
+    except Exception:
+        cmd = ""
+    if not cmd or cmd.endswith("=>") or cmd in (".rn", ".del", ".grid", ".merge"):
+        cmd = _p87_ask_fallback(q) or ".tools"
+    return cmd, say
+
+
+# ---------- command router (called first from on_outgoing_trigger for Saved Messages) ----------
+P87_CMDS = {".tools", ".grid", ".gaps", ".radar", ".wanted", ".ask", ".learn", ".learned", ".forget", ".name",
+            ".dupes", ".rn", ".merge", ".del", ".yes", ".no", ".undo", ".ops", ".stats", ".health"}
+
+
+def _p87_split_arrow(s: str):
+    m = re.split(r"\s*(?:=>|->|➔|→)\s*", s or "", maxsplit=1)
+    return (m[0].strip(), m[1].strip()) if len(m) == 2 else (s.strip(), "")
+
+
+async def p87_owner_command(event, text: str, _depth: int = 0) -> bool:
+    global P87_PENDING
+    t = (text or "").strip()
+    if t.startswith(". "):
+        t = "." + t[2:].lstrip()
+    if not t.startswith("."):
+        return False
+    parts = t.split(None, 1)
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    if cmd not in P87_CMDS:
+        return False
+    try:
+        p87_init_db()
+        if cmd == ".tools":
+            await _p87_reply(event, P87_HELP)
+        elif cmd == ".grid":
+            await _p87_reply(event, p87_quality_grid(arg) if arg else "ℹ️ <code>.grid Title</code>")
+        elif cmd == ".gaps":
+            await _p87_reply(event, p87_quality_gaps(arg))
+        elif cmd == ".radar":
+            live = bool(arg) and not arg.lower().startswith(("watch", "list", "regions", "help")) and _p87_region(arg.split()[0]) is not None and bool(TMDB_API_KEY)
+            if live:
+                await _p87_reply(event, "📡 <b>Checking TMDB…</b>")
+            await _p87_reply(None if live else event, await p87_radar(arg))
+        elif cmd == ".wanted":
+            await _p87_reply(event, p87_wanted(arg))
+        elif cmd == ".name":
+            await _p87_reply(event, p87_name_test(arg))
+        elif cmd == ".learn":
+            sub, _, rest = arg.partition(" ")
+            sub = sub.lower()
+            if sub == "alias":
+                a, b = _p87_split_arrow(rest)
+                ka, kb = _p87_orig_normalize_title_key(a), _p87_orig_normalize_title_key(b)
+                ok = bool(a and b) and p87_learn_add("alias", ka, kb)
+                await _p87_reply(event, f"🧠 Learned: <code>{_e(ka)}</code> ➔ <code>{_e(kb)}</code>\nExisting files keep their name; use <code>.rn</code> to move them." if ok else "⚠️ <code>.learn alias old name =&gt; new name</code>")
+            elif sub == "junk":
+                tok = rest.strip()
+                ok = p87_learn_add("junk", tok)
+                await _p87_reply(event, f"🧠 Learned junk word <code>{_e(tok)}</code> — it will be cut from new file names." if ok else "⚠️ <code>.learn junk WORD</code> (3+ letters)")
+            else:
+                await _p87_reply(event, "ℹ️ <code>.learn alias old =&gt; new</code> or <code>.learn junk WORD</code>")
+        elif cmd == ".learned":
+            await _p87_reply(event, p87_learned_text())
+        elif cmd == ".forget":
+            if arg.isdigit():
+                conn = _p87_db()
+                n = conn.execute("DELETE FROM p87_learn WHERE id=?", (int(arg),)).rowcount
+                conn.commit()
+                conn.close()
+                _p87_learn_load(force=True)
+                await _p87_reply(event, f"🧹 Forgot <code>{n}</code> item.")
+            else:
+                await _p87_reply(event, "ℹ️ <code>.forget ID</code> (see <code>.learned</code>)")
+        elif cmd == ".dupes":
+            a = arg.lower().split()
+            if a and a[0] == "fix":
+                await _p87_reply(event, await p87_dupes_fix(int(a[1]) if len(a) > 1 and a[1].isdigit() else 0))
+            else:
+                mode = a[0] if a and a[0] in ("files", "titles", "index") else "all"
+                await _p87_reply(event, "🔍 <b>Scanning for duplicates…</b>")
+                res = await asyncio.get_running_loop().run_in_executor(None, p87_dupes_text, mode)
+                await _p87_reply(None, res)
+        elif cmd in (".rn", ".merge"):
+            captions = bool(re.search(r"\s\+captions?\s*$", arg, re.I))
+            arg2 = re.sub(r"\s\+captions?\s*$", "", arg, flags=re.I)
+            a, b = _p87_split_arrow(arg2)
+            if not a or not b:
+                await _p87_reply(event, "ℹ️ <code>.rn old name =&gt; new name [+captions]</code>")
+            else:
+                await _p87_reply(event, p87_stage_rename(a, b, "merge" if cmd == ".merge" else "rename", captions))
+        elif cmd == ".del":
+            await _p87_reply(event, p87_stage_delete(arg))
+        elif cmd == ".yes":
+            p = P87_PENDING
+            P87_PENDING = None
+            if not p or time.time() > p.get("expires", 0):
+                await _p87_reply(event, "ℹ️ Nothing is waiting for confirmation.")
+            elif p["kind"] == "rename":
+                await _p87_reply(event, "⏳ Applying…")
+                await _p87_reply(None, await p87_apply_rename(p))
+            elif p["kind"] == "delete":
+                await _p87_reply(event, "⏳ Deleting…")
+                await _p87_reply(None, await p87_apply_delete(p))
+        elif cmd == ".no":
+            P87_PENDING = None
+            await _p87_reply(event, "🛑 Canceled.")
+        elif cmd == ".undo":
+            await _p87_reply(event, p87_undo(arg))
+        elif cmd == ".ops":
+            await _p87_reply(event, p87_ops_text())
+        elif cmd == ".stats":
+            await _p87_reply(event, await asyncio.get_running_loop().run_in_executor(None, p87_stats))
+        elif cmd == ".health":
+            await _p87_reply(event, p87_health())
+        elif cmd == ".ask":
+            if _depth > 0:
+                await _p87_reply(event, P87_HELP)
+                return True
+            routed, say = await p87_ask(arg)
+            await _p87_reply(event, "🤖 " + (_e(say) + "\n" if say else "") + f"➡️ <code>{_e(routed)}</code>")
+            if routed.split()[0] in P87_CMDS and routed.split()[0] != ".ask":
+                await p87_owner_command(None, routed, _depth + 1)
+    except Exception as ex:
+        await _p87_reply(event, f"⚠️ <b>{_e(cmd)} failed:</b> <code>{_e(redact_secrets(str(ex))[:300])}</code>")
+    return True
+
+
+async def p87_dupes_fix(n: int) -> str:
+    if not P87_LAST_DUPES:
+        return "ℹ️ Run <code>.dupes</code> first."
+    if n < 1 or n > len(P87_LAST_DUPES):
+        return f"⚠️ Pick a number from 1 to {len(P87_LAST_DUPES)}."
+    c = P87_LAST_DUPES[n - 1]
+    global P87_PENDING
+    if c["kind"] == "file":
+        keep = c["items"][0]
+        extra = c["items"][1:]
+        P87_PENDING = {"kind": "delete", "title": keep[4] or "duplicate", "pairs": [(r[0], r[1]) for r in extra], "expires": time.time() + 300}
+        return (f"🗑️ <b>Duplicate fix preview</b>\nKeep: <code>{_e((keep[2] or '')[:70])}</code> (first copy)\n"
+                f"Delete: <code>{len(extra)}</code> extra copy(ies) • {_p87_size(sum(int(r[3] or 0) for r in extra))}\n\n"
+                "⚠️ Cannot be undone. <code>.yes</code> to delete • <code>.no</code> to cancel")
+    if c["kind"] == "title":
+        target = c["items"][0][0]
+        others = [t for t, _ in c["items"][1:]]
+        if len(others) == 1:
+            return p87_stage_rename(others[0], target, "merge")
+        return ("✏️ <b>Several names</b> — merge them one at a time:\n" +
+                "\n".join(f"<code>.merge {_e(o)} =&gt; {_e(target)}</code>" for o in others))
+    return ("📺 <b>Index card doubles</b>:\n" + "\n".join(f"• <code>{_e(s)}</code> — {_e(pub)} (post {mid})" for s, ct, pub, mid in c["items"]) +
+            "\nRemove the wrong card with <code>.delcard SLUG</code>.")
+
+
+# ---------- background: radar watch every 6h + arrivals + daily report ----------
+async def p87_background_worker():
+    await asyncio.sleep(120)
+    try:
+        p87_init_db()
+    except Exception as ex:
+        print(f"⚠️ p87 init: {redact_secrets(ex)}")
+        return
+    while True:
+        try:
+            now = time.time()
+            latest_due = (TMDB_API_KEY and _p87_get("radar_watch", "1") == "1"
+                          and now - float(_p87_get("radar_last", "0") or 0) > 6 * 3600)
+            walk_due = (TMDB_API_KEY and _p87_get("radar_walk", "1") == "1"
+                        and now - float(_p87_get("radar_walk_last", "0") or 0) > 6 * 3600)
+            if TMDB_API_KEY and (latest_due or walk_due):
+                if latest_due:
+                    _p87_set("radar_last", now)
+                if walk_due:
+                    _p87_set("radar_walk_last", now)
+                _p87_library_titles(force=True)
+                fresh = []
+                for reg in [r for r in (_p87_region(x) for x in _p87_get("radar_regions", P87_DEFAULT_WATCH).split(",")) if r]:
+                    for mt in ("movie", "tv"):
+                        if latest_due:
+                            try:
+                                items = await p87_radar_fetch(reg, mt, "now")
+                                _, _, new_m = _p87_record_wanted(reg, items)
+                                for x in new_m:
+                                    fresh.append((reg, x))
+                            except Exception as ex:
+                                print(f"⚠️ p87 radar {reg}/{mt}: {redact_secrets(ex)}")
+                        # Bounded historical crawl: one page per region/media type per six-hour cycle.
+                        if walk_due:
+                            try:
+                                p87_init_db()
+                                conn_walk = _p87_db()
+                                state = conn_walk.execute(
+                                    "SELECT year, page FROM p87_radar_state WHERE region=? AND media_type=?",
+                                    (reg, mt),
+                                ).fetchone()
+                                walk_year, walk_page = state if state else (current_utc_year(), 1)
+                                if int(walk_year) >= P87_RADAR_FLOOR_YEAR:
+                                    old_items = await p87_radar_fetch(reg, mt, "year", int(walk_year), int(walk_page))
+                                    _, _, old_new = _p87_record_wanted(reg, old_items)
+                                    for old_item in old_new:
+                                        fresh.append((reg, old_item))
+                                    if int(walk_page) >= 3 or len(old_items) < 8:
+                                        next_year, next_page = int(walk_year) - 1, 1
+                                    else:
+                                        next_year, next_page = int(walk_year), int(walk_page) + 1
+                                    conn_walk.execute(
+                                        "INSERT OR REPLACE INTO p87_radar_state (region, media_type, year, page) VALUES (?,?,?,?)",
+                                        (reg, mt, next_year, next_page),
+                                    )
+                                    conn_walk.commit()
+                                conn_walk.close()
+                            except Exception as walk_ex:
+                                print(f"⚠️ p87 back-catalogue {reg}/{mt}: {redact_secrets(walk_ex)}")
+                        await asyncio.sleep(2)
+                conn = _p87_db()
+                rows = conn.execute("SELECT media_type, tmdb_id, title, year FROM p87_wanted WHERE status='missing'").fetchall()
+                arrived = [r for r in rows if _p87_have(r[2])]
+                if arrived:
+                    conn.executemany("UPDATE p87_wanted SET status='have' WHERE media_type=? AND tmdb_id=?", [(r[0], r[1]) for r in arrived])
+                    conn.commit()
+                conn.close()
+                if fresh or arrived:
+                    lines = ["📡 <b>Radar update</b>"]
+                    if fresh:
+                        fresh.sort(key=lambda z: -z[1]["pop"])
+                        lines.append(f"❌ <b>{len(fresh)}</b> new trending title(s) you don't have yet:")
+                        for reg, x in fresh[:15]:
+                            lines.append(f"• {'📺' if x['media_type'] == 'tv' else '🎬'} {_e(x['title'])}" + (f" ({x['year']})" if x["year"] else "") + f" — {_e(P87_REGIONS[reg]['label'])}")
+                    if arrived:
+                        lines.append(f"✅ Now in your library: " + ", ".join(_e(r[2]) for r in arrived[:12]))
+                    lines.append("📋 <code>.wanted</code> for the full list")
+                    await _p87_reply(None, "\n".join(lines))
+            if _p87_get("daily_report", "1") == "1" and now - float(_p87_get("report_last", "0") or 0) > 24 * 3600:
+                first = _p87_get("report_last", "") == ""
+                _p87_set("report_last", now)
+                if not first:
+                    rep = await asyncio.get_running_loop().run_in_executor(None, p87_stats)
+                    await _p87_reply(None, rep.replace("📋 <b>Library dashboard</b>", "📋 <b>Daily library report</b>", 1))
+        except Exception as ex:
+            print(f"⚠️ p87 worker: {redact_secrets(ex)}")
+        await asyncio.sleep(600)
+
+
 # ============================================================================
 # 12. KEEP-ALIVE SERVER & MAIN ENTRYPOINT
 # ============================================================================
@@ -16383,6 +17871,7 @@ async def main():
     asyncio.create_task(scheduled_jobs_worker())
     asyncio.create_task(keep_alive_worker())
     asyncio.create_task(auto_discovery_crawler_worker())
+    asyncio.create_task(p87_background_worker())
     print(f"🚀 THE BACKROOM AUTONOMOUS AI AGENT LIVE! Delivery Bots: {len(BOT_POOL)} | Search Pool: {get_configured_search_bots()} | AutoDelete: {AUTO_DELETE_SECONDS}s | AutoCrawler: {AUTO_DISCOVERY_ENABLED}")
     try:
         await client.run_until_disconnected()
