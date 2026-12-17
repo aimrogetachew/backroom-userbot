@@ -14378,10 +14378,16 @@ async def process_queue():
     CURRENT_PIPELINE_ACTIVE = True
     try:
         while TITLE_QUEUE:
+            cmd = None
             try:
                 SKIP_CURRENT_TITLE = False
                 cmd, send_init = TITLE_QUEUE.popleft()
                 if isinstance(cmd, str): cmd = parse_smart_user_command(cmd)
+                if isinstance(cmd, dict) and cmd.get("auto_wanted"):
+                    conn_auto = _p87_db()
+                    conn_auto.execute("UPDATE p87_auto_jobs SET status='searching', updated_at=? WHERE media_type=? AND tmdb_id=?",
+                                      (time.time(), "tv" if cmd.get("media_type") == "series" else "movie", int(cmd.get("wanted_tmdb_id") or 0)))
+                    conn_auto.commit(); conn_auto.close()
                 q, ty = cmd["title"], cmd.get("year")
                 if MOVIES_ONLY and (cmd.get("media_type") == "series" or cmd.get("seasons") or cmd.get("episodes")):
                     if cmd.get("manual"):
@@ -15373,12 +15379,28 @@ async def process_queue():
 
 
                 outcome_note = f"Finished {pop} ({mtype}, seasons={req_seasons}): {total_v} verified via {', '.join(dict.fromkeys(sources_used))}"
+                if cmd.get("auto_wanted"):
+                    conn_auto = _p87_db()
+                    conn_auto.execute("UPDATE p87_auto_jobs SET status=?, updated_at=?, last_error=? WHERE media_type=? AND tmdb_id=?",
+                                      ("imported" if total_v > 0 else "unavailable", time.time(), "" if total_v > 0 else "No verified matching file returned by configured resources", "tv" if mtype == "series" else "movie", int(cmd.get("wanted_tmdb_id") or 0)))
+                    conn_auto.commit(); conn_auto.close()
                 WORKING_MEMORY.append({"role": "system_event", "text": outcome_note})
                 if total_v > 0:
+                    if cmd.get("auto_wanted"):
+                        # Keep the website mirror in step with successfully imported radar acquisitions.
+                        asyncio.create_task(sync_mirror_to_web(silent=True))
                     await client.send_message("me", f"🏁 <b>Finished:</b> <code>{pop}</code> ({total_v} verified) | 📋 <b>Queue:</b> <code>{len(TITLE_QUEUE)}</code>", parse_mode="HTML")
                 elif cmd.get("manual") and not ACTIVE_QUALITY_OFFER:
                     await client.send_message("me", f"⚠️ <b>Not Found:</b> <code>{pop}</code> (Checked: <code>{', '.join(dict.fromkeys(sources_used))}</code>)", parse_mode="HTML")
             except Exception as e:
+                if isinstance(cmd, dict) and cmd.get("auto_wanted"):
+                    try:
+                        conn_auto = _p87_db()
+                        conn_auto.execute("UPDATE p87_auto_jobs SET status='failed', updated_at=?, last_error=? WHERE media_type=? AND tmdb_id=?",
+                                          (time.time(), redact_secrets(str(e))[:240], "tv" if cmd.get("media_type") == "series" else "movie", int(cmd.get("wanted_tmdb_id") or 0)))
+                        conn_auto.commit(); conn_auto.close()
+                    except Exception:
+                        pass
                 print(f"⚠️ Queue error: {redact_secrets(e)}"); await asyncio.sleep(2.0)
                 try:
                     await client.send_message("me", f"⚠️ Queue error: {redact_secrets(str(e))[:300]}")
@@ -15945,6 +15967,22 @@ async def run_autonomous_ai_agent(user_msg: str, event=None):
         WORKING_MEMORY.append({"role": "assistant", "text": out})
         await _send_reply(out); return
 
+    # 2b. Explicit natural-language download requests go straight to the existing bot queue.
+    # This makes ordinary Saved Messages chat a reliable download control surface.
+    direct_dl = re.match(r"^\s*(?:please\s+)?(?:download|get|fetch)\s+(?:the\s+)?(.+?)\s*$", user_msg.strip(), re.I)
+    if direct_dl:
+        parsed = parse_smart_user_command(direct_dl.group(1).strip())
+        if parsed.get("title") and normalize_title_key(parsed["title"]) != "unknown":
+            out = await dispatch_native_tool("queue_media_download", {
+                "title": parsed["title"], "year": parsed.get("year"), "media_type": parsed.get("media_type"),
+                "seasons": parsed.get("seasons"), "episodes": parsed.get("episodes"),
+                "quality_pref": parsed.get("quality_pref"), "language_pref": parsed.get("language_pref"),
+                "audio_pref": parsed.get("audio_pref"), "show_qualities_only": parsed.get("show_qualities_only")
+            }, user_msg)
+            WORKING_MEMORY.append({"role": "assistant", "text": out})
+            await _send_reply("⏳ <b>" + _e(out) + "</b>")
+            return
+
     # 3. Build structured multi-turn contents from WORKING_MEMORY
     contents = []
     for item in list(WORKING_MEMORY)[-10:]:
@@ -16397,6 +16435,7 @@ def p87_init_db():
     conn.execute("CREATE TABLE IF NOT EXISTS p87_wanted (region TEXT NOT NULL, media_type TEXT NOT NULL, tmdb_id INTEGER NOT NULL, title TEXT NOT NULL, year TEXT DEFAULT '', popularity REAL DEFAULT 0, vote REAL DEFAULT 0, first_seen REAL DEFAULT 0, status TEXT DEFAULT 'missing', notified INTEGER DEFAULT 0, PRIMARY KEY (media_type, tmdb_id))")
     conn.execute("CREATE TABLE IF NOT EXISTS p87_radar_state (region TEXT NOT NULL, media_type TEXT NOT NULL, year INTEGER NOT NULL, page INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (region, media_type))")
     conn.execute("CREATE TABLE IF NOT EXISTS p87_settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS p87_auto_jobs (media_type TEXT NOT NULL, tmdb_id INTEGER NOT NULL, title TEXT NOT NULL, year TEXT DEFAULT '', region TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'queued', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT DEFAULT '', updated_at REAL DEFAULT 0, PRIMARY KEY(media_type, tmdb_id))")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_p87_wanted_status ON p87_wanted(status, region)")
     conn.commit()
     conn.close()
@@ -17004,6 +17043,81 @@ async def p87_radar(args: str) -> str:
     return "\n".join(lines)
 
 
+
+# ---------- autonomous wanted-title acquisition (isolated add-on) ----------
+P87_AUTO_QUEUE_LOCK = asyncio.Lock()
+
+async def p87_auto_enqueue(scope: str = "configured", retry: bool = False) -> dict:
+    """Queue missing radar titles through the existing verified resource-bot pipeline."""
+    p87_init_db()
+    if not _p87_get("wanted_auto_enabled", "0") == "1":
+        return {"queued": 0, "reason": "disabled"}
+    if scope not in ("configured", "korean", "all"):
+        scope = "configured"
+    regions = None
+    if scope == "korean":
+        regions = ["korean"]
+    elif scope == "configured":
+        regions = [r for r in (_p87_region(x) for x in _p87_get("radar_regions", P87_DEFAULT_WATCH).split(",")) if r]
+    async with P87_AUTO_QUEUE_LOCK:
+        conn = _p87_db()
+        sql = "SELECT region, media_type, tmdb_id, title, year FROM p87_wanted WHERE status='missing'"
+        params = ()
+        if regions:
+            sql += " AND region IN (" + ",".join("?" for _ in regions) + ")"
+            params = tuple(regions)
+        rows = conn.execute(sql + " ORDER BY popularity DESC LIMIT 250", params).fetchall()
+        queued = 0
+        for region, mt, tid, title, year in rows:
+            prior = conn.execute("SELECT status FROM p87_auto_jobs WHERE media_type=? AND tmdb_id=?", (mt, tid)).fetchone()
+            if prior and prior[0] in ("queued", "searching", "imported") and not retry:
+                continue
+            if retry and prior and prior[0] not in ("failed", "unavailable"):
+                continue
+            conn.execute(
+                "INSERT INTO p87_auto_jobs(media_type,tmdb_id,title,year,region,status,attempts,last_error,updated_at) VALUES(?,?,?,?,?,'queued',1,'',?) "
+                "ON CONFLICT(media_type,tmdb_id) DO UPDATE SET status='queued', attempts=attempts+1, last_error='', updated_at=excluded.updated_at",
+                (mt, tid, title, year or "", region, time.time()),
+            )
+            cmd = {"raw": f"{title} {year or ''}".strip(), "title": title, "year": int(year) if str(year).isdigit() else None,
+                   "media_type": "series" if mt == "tv" else "movie", "all_qualities": True, "manual": True,
+                   "auto_wanted": True, "wanted_tmdb_id": int(tid), "wanted_region": region}
+            TITLE_QUEUE.append((cmd, True))
+            queued += 1
+        conn.commit()
+        conn.close()
+        if queued:
+            asyncio.create_task(process_queue())
+        return {"queued": queued, "scope": scope}
+
+
+def p87_auto_status() -> str:
+    p87_init_db()
+    conn = _p87_db()
+    rows = conn.execute("SELECT status, COUNT(*) FROM p87_auto_jobs GROUP BY status").fetchall()
+    conn.close()
+    counts = {k: int(v) for k, v in rows}
+    enabled = _p87_get("wanted_auto_enabled", "0") == "1"
+    scope = _p87_get("wanted_auto_scope", "configured")
+    return ("🤖 <b>Wanted auto-acquisition</b>\n"
+            f"• Mode: <b>{'ON' if enabled else 'OFF'}</b> • Scope: <code>{_e(scope)}</code>\n"
+            f"• Queued: <code>{counts.get('queued',0)}</code> • Searching: <code>{counts.get('searching',0)}</code>\n"
+            f"• Imported: <code>{counts.get('imported',0)}</code> • Unavailable: <code>{counts.get('unavailable',0)}</code> • Failed: <code>{counts.get('failed',0)}</code>\n"
+            f"• Active queue size: <code>{len(TITLE_QUEUE)}</code>")
+
+
+def p87_auto_report() -> str:
+    p87_init_db()
+    conn = _p87_db()
+    rows = conn.execute("SELECT status,title,year,attempts,last_error FROM p87_auto_jobs ORDER BY updated_at DESC LIMIT 30").fetchall()
+    conn.close()
+    if not rows:
+        return "📋 No autonomous wanted-title jobs have been queued yet."
+    out = ["📋 <b>Recent wanted-title jobs</b>"]
+    for st, title, year, attempts, err in rows:
+        out.append(f"• <b>{_e(title)}</b>{f' ({_e(year)})' if year else ''} — <code>{_e(st)}</code> · tries {attempts}" + (f" · {_e(err[:90])}" if err else ""))
+    return "\n".join(out)
+
 def p87_wanted(args: str) -> str:
     p87_init_db()
     a = (args or "").lower().split()
@@ -17481,6 +17595,7 @@ P87_HELP = "\n".join([
     "🎯 <code>.gaps [1080p] [x265] [movies|series]</code> — titles missing qualities",
     "📡 <code>.radar korean [tv] [2016|next]</code> — trending/new vs your library (back to 1990)",
     "📡 <code>.radar watch on|off</code> • <code>.radar watch walk on|off</code> • <code>.wanted [region]</code>",
+    "🤖 <code>.wanted auto on|off|status|korean|all|pause|resume|retry|report</code> — autonomous resource-bot queue",
     "🤖 <code>.ask …</code> — plain language, e.g. <code>.ask what turkish series am I missing</code>",
     "🧬 <code>.name file.name.2023.1080p.mkv</code> — how a name will be read",
     "🧠 <code>.learn alias old =&gt; new</code> • <code>.learn junk WORD</code> • <code>.learned</code> • <code>.forget ID</code>",
@@ -17498,7 +17613,8 @@ P87_ASK_ACTIONS = {
     "dupes": ".dupes {args}", "rename": ".rn {title} => {new_title}", "merge": ".merge {title} => {new_title}",
     "delete": ".del {title} {args}", "stats": ".stats", "health": ".health", "name": ".name {title}",
     "learn_alias": ".learn alias {title} => {new_title}", "learn_junk": ".learn junk {args}", "ops": ".ops", "undo": ".undo",
-    "help": ".tools",
+    "help": ".tools", "download": ".botget {title} {args}",
+    "wanted_auto": ".wanted auto {args}",
 }
 
 
@@ -17514,6 +17630,12 @@ def _p87_ask_fallback(q: str) -> str:
         return ".stats"
     if "health" in low or "flood" in low or "429" in low:
         return ".health"
+    if re.search(r"\b(?:download|get|fetch)\b", low):
+        m = re.search(r"\b(?:download|get|fetch)\s+(?:the\s+)?(.+)$", q, re.I)
+        if m:
+            return ".botget " + m.group(1).strip()
+    if "auto" in low and "wanted" in low:
+        return ".wanted auto " + ("korean" if "korean" in low else "all" if "all" in low else "status")
     m = re.search(r"(?:rename|change)\s+(.+?)\s+(?:to|=>|->)\s+(.+)$", q, re.I)
     if m:
         return f".rn {m.group(1)} => {m.group(2)}"
@@ -17558,7 +17680,7 @@ async def p87_ask(q: str):
 
 
 # ---------- command router (called first from on_outgoing_trigger for Saved Messages) ----------
-P87_CMDS = {".tools", ".grid", ".gaps", ".radar", ".wanted", ".ask", ".learn", ".learned", ".forget", ".name",
+P87_CMDS = {".tools", ".grid", ".gaps", ".radar", ".wanted", ".botget", ".ask", ".learn", ".learned", ".forget", ".name",
             ".dupes", ".rn", ".merge", ".del", ".yes", ".no", ".undo", ".ops", ".stats", ".health"}
 
 
@@ -17593,7 +17715,47 @@ async def p87_owner_command(event, text: str, _depth: int = 0) -> bool:
                 await _p87_reply(event, "📡 <b>Checking TMDB…</b>")
             await _p87_reply(None if live else event, await p87_radar(arg))
         elif cmd == ".wanted":
-            await _p87_reply(event, p87_wanted(arg))
+            wa = arg.lower().split()
+            if wa and wa[0] == "auto":
+                sub = wa[1] if len(wa) > 1 else "status"
+                if sub == "on":
+                    _p87_set("wanted_auto_enabled", "1")
+                    _p87_set("wanted_auto_scope", "configured")
+                    result = await p87_auto_enqueue("configured")
+                    await _p87_reply(event, f"🤖 <b>Wanted auto ON.</b> Queued <code>{result['queued']}</code> configured-region title(s).")
+                elif sub == "off":
+                    _p87_set("wanted_auto_enabled", "0")
+                    await _p87_reply(event, "🛑 <b>Wanted auto OFF.</b> Existing queue items are left untouched.")
+                elif sub in ("pause", "resume"):
+                    _p87_set("wanted_auto_enabled", "0" if sub == "pause" else "1")
+                    await _p87_reply(event, f"{'⏸️ Paused' if sub == 'pause' else '▶️ Resumed'} wanted auto-acquisition.")
+                elif sub in ("korean", "all"):
+                    _p87_set("wanted_auto_enabled", "1")
+                    _p87_set("wanted_auto_scope", sub)
+                    result = await p87_auto_enqueue(sub)
+                    await _p87_reply(event, f"🤖 <b>Wanted auto {sub.upper()}.</b> Queued <code>{result['queued']}</code> title(s).")
+                elif sub == "retry":
+                    scope = _p87_get("wanted_auto_scope", "configured")
+                    result = await p87_auto_enqueue(scope, retry=True)
+                    await _p87_reply(event, f"🔁 Retry queued <code>{result['queued']}</code> failed/unavailable title(s).")
+                elif sub == "report":
+                    await _p87_reply(event, p87_auto_report())
+                else:
+                    await _p87_reply(event, p87_auto_status())
+            else:
+                await _p87_reply(event, p87_wanted(arg))
+        elif cmd == ".botget":
+            if not arg:
+                await _p87_reply(event, "ℹ️ <code>.botget Movie Title [year] [quality]</code>")
+            else:
+                pp = _parse_advanced_target_args(arg)
+                qcmd = {"raw": arg, "title": pp["title"], "year": extract_year_from_text(arg),
+                        "media_type": "series" if (pp["seasons"] or pp["episodes"]) else None,
+                        "seasons": pp["seasons"], "season": pp["season"], "episodes": pp["episodes"],
+                        "quality_pref": pp["quality_pref"], "all_qualities": not bool(pp["quality_pref"]), "manual": True}
+                TITLE_QUEUE.append((qcmd, True))
+                asyncio.create_task(process_queue())
+                await _p87_reply(event, f"🤖 <b>Queued to configured resource bots:</b> <code>{_e(pp['title'])}</code> (queue #{len(TITLE_QUEUE)}).")
         elif cmd == ".name":
             await _p87_reply(event, p87_name_test(arg))
         elif cmd == ".learn":
@@ -17712,6 +17874,15 @@ async def p87_background_worker():
     while True:
         try:
             now = time.time()
+            # Mark imported titles from the live storage index, then feed newly discovered missing titles.
+            conn_jobs = _p87_db()
+            job_rows = conn_jobs.execute("SELECT media_type,tmdb_id,title FROM p87_auto_jobs WHERE status IN ('queued','searching')").fetchall()
+            imported_jobs = [(mt, tid) for mt, tid, title in job_rows if _p87_have(title)]
+            if imported_jobs:
+                conn_jobs.executemany("UPDATE p87_auto_jobs SET status='imported', updated_at=? WHERE media_type=? AND tmdb_id=?", [(now, mt, tid) for mt, tid in imported_jobs])
+            conn_jobs.close()
+            if _p87_get("wanted_auto_enabled", "0") == "1":
+                await p87_auto_enqueue(_p87_get("wanted_auto_scope", "configured"))
             latest_due = (TMDB_API_KEY and _p87_get("radar_watch", "1") == "1"
                           and now - float(_p87_get("radar_last", "0") or 0) > 6 * 3600)
             walk_due = (TMDB_API_KEY and _p87_get("radar_walk", "1") == "1"
